@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -24,6 +24,7 @@ pub(super) struct ContentQuery {
     regex: Regex,
     file_glob: Option<GlobSet>,
     mode: ContentMode,
+    context: usize,
 }
 
 impl ContentQuery {
@@ -44,14 +45,11 @@ impl ContentQuery {
             Some("content") | None => ContentMode::Lines,
             _ => return Err("Unknown content search output mode."),
         };
-        if arguments
+        let context = arguments
             .get("context")
             .and_then(Value::as_i64)
             .unwrap_or(0)
-            > 0
-        {
-            return Err("Workspace search supports context=0.");
-        }
+            .clamp(0, 1000) as usize;
         let regex = RegexBuilder::new(pattern)
             .size_limit(10 * 1024 * 1024)
             .build()
@@ -73,6 +71,7 @@ impl ContentQuery {
             regex,
             file_glob,
             mode,
+            context,
         })
     }
 
@@ -91,32 +90,28 @@ impl ContentQuery {
         let mut counts = BTreeMap::new();
         let mut rows = Vec::new();
         let skipped_files = self.walk_text(workspace, root, cancel, |path, text| {
+            if matches!(self.mode, ContentMode::Lines) {
+                let observation_limit = last + if self.context == 0 { 1 } else { 201 };
+                return self.visit_rows(text, cancel, |line, contents| {
+                    matched_lines += 1;
+                    if matched_lines > offset && matched_lines <= last {
+                        let safe = crate::redact::file_line(contents);
+                        rows.push(MatchRow {
+                            path: path.to_owned(),
+                            line,
+                            content: safe.chars().take(500).collect(),
+                        });
+                    }
+                    matched_lines < observation_limit
+                });
+            }
             let mut count = 0;
             let mut keys = PrivateKeyBlocks::default();
-            for (index, line) in text.lines().enumerate() {
+            for line in text.lines() {
                 check_cancelled(cancel)?;
-                if !matches!(keys.observe(line), KeyLine::Ordinary) || !self.regex.is_match(line) {
-                    continue;
-                }
-                match self.mode {
-                    ContentMode::Lines => {
-                        matched_lines += 1;
-                        if matched_lines > last {
-                            return Ok(false);
-                        }
-                        if matched_lines > offset {
-                            let safe = crate::redact::file_line(line);
-                            let body = safe.chars().take(500).collect();
-                            rows.push(MatchRow {
-                                path: path.to_owned(),
-                                line: index + 1,
-                                content: body,
-                            });
-                        }
-                    }
-                    ContentMode::Count => count += 1,
-                    ContentMode::FilesOnly => {
-                        count = 1;
+                if matches!(keys.observe(line), KeyLine::Ordinary) && self.regex.is_match(line) {
+                    count += 1;
+                    if matches!(self.mode, ContentMode::FilesOnly) {
                         break;
                     }
                 }
@@ -131,12 +126,10 @@ impl ContentQuery {
             }
             matched_lines += count;
             if matched_files > offset {
-                match self.mode {
-                    ContentMode::FilesOnly => files.push(path.to_owned()),
-                    ContentMode::Count => {
-                        counts.insert(path.to_owned(), count);
-                    }
-                    ContentMode::Lines => {}
+                if matches!(self.mode, ContentMode::Count) {
+                    counts.insert(path.to_owned(), count);
+                } else {
+                    files.push(path.to_owned());
                 }
             }
             Ok(true)
@@ -165,6 +158,46 @@ impl ContentQuery {
                 json!("Some files were too large or unavailable in this workspace.");
         }
         Ok(result)
+    }
+
+    fn visit_rows(
+        &self,
+        text: &str,
+        cancel: &CancellationToken,
+        mut show: impl FnMut(usize, &str) -> bool,
+    ) -> io::Result<bool> {
+        let mut pending: VecDeque<(usize, &str)> = VecDeque::new();
+        let mut show_through = 0;
+        let mut keys = PrivateKeyBlocks::default();
+        for (index, contents) in text.lines().enumerate() {
+            check_cancelled(cancel)?;
+            let line = index + 1;
+            if !matches!(keys.observe(contents), KeyLine::Ordinary) {
+                continue;
+            }
+            while pending
+                .front()
+                .is_some_and(|(previous, _)| line - previous > self.context)
+            {
+                pending.pop_front();
+            }
+            if self.regex.is_match(contents) {
+                for (previous, context) in pending.drain(..) {
+                    if !show(previous, context) {
+                        return Ok(false);
+                    }
+                }
+                show_through = line.saturating_add(self.context);
+            }
+            if line <= show_through {
+                if !show(line, contents) {
+                    return Ok(false);
+                }
+            } else if self.context > 0 {
+                pending.push_back((line, contents));
+            }
+        }
+        Ok(true)
     }
 
     fn walk_text(
@@ -300,6 +333,16 @@ mod tests {
             .unwrap();
         assert_eq!(second["matches"][0]["line"], 2);
         assert_eq!(second["matches"][0]["content"], "EXAMPLE «redacted:ghp_…»");
+
+        let context =
+            ContentQuery::parse(&json!({"file_glob": "*.txt", "context": 1}), "(?i)example")
+                .unwrap();
+        let page = context
+            .search(&workspace, Path::new(""), 1, 1, &cancellation)
+            .unwrap();
+        assert_eq!(page["total_count"], 3);
+        assert_eq!(page["matches"][0]["line"], 2);
+        assert_eq!(page["matches"][0]["content"], "EXAMPLE «redacted:ghp_…»");
     }
 
     #[test]
