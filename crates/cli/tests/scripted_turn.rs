@@ -140,3 +140,108 @@ fn failed_resumed_turn_preserves_the_previous_transcript() {
     let after = run(root, &["transcript", session]);
     assert_eq!(text(&before), text(&after));
 }
+
+#[test]
+fn isolates_profiles_and_resolves_explicit_pin_then_sticky_selection() {
+    let directory = TempDir::new().unwrap();
+    let root = directory.path();
+    let state = root.join("state");
+    let path = fixture(
+        root,
+        json!([{"reply": {"type": "text", "chunks": ["saved"]}}]),
+    );
+
+    let output = run(root, &["profile", "create", " Work "]);
+    assert!(text(&output).trim().ends_with("work"));
+    assert!(run(root, &["profile", "use", "work"]).status.success());
+
+    let output = run(
+        root,
+        &["chat", "-q", "profile work", "--fixture", &path, "--json"],
+    );
+    let terminal: Value = serde_json::from_str(text(&output).lines().last().unwrap()).unwrap();
+    let session = terminal["session_id"].as_str().unwrap();
+    assert!(state.join("profiles/work/sessions.sqlite3").is_file());
+    assert!(!state.join("sessions.sqlite3").exists());
+
+    assert!(run(root, &["transcript", session]).status.success());
+    assert!(
+        !run(root, &["--profile", "default", "transcript", session])
+            .status
+            .success()
+    );
+    assert!(run(root, &["profile", "use", "default"]).status.success());
+    assert!(!state.join("active_profile").exists());
+    assert!(
+        run(root, &["-p", "WORK", "transcript", session])
+            .status
+            .success()
+    );
+
+    let from_pin = Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .arg("--state-dir")
+        .arg(state.join("profiles/work"))
+        .args(["transcript", session])
+        .output()
+        .unwrap();
+    assert!(from_pin.status.success());
+    assert!(
+        !run(root, &["-p", "../other", "transcript", session])
+            .status
+            .success()
+    );
+
+    std::fs::write(state.join("active_profile"), "gone\n").unwrap();
+    let stale = run(root, &["transcript", session]);
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("profile gone is unavailable"));
+    let listing = run(root, &["profile", "list"]);
+    assert!(text(&listing).contains("default (active)"));
+    assert!(
+        !run(root, &["-p", "gone", "profile", "list"])
+            .status
+            .success()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn profile_selection_refuses_linked_state_and_active_markers() {
+    use std::os::unix::fs::symlink;
+
+    let directory = TempDir::new().unwrap();
+    let root = directory.path();
+    let state = root.join("state");
+    let path = fixture(
+        root,
+        json!([{"reply": {"type": "text", "chunks": ["saved"]}}]),
+    );
+    assert!(run(root, &["profile", "create", "work"]).status.success());
+    let output = run(
+        root,
+        &["chat", "-q", "default only", "--fixture", &path, "--json"],
+    );
+    let committed: Value = serde_json::from_str(text(&output).lines().last().unwrap()).unwrap();
+    let session = committed["session_id"].as_str().unwrap();
+
+    let profile = state.join("profiles/work");
+    let linked_db = profile.join("sessions.sqlite3");
+    symlink(state.join("sessions.sqlite3"), &linked_db).unwrap();
+    let linked = run(root, &["-p", "work", "transcript", session]);
+    assert!(!linked.status.success());
+    assert!(String::from_utf8_lossy(&linked.stderr).contains("local regular files"));
+    std::fs::remove_file(linked_db).unwrap();
+
+    std::fs::rename(profile.join("locks"), profile.join("old-locks")).unwrap();
+    symlink(state.join("locks"), profile.join("locks")).unwrap();
+    let linked = run(root, &["-p", "work", "transcript", session]);
+    assert!(!linked.status.success());
+    assert!(String::from_utf8_lossy(&linked.stderr).contains("invalid session lock directory"));
+
+    let alternate = root.join("outside");
+    std::fs::write(&alternate, "work\n").unwrap();
+    symlink(alternate, state.join("active_profile")).unwrap();
+    let linked = run(root, &["transcript", session]);
+    assert!(!linked.status.success());
+    assert!(String::from_utf8_lossy(&linked.stderr).contains("active profile marker"));
+}

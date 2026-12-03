@@ -9,7 +9,8 @@ for every verified row.
 | Capability | Upstream reference | Acceptance evidence | Status |
 | --- | --- | --- | --- |
 | CLI turn, streaming, tool result, resume | `run_agent.py`, `agent/conversation_loop.py`, `hermes_cli/main.py` | Differential comparison below, CLI event and failure tests, local contention test | Verified for the scripted slice in [PR #1](https://github.com/tomer362/HermesAgentRust/pull/1) |
-| Session identity | `session_rules/session_ids.py` | Upstream interactive ID recognizer, exact spelling on SQLite round-trip, collision refusal, lock path isolation | Local parity and independent review recorded in [PR #2](https://github.com/tomer362/HermesAgentRust/pull/2) |
+| Session identity | `session_rules/session_ids.py` | Upstream interactive ID recognizer, exact spelling on SQLite round-trip, collision refusal, lock path isolation | Verified for the fixture CLI in [PR #2](https://github.com/tomer362/HermesAgentRust/pull/2) |
+| Named profile selection and state isolation | `hermes_cli/main.py`, `hermes_cli/profiles.py` | Five differential selection cases, separate SQLite histories, linked-state denial | Fixture CLI evidence in [PR #3](https://github.com/tomer362/HermesAgentRust/pull/3) |
 | Config, profiles, authentication, import, session lifecycle | `hermes_cli/`, `hermes_state.py`, `persistence/` | Precedence, profile isolation, ID preservation, rollback, restart | Planned |
 | Providers, routing, context, memory, delegation | `agent/`, `providers/`, `plugins/` | Request and event replay, retry limits, cancellation, context and budget boundaries | Planned |
 | Tools, approvals, execution backends | `tools/`, `approval/`, `terminal_backends/` | Catalog and result contracts, admission, capability scope, process cleanup | Planned |
@@ -65,3 +66,29 @@ The comparison harness checks the new ID against upstream's recognizer and
 interactive suffix width. SQLite tests cover existing UUIDs, upstream-shaped
 IDs, and IDs containing a path separator. Gateway, cron, ACP, and API-specific
 minting, old profile import, and session lineage remain separate features.
+
+## Named profile selection
+
+The fixture CLI resolves an explicit `--profile` or `-p` before a pinned launch
+profile or the root's sticky `active_profile`. Each named profile has separate
+SQLite and lock files under the Rust state root. `profile create`, `profile use`,
+and `profile list` operate on that root. CLI tests cover missing saved profiles,
+explicit override, and linked files and directories. Use a separate
+`HERMES_RUST_HOME` for the Rust installation.
+
+Run the direct comparison against the same upstream environment as the turn
+comparison:
+
+```sh
+/path/to/hermes-upstream/.venv/bin/python tests/compare_profile_selection.py \
+  --upstream /path/to/hermes-upstream --rust-binary target/debug/hermes
+```
+
+This verifies selection precedence and root layout for the fixture CLI. Profile
+creation currently publishes the config marker atomically. Recovery from an
+interruption before marker publication, the full upstream identity-marker and
+tombstone rules, profile cloning, gateway lifecycle, launcher spelling, and
+credential handling remain open. The Rust store rejects preexisting symlinks and reparse points and rejects
+hard links on Unix. This scope assumes the Rust profile tree is owned by the
+launching account. Concurrent hostile filesystem replacement and Windows hard
+link detection remain open.
