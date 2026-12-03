@@ -12,6 +12,7 @@ for every verified row.
 | Session identity | `session_rules/session_ids.py` | Upstream interactive ID recognizer, exact spelling on SQLite round-trip, collision refusal, lock path isolation | Verified for the fixture CLI in [PR #2](https://github.com/tomer362/HermesAgentRust/pull/2) |
 | Named profile selection and state isolation | `hermes_cli/main.py`, `hermes_cli/profiles.py` | Five differential selection cases, separate SQLite histories, linked-state denial | Fixture CLI evidence in [PR #3](https://github.com/tomer362/HermesAgentRust/pull/3) |
 | Config, profiles, authentication, import, session lifecycle | `hermes_cli/`, `hermes_state.py`, `persistence/` | Precedence, profile isolation, ID preservation, rollback, restart | Planned |
+| OpenAI-compatible text turns | `agent/chat_completion_nonstream.py`, `agent/turn_response_intake.py` | Loopback HTTP request and resume compared to Python | Scoped adapter |
 | Providers, routing, context, memory, delegation | `agent/`, `providers/`, `plugins/` | Request and event replay, retry limits, cancellation, context and budget boundaries | Planned |
 | Tools, approvals, execution backends | `tools/`, `approval/`, `terminal_backends/` | Catalog and result contracts, admission, capability scope, process cleanup | Planned |
 | Gateway, adapters, service APIs, ACP, scheduling | `gateway/`, `tui_gateway/`, `acp_adapter/`, `cron/` | Identity, auth, framing, replay, duplicate delivery, job claims, restart | Planned |
@@ -92,3 +93,21 @@ credential handling remain open. The Rust store rejects preexisting symlinks and
 hard links on Unix. This scope assumes the Rust profile tree is owned by the
 launching account. Concurrent hostile filesystem replacement and Windows hard
 link detection remain open.
+
+## OpenAI-compatible text turns
+
+`hermes --state-dir PATH chat -q QUERY --model MODEL --base-url URL` sends a
+non-streaming Chat Completions request to an explicitly selected endpoint.
+Set `HERMES_CHAT_COMPLETIONS_API_KEY` to supply a bearer token for that endpoint.
+The adapter uses HTTPS or loopback HTTP and rejects redirects. It replays text
+sessions and commits completed assistant replies to the selected Rust profile.
+Provider streaming, tool calling, model routing, and upstream configuration
+and credential resolution remain separate features.
+
+Run the differential comparison with the pinned upstream virtual environment:
+
+```sh
+cargo build --locked -p hermes-cli
+/path/to/hermes-upstream/.venv/bin/python tests/compare_chat_completions.py \
+  --upstream /path/to/hermes-upstream --rust-binary target/debug/hermes
+```
