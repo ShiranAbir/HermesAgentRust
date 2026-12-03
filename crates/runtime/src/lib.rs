@@ -13,7 +13,29 @@ pub type AdapterError = Box<dyn Error + Send + Sync>;
 
 #[async_trait]
 pub trait Model: Send {
-    async fn reply(&mut self, messages: &[Message]) -> Result<ModelReply, AdapterError>;
+    /// Adapters may send live text via output before returning any remaining text chunks.
+    /// A failed result discards the accumulated candidate from durable history.
+    async fn reply(
+        &mut self,
+        messages: &[Message],
+        output: &mut TextOutput<'_>,
+    ) -> Result<ModelReply, AdapterError>;
+}
+
+/// Collects live text deltas while forwarding them to the turn renderer.
+pub struct TextOutput<'a> {
+    events: &'a mpsc::Sender<TurnEvent>,
+    response: String,
+}
+
+impl TextOutput<'_> {
+    pub async fn push(&mut self, delta: String) -> Result<(), TurnError> {
+        if !delta.is_empty() {
+            self.response.push_str(&delta);
+            emit(self.events, TurnEvent::Text { delta }).await?;
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -88,15 +110,25 @@ pub async fn run_turn(
 
     for _ in 0..limits.max_model_calls {
         let step = async {
-            match model.reply(&transcript).await.map_err(adapter("model"))? {
+            let mut output = TextOutput {
+                events: &events,
+                response: String::new(),
+            };
+            match model
+                .reply(&transcript, &mut output)
+                .await
+                .map_err(adapter("model"))?
+            {
                 ModelReply::Text { chunks } => {
-                    let response = chunks.concat();
-                    if response.trim().is_empty() {
+                    if output.response.trim().is_empty()
+                        && chunks.iter().all(|chunk| chunk.trim().is_empty())
+                    {
                         return Err(TurnError::Empty);
                     }
                     for delta in chunks {
-                        emit(&events, TurnEvent::Text { delta }).await?;
+                        output.push(delta).await?;
                     }
+                    let response = output.response;
                     transcript.push(Message::Assistant {
                         content: response.clone(),
                     });

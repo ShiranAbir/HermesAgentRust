@@ -101,10 +101,13 @@ non-streaming Chat Completions request to an explicitly selected endpoint.
 Set `HERMES_CHAT_COMPLETIONS_API_KEY` to supply a bearer token for that endpoint.
 The adapter uses HTTPS or loopback HTTP and rejects redirects. It replays text
 sessions and commits completed assistant replies to the selected Rust profile.
-Provider streaming, tool calling, model routing, and upstream configuration
+Use `--stream` to opt into text deltas over Server-Sent Events. A streamed
+reply needs a successful stop frame before it can be persisted. Tool calling,
+model routing, and upstream configuration
 and credential resolution remain separate features.
 
-Run the differential comparison with the pinned upstream virtual environment:
+Run the differential comparison with the pinned upstream virtual environment.
+Append `--stream` to exercise the streaming path:
 
 ```sh
 cargo build --locked -p hermes-cli

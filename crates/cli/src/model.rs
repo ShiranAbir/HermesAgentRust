@@ -4,8 +4,10 @@ use std::net::IpAddr;
 
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
+use eventsource_stream::{EventStreamError, Eventsource};
+use futures_util::{StreamExt, stream};
 use hermes_contracts::{Message, ModelReply};
-use hermes_runtime::{AdapterError, Model};
+use hermes_runtime::{AdapterError, Model, TextOutput};
 use reqwest::{Client, Url};
 use serde::Deserialize;
 use serde_json::json;
@@ -24,10 +26,11 @@ pub struct Completions {
     endpoint: Url,
     model: String,
     key: Option<String>,
+    stream: bool,
 }
 
 impl Completions {
-    pub fn new(base_url: &str, model: String) -> Result<Self> {
+    pub fn new(base_url: &str, model: String, stream: bool) -> Result<Self> {
         let mut endpoint = Url::parse(base_url).context("invalid model base URL")?;
         let loopback = endpoint.host_str().is_some_and(|host| {
             host == "localhost"
@@ -67,10 +70,15 @@ impl Completions {
             endpoint,
             model,
             key,
+            stream,
         })
     }
 
-    async fn complete(&self, history: &[Message]) -> Result<ModelReply, AdapterError> {
+    async fn complete(
+        &self,
+        history: &[Message],
+        output: &mut TextOutput<'_>,
+    ) -> Result<ModelReply, AdapterError> {
         let messages = history
             .iter()
             .map(|message| {
@@ -87,7 +95,7 @@ impl Completions {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let mut request = self.client.post(self.endpoint.clone()).json(&json!({
-            "model": self.model, "messages": messages, "stream": false
+            "model": self.model, "messages": messages, "stream": self.stream
         }));
         if let Some(key) = &self.key {
             request = request.bearer_auth(key);
@@ -97,6 +105,9 @@ impl Completions {
             return Err(
                 io::Error::other(format!("model HTTP status {}", response.status())).into(),
             );
+        }
+        if self.stream {
+            return read_stream(response, output).await;
         }
         let mut body = Vec::new();
         while let Some(chunk) = response
@@ -154,10 +165,99 @@ struct Reply {
 
 #[async_trait]
 impl Model for ChatModel {
-    async fn reply(&mut self, messages: &[Message]) -> Result<ModelReply, AdapterError> {
+    async fn reply(
+        &mut self,
+        messages: &[Message],
+        output: &mut TextOutput<'_>,
+    ) -> Result<ModelReply, AdapterError> {
         match self {
-            Self::Fixture(model) => model.reply(messages).await,
-            Self::Completions(model) => model.complete(messages).await,
+            Self::Fixture(model) => model.reply(messages, output).await,
+            Self::Completions(model) => model.complete(messages, output).await,
         }
     }
+}
+
+#[derive(Deserialize)]
+struct StreamFrame {
+    choices: Vec<StreamChoice>,
+}
+
+#[derive(Deserialize)]
+struct StreamChoice {
+    index: usize,
+    delta: Delta,
+    finish_reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Delta {
+    role: Option<String>,
+    content: Option<String>,
+    tool_calls: Option<Vec<serde_json::Value>>,
+    function_call: Option<serde_json::Value>,
+}
+
+async fn read_stream(
+    response: reqwest::Response,
+    output: &mut TextOutput<'_>,
+) -> Result<ModelReply, AdapterError> {
+    let chunks = stream::try_unfold((response, 0), |(mut response, total)| async move {
+        let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(reqwest::Error::without_url)?
+        else {
+            return Ok::<_, AdapterError>(None);
+        };
+        if chunk.len() > MAX_RESPONSE_BYTES - total {
+            return Err(io::Error::other("model response exceeds size limit").into());
+        }
+        let size = chunk.len();
+        Ok(Some((chunk, (response, total + size))))
+    });
+    let mut events = Box::pin(chunks.eventsource());
+    let mut finished = false;
+    while let Some(event) = events.next().await {
+        let event = event.map_err(|error| match error {
+            EventStreamError::Transport(source) => source,
+            _ => io::Error::other("invalid model stream").into(),
+        })?;
+        if event.event == "error" {
+            return Err(io::Error::other("model returned a stream error").into());
+        }
+        if event.data == "[DONE]" {
+            break;
+        }
+        let frame: StreamFrame = serde_json::from_str(&event.data)
+            .map_err(|_| io::Error::other("invalid model stream frame"))?;
+        for choice in frame.choices.into_iter().filter(|choice| choice.index == 0) {
+            let delta = choice.delta;
+            if finished
+                || delta
+                    .role
+                    .as_deref()
+                    .is_some_and(|role| role != "assistant")
+                || delta.tool_calls.is_some_and(|calls| !calls.is_empty())
+                || delta.function_call.is_some()
+            {
+                return Err(io::Error::other("model returned an unsupported stream delta").into());
+            }
+            if let Some(reason) = choice.finish_reason {
+                if !reason.eq_ignore_ascii_case("stop") {
+                    return Err(
+                        io::Error::other("model did not complete the streamed reply").into(),
+                    );
+                }
+                finished = true;
+            }
+            if let Some(content) = delta.content {
+                output.push(content).await?;
+            }
+        }
+    }
+    if !finished {
+        return Err(io::Error::other("model stream ended before a stop frame").into());
+    }
+    // The runtime already received and accumulated each delta.
+    Ok(ModelReply::Text { chunks: Vec::new() })
 }
