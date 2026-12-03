@@ -8,10 +8,10 @@ import sys
 import tempfile
 
 
-def invoke(binary, state, *args, check=True):
+def invoke(binary, state, *args):
     return subprocess.run(
         [binary, "--state-dir", str(state), *args],
-        check=check,
+        check=True,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -50,6 +50,7 @@ def main():
     parser.add_argument("--rust-binary", type=Path, required=True)
     args = parser.parse_args()
     sys.path.insert(0, str(args.upstream.resolve()))
+    from tools.deferral import unavailable_in_session_reason
     from tools.todo_tool import TodoStore, todo_tool
 
     binary = str(args.rust_binary.resolve())
@@ -98,9 +99,16 @@ def main():
 
         disabled = invoke(
             binary, state, "chat", "-q", "try an unavailable tool",
-            "--fixture", str(fixture), "--json", check=False,
+            "--fixture", str(fixture), "--json",
         )
-        assert disabled.returncode != 0 and "todo_list" in disabled.stderr, disabled.stderr
+        committed = json.loads(disabled.stdout.splitlines()[-1])
+        transcript = json.loads(
+            invoke(binary, state, "transcript", committed["session_id"]).stdout
+        )
+        blocked = transcript[-2]
+        assert blocked["tool_call_id"] == "todo-1"
+        assert blocked["effect_disposition"] == "none"
+        assert json.loads(blocked["content"]) == {"error": unavailable_in_session_reason("todo_list")}
 
     print("Native todo_list results, session resume, and session isolation agree with pinned Python.")
 

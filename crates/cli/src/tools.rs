@@ -3,7 +3,7 @@ use std::io;
 use async_trait::async_trait;
 use clap::ValueEnum;
 use hermes_contracts::{Message, ToolCall};
-use hermes_runtime::{AdapterError, ToolDispatcher, ToolEffect};
+use hermes_runtime::{AdapterError, ToolDispatcher, ToolEffect, ToolPreparation};
 use serde_json::{Value, json};
 
 use crate::todo;
@@ -63,37 +63,34 @@ impl Tools {
         self.0.iter().map(|tool| tool.definition()).collect()
     }
 
-    fn selected(&self, name: &str) -> Result<Tool, AdapterError> {
+    fn selected(&self, name: &str) -> Option<Tool> {
         self.0
             .iter()
             .copied()
             .find(|tool| tool.name() == name || matches!(tool, Tool::TodoList) && name == "todo")
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("tool {name:?} is unavailable in the selected toolsets"),
-                )
-                .into()
-            })
     }
 }
 
 #[async_trait]
 impl ToolDispatcher for Tools {
-    fn validate(&self, call: &ToolCall) -> Result<ToolEffect, AdapterError> {
-        match self.selected(&call.name)? {
-            Tool::FixtureEcho => {
-                echo_text(call)?;
-            }
-            Tool::TodoList => {}
+    fn prepare(&self, call: &ToolCall) -> Result<ToolPreparation, AdapterError> {
+        let Some(tool) = self.selected(&call.name) else {
+            return Ok(ToolPreparation::Blocked(format!(
+                "'{}' is not available in this execution context. Don't retry it — state the assumption and proceed with the work.",
+                call.name
+            )));
+        };
+        if matches!(tool, Tool::FixtureEcho) {
+            echo_text(call)?;
         }
-        Ok(ToolEffect::ReplaySafe)
+        Ok(ToolPreparation::Ready(ToolEffect::ReplaySafe))
     }
 
     async fn invoke(&self, call: &ToolCall, history: &[Message]) -> Result<String, AdapterError> {
-        match self.selected(&call.name)? {
-            Tool::FixtureEcho => echo_text(call).map(str::to_owned),
-            Tool::TodoList => Ok(todo::invoke(&call.arguments, history)),
+        match self.selected(&call.name) {
+            Some(Tool::FixtureEcho) => echo_text(call).map(str::to_owned),
+            Some(Tool::TodoList) => Ok(todo::invoke(&call.arguments, history)),
+            None => Err(io::Error::other("cannot dispatch an unavailable tool").into()),
         }
     }
 }

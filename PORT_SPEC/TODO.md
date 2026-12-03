@@ -49,7 +49,9 @@ Track the port against Nous Research Hermes Agent at
     without starting the tool.
   - [ ] Port approval prompts, policy configuration, and session and permanent
     grants.
-  - [ ] Port execution scope and remaining toolsets.
+  - [x] Enforce selected toolset scope before approval and replay blocked
+    calls as ordinary tool results.
+  - [ ] Port path and backend execution scope and remaining toolsets.
 - [ ] **Profiles, configuration, and migration.** Port config precedence,
   credential resolution, profile lifecycle, and snapshot import into a separate
   Rust store. Verify preserved IDs and relationships, rollback, stale state,

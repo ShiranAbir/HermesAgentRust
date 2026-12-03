@@ -324,14 +324,20 @@ fn native_todo_toolset_replays_its_snapshot_across_processes() {
             session,
         ],
     );
-    assert!(!disabled.status.success());
-    assert!(String::from_utf8_lossy(&disabled.stderr).contains("todo_list"));
+    assert_eq!(text(&disabled).trim(), "done");
+    let output = run(root, &["transcript", session]);
+    let history: Vec<Value> = serde_json::from_str(text(&output)).unwrap();
+    let blocked = &history[history.len() - 2];
+    assert_eq!(blocked["effect_disposition"], "none");
+    assert_eq!(blocked["tool_call_id"], "call-1");
+    assert!(blocked["content"].as_str().unwrap().contains("todo_list"));
 
     let output = run(
         root,
         &[
             "chat",
-            "--retry",
+            "-q",
+            "read again",
             "--fixture",
             &read,
             "--toolset",

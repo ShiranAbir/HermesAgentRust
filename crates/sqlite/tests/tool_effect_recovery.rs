@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use hermes_contracts::{EffectDisposition, Message, ModelReply, SessionId, ToolCall, TurnEvent};
 use hermes_runtime::{
     AdapterError, ApprovalDecision, Model, Session, TextOutput, ToolDispatcher, ToolEffect,
-    TurnInput, TurnLimits, run_turn,
+    ToolPreparation, TurnInput, TurnLimits, run_turn,
 };
 use hermes_sqlite::SqliteSession;
 use rusqlite::Connection;
@@ -42,12 +42,21 @@ struct ExternalTool {
 
 #[async_trait]
 impl ToolDispatcher for ExternalTool {
-    fn validate(&self, _: &ToolCall) -> Result<ToolEffect, AdapterError> {
-        Ok(ToolEffect::External)
+    fn prepare(&self, call: &ToolCall) -> Result<ToolPreparation, AdapterError> {
+        if call.id == "out-of-scope" {
+            return Ok(ToolPreparation::Blocked(
+                "Denied by execution scope.".into(),
+            ));
+        }
+        Ok(ToolPreparation::Ready(ToolEffect::External))
     }
 
     async fn approve_external(&self, session: &SessionId, call: &ToolCall) -> ApprovalDecision {
         assert_eq!(session, &self.approval_session);
+        assert_ne!(
+            call.id, "out-of-scope",
+            "scope refusal must happen before approval"
+        );
         if let Some(cancel) = &self.cancel_during_approval {
             cancel.cancel();
             std::future::pending::<()>().await;
@@ -202,8 +211,8 @@ struct Unattended;
 
 #[async_trait]
 impl ToolDispatcher for Unattended {
-    fn validate(&self, _: &ToolCall) -> Result<ToolEffect, AdapterError> {
-        Ok(ToolEffect::External)
+    fn prepare(&self, _: &ToolCall) -> Result<ToolPreparation, AdapterError> {
+        Ok(ToolPreparation::Ready(ToolEffect::External))
     }
 
     async fn invoke(&self, _: &ToolCall, _: &[Message]) -> Result<String, AdapterError> {
@@ -288,7 +297,7 @@ async fn cancellation_during_approval_leaves_no_execution_checkpoint() {
 }
 
 #[tokio::test]
-async fn denial_is_persisted_before_the_next_approved_call() {
+async fn scope_and_approval_refusals_precede_the_next_approved_call() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().to_path_buf();
     let id = SessionId::new_interactive();
@@ -299,7 +308,12 @@ async fn denial_is_persisted_before_the_next_approved_call() {
     let user = Message::User {
         content: "hello".into(),
     };
-    let calls = vec![call("denied"), call("allowed")];
+    let calls = vec![call("out-of-scope"), call("denied"), call("allowed")];
+    let out_of_scope = Message::Tool {
+        tool_call_id: "out-of-scope".into(),
+        content: serde_json::json!({"error": "Denied by execution scope."}).to_string(),
+        effect_disposition: Some(EffectDisposition::None),
+    };
     let blocked = Message::Tool {
         tool_call_id: "denied".into(),
         content: serde_json::json!({"error": "The user denied approval for this tool call."})
@@ -323,6 +337,7 @@ async fn denial_is_persisted_before_the_next_approved_call() {
         Message::AssistantToolCalls {
             calls: calls.clone(),
         },
+        out_of_scope,
         blocked,
         allowed,
     ];
@@ -347,6 +362,9 @@ async fn denial_is_persisted_before_the_next_approved_call() {
     assert_eq!(session.load().await.unwrap(), expected);
     assert_eq!(session.started_tool().await.unwrap(), None);
     assert_eq!(fs::read_to_string(&log).unwrap(), "allowed\n");
+    assert!(
+        matches!(receiver.try_recv(), Ok(TurnEvent::ToolBlocked { id }) if id == "out-of-scope")
+    );
     assert!(matches!(receiver.try_recv(), Ok(TurnEvent::ToolBlocked { id }) if id == "denied"));
     assert!(
         matches!(receiver.try_recv(), Ok(TurnEvent::ToolStarted { id, .. }) if id == "allowed")
