@@ -5,19 +5,28 @@ use async_trait::async_trait;
 use hermes_contracts::SessionId;
 use tokio::sync::Mutex;
 
-use crate::ApprovalDecision;
+use crate::{AdapterError, ApprovalDecision};
 
+#[derive(Clone, Copy)]
+pub enum ApprovalScope<'a> {
+    Once,
+    Session(&'a str),
+    Permanent(&'a str),
+}
+
+#[derive(Clone, Copy)]
 pub struct ApprovalRequest<'a> {
     pub tool_name: &'a str,
     /// Operator-facing reason supplied by the handler, with sensitive data removed.
     pub description: &'a str,
-    /// Handler-owned rule identity. Absent for operations eligible for one-time approval only.
-    pub session_rule: Option<&'a str>,
+    /// The widest grant allowed and its handler-owned rule identity.
+    pub scope: ApprovalScope<'a>,
 }
 
 pub enum PromptChoice {
     Once,
     Session,
+    Always,
     Deny,
     Unavailable,
 }
@@ -28,21 +37,35 @@ pub trait ApprovalPrompt: Sync {
     async fn ask(&self, session: &SessionId, request: &ApprovalRequest<'_>) -> PromptChoice;
 }
 
+/// Durable grants for exactly one resolved profile.
+#[async_trait]
+pub trait PermanentApprovals: Sync {
+    async fn contains(&self, tool: &str, rule: &str) -> Result<bool, AdapterError>;
+    async fn grant(&self, tool: &str, rule: &str) -> Result<(), AdapterError>;
+}
+
 /// In-memory grants for one live conversation in one profile. The host drops
 /// this instance when that conversation closes, even if its transcript survives.
-pub struct SessionApprovals {
+pub struct SessionApprovals<'a> {
     session: SessionId,
     timeout: Duration,
     grants: Mutex<HashMap<String, HashSet<String>>>,
+    permanent: Option<&'a dyn PermanentApprovals>,
 }
 
-impl SessionApprovals {
+impl<'a> SessionApprovals<'a> {
     pub fn new(session: SessionId, timeout: Duration) -> Self {
         Self {
             session,
             timeout,
             grants: Mutex::default(),
+            permanent: None,
         }
+    }
+
+    pub fn with_permanent_grants(mut self, store: &'a dyn PermanentApprovals) -> Self {
+        self.permanent = Some(store);
+        self
     }
 
     pub async fn decide(
@@ -55,7 +78,24 @@ impl SessionApprovals {
             return ApprovalDecision::Unavailable;
         }
 
-        let rule = request.session_rule.filter(|rule| !rule.is_empty());
+        let (scope, rule) = match request.scope {
+            ApprovalScope::Permanent(rule) if !rule.is_empty() => {
+                if let Some(store) = self.permanent {
+                    match store.contains(request.tool_name, rule).await {
+                        Ok(true) => return ApprovalDecision::Approved,
+                        Ok(false) => {}
+                        Err(_) => return ApprovalDecision::StorageUnavailable,
+                    }
+                    (ApprovalScope::Permanent(rule), Some(rule))
+                } else {
+                    (ApprovalScope::Session(rule), Some(rule))
+                }
+            }
+            ApprovalScope::Session(rule) if !rule.is_empty() => {
+                (ApprovalScope::Session(rule), Some(rule))
+            }
+            _ => (ApprovalScope::Once, None),
+        };
         if let Some(rule) = rule
             && self
                 .grants
@@ -70,7 +110,8 @@ impl SessionApprovals {
         let Some(prompt) = prompt else {
             return ApprovalDecision::Unavailable;
         };
-        match tokio::time::timeout(self.timeout, prompt.ask(session, request)).await {
+        let question = ApprovalRequest { scope, ..*request };
+        match tokio::time::timeout(self.timeout, prompt.ask(session, &question)).await {
             Ok(PromptChoice::Once) => ApprovalDecision::Approved,
             Ok(PromptChoice::Session) => {
                 let Some(rule) = rule else {
@@ -83,6 +124,15 @@ impl SessionApprovals {
                     .or_default()
                     .insert(rule.to_owned());
                 ApprovalDecision::Approved
+            }
+            Ok(PromptChoice::Always) => {
+                let (ApprovalScope::Permanent(rule), Some(store)) = (scope, self.permanent) else {
+                    return ApprovalDecision::Denied;
+                };
+                match store.grant(request.tool_name, rule).await {
+                    Ok(()) => ApprovalDecision::Approved,
+                    Err(_) => ApprovalDecision::StorageUnavailable,
+                }
             }
             Ok(PromptChoice::Deny) => ApprovalDecision::Denied,
             Ok(PromptChoice::Unavailable) => ApprovalDecision::Unavailable,

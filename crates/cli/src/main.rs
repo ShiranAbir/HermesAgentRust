@@ -15,7 +15,7 @@ use clap::{Parser, Subcommand};
 use fixture::FixtureModel;
 use hermes_contracts::{SessionId, TurnEvent};
 use hermes_runtime::{Session, TurnInput, TurnLimits, run_turn};
-use hermes_sqlite::SqliteSession;
+use hermes_sqlite::{SqliteApprovalGrants, SqliteSession};
 use model::{ChatModel, Completions};
 use profiles::Profiles;
 use tokio::sync::mpsc;
@@ -62,6 +62,11 @@ enum Action {
     },
     /// Inspect a Rust session transcript as JSON.
     Transcript { session: SessionId },
+    /// Inspect or revoke permanent tool approvals for a Rust profile.
+    Approvals {
+        #[command(subcommand)]
+        action: ApprovalAction,
+    },
     /// Create, list, or select an isolated Rust profile.
     Profile {
         #[command(subcommand)]
@@ -74,6 +79,12 @@ enum ProfileAction {
     Create { name: String },
     Use { name: String },
     List,
+}
+
+#[derive(Subcommand)]
+enum ApprovalAction {
+    List,
+    Revoke { tool: String, rule: String },
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -173,6 +184,28 @@ async fn main() -> Result<()> {
             let mut stdout = io::stdout().lock();
             serde_json::to_writer(&mut stdout, &messages)?;
             writeln!(stdout)?;
+        }
+        Action::Approvals { action } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            let grants = SqliteApprovalGrants::open(root)
+                .await
+                .map_err(anyhow::Error::from_boxed)
+                .context("open profile approval store")?;
+            match action {
+                ApprovalAction::List => {
+                    let grants = grants.list().await.map_err(anyhow::Error::from_boxed)?;
+                    let mut stdout = io::stdout().lock();
+                    for (tool, rule) in grants {
+                        writeln!(stdout, "{}\t{}", tool.escape_debug(), rule.escape_debug())?;
+                    }
+                }
+                ApprovalAction::Revoke { tool, rule } => {
+                    grants
+                        .revoke(&tool, &rule)
+                        .await
+                        .map_err(anyhow::Error::from_boxed)?;
+                }
+            }
         }
         Action::Profile { action } => {
             if let Some(explicit) = cli.profile.as_deref() {

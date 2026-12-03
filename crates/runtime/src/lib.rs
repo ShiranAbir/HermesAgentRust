@@ -56,6 +56,7 @@ pub enum ApprovalDecision {
     Denied,
     Unavailable,
     TimedOut,
+    StorageUnavailable,
 }
 
 impl ApprovalDecision {
@@ -67,6 +68,7 @@ impl ApprovalDecision {
                 "This tool call requires human approval, but no approval channel is available.",
             ),
             Self::TimedOut => Some("No human response arrived before the approval deadline."),
+            Self::StorageUnavailable => Some("The profile approval store could not be accessed."),
         }
     }
 }

@@ -5,12 +5,14 @@ use std::time::Duration;
 use async_trait::async_trait;
 use hermes_contracts::SessionId;
 use hermes_runtime::ApprovalDecision;
-use hermes_runtime::approval::{ApprovalPrompt, ApprovalRequest, PromptChoice, SessionApprovals};
+use hermes_runtime::approval::{
+    ApprovalPrompt, ApprovalRequest, ApprovalScope, PromptChoice, SessionApprovals,
+};
 
 const REQUEST: ApprovalRequest<'static> = ApprovalRequest {
     tool_name: "test_tool",
     description: "Send the test notification",
-    session_rule: Some("notification"),
+    scope: ApprovalScope::Session("notification"),
 };
 
 struct Choose(fn() -> PromptChoice);
@@ -66,11 +68,11 @@ async fn session_grant_matches_conversation_tool_and_rule() {
             ..REQUEST
         },
         ApprovalRequest {
-            session_rule: Some("another_rule"),
+            scope: ApprovalScope::Session("another_rule"),
             ..REQUEST
         },
         ApprovalRequest {
-            session_rule: None,
+            scope: ApprovalScope::Once,
             ..REQUEST
         },
     ] {
@@ -97,11 +99,8 @@ async fn session_grant_matches_conversation_tool_and_rule() {
 async fn one_time_only_request_rejects_a_wider_grant() {
     let id = SessionId::new_interactive();
     let approvals = SessionApprovals::new(id.clone(), Duration::from_secs(1));
-    for rule in [None, Some("")] {
-        let request = ApprovalRequest {
-            session_rule: rule,
-            ..REQUEST
-        };
+    for scope in [ApprovalScope::Once, ApprovalScope::Session("")] {
+        let request = ApprovalRequest { scope, ..REQUEST };
         assert_eq!(
             approvals
                 .decide(&id, &request, Some(&Choose(|| PromptChoice::Session)))
