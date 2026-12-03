@@ -1,0 +1,72 @@
+# Hermes Rust port checklist
+
+Track the port against Nous Research Hermes Agent at
+`403e21026342e4fb5856fee10926213e10b9e678`. Keep the
+[parity ledger](parity.md) as the record of behavioral evidence.
+
+## Workflow
+
+- Start each feature branch from the latest `dev/port`. Implement the first
+  unblocked task in dependency order. Split a task into smaller feature PRs
+  when its contracts can be validated independently.
+- On each PR, record the upstream source, exercised behavior, tests, and
+  compatibility gaps. Run formatting, Clippy, workspace tests, targeted
+  Python differential checks where applicable, and the platform CI matrix.
+  Keep first-party Rust free of unsafe code.
+- Merge each validated feature branch back into `dev/port`. Verify the merge,
+  update the checklist and ledger, then start the next feature from the new
+  `dev/port` tip. Routine PRs do not require a separate designer review.
+- Record blockers alongside the affected item and continue independent work.
+  Mark an item complete only after its tested scope has merged.
+
+## Merged foundation
+
+- [x] Scripted turn loop, SQLite session lease, transcript, and resume (#1).
+- [x] Interactive session IDs with exact spelling preserved (#2).
+- [x] Named profile selection and separate session storage (#3).
+- [x] Buffered OpenAI-compatible text turns and resume (#4).
+- [x] OpenAI-compatible streamed text (#5).
+- [x] Buffered and streamed call and result replay with fixture echo (#6).
+
+## Remaining work in dependency order
+
+- [ ] **Turn durability and recovery.** Persist user input, tool intent, and
+  outcomes at upstream-equivalent boundaries. Verify cancellation, restart,
+  and retry without repeating external effects.
+- [ ] **Production tool dispatch.** Port schemas, toolsets, capability checks,
+  approval flows, and execution lifecycles. Validate denied actions, filesystem
+  and profile scope, timeouts, and child cleanup.
+- [ ] **Profiles, configuration, and migration.** Port config precedence,
+  credential resolution, profile lifecycle, and snapshot import into a separate
+  Rust store. Verify preserved IDs and relationships, rollback, stale state,
+  and cutover with cron and outbound delivery initially inactive.
+- [ ] **Model providers and routing.** Inventory every bundled provider and
+  port authentication, adapters, streaming, mixed text and tools, retry and
+  fallback, limits, usage, and error behavior. Compare request and event traces.
+- [ ] **Agent behavior.** Port prompts, context assembly and compaction, memory,
+  budgets, delegation, and recovery. Compare replay, ordering, and persisted
+  results at public entry points.
+- [ ] **Gateway, scheduling, and protocols.** Port session ownership, messaging
+  adapters, gateway APIs, stdio and WebSocket JSON-RPC, ACP, cron, and PTY
+  transport. Verify auth, framing, delivery, duplicate suppression, and restart.
+- [ ] **Plugins, skills, and integrations.** Port bundled tools and plugins,
+  media, execution backends, MCP, skills, and discovery catalogs. Verify
+  permission and lifecycle behavior and the opt-in external Python bridge.
+- [ ] **Client rewrites.** Port the TUI, dashboard, and desktop shell using the
+  agreed Rust stack. Verify shared sessions, input, accessibility, terminal
+  behavior, and recovery through normal entry points.
+- [ ] **Packaging and operations.** Port supported install, update, repair,
+  service, and uninstall flows for Linux, macOS, Windows, WSL2, and Android/Termux
+  where applicable. Port release tooling, documentation, and evals.
+- [ ] **Release verification.** Reconcile the inventory against the pinned
+  upstream tree. Close all in-scope gaps and run end-to-end, upgrade, migration,
+  rollback, safety, and performance checks on applicable targets.
+
+## Completion
+
+The port is complete when every in-scope upstream capability has a ledger
+entry with merged Rust implementation and verification evidence for its public
+behavior. Track external services by their exposed contracts. Record any
+required live validation as open until verified. Compare release builds for
+startup, first streamed response, large-session resume, peak memory, and gateway
+throughput. Verify that all accepted PRs are present on `dev/port`.
