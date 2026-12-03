@@ -30,9 +30,12 @@ Track the port against Nous Research Hermes Agent at
 
 ## Remaining work in dependency order
 
-- [ ] **Turn durability and recovery.** Persist user input, tool intent, and
-  outcomes at upstream-equivalent boundaries. Verify cancellation, restart,
-  and retry without repeating external effects.
+- [ ] **Turn durability and recovery.** Verify cancellation, restart, and
+  retry without repeating external effects.
+  - [x] Save user input before calling the model and retry unanswered input
+    without appending it twice.
+  - [ ] Persist tool intent and each result at the upstream boundaries.
+  - [ ] Recover interrupted tool batches and reconcile ambiguous effects.
 - [ ] **Production tool dispatch.** Port schemas, toolsets, capability checks,
   approval flows, and execution lifecycles. Validate denied actions, filesystem
   and profile scope, timeouts, and child cleanup.

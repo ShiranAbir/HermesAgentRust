@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -53,6 +54,27 @@ def main():
                     return ToolCall("fixture_echo", {"text": "Echo result"})
                 return answer(record)
 
+            durable_inputs = {}
+
+            def observe(record, respond):
+                message = record["body"]["messages"][-1]
+                if message["role"] == "user" and message["content"] in questions:
+                    rust_db = root / "rust" / "sessions.sqlite3"
+                    database = rust_db if rust_db.exists() else home / "state.db"
+                    try:
+                        with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as db:
+                            if database == rust_db:
+                                values = [json.loads(row[0]) for row in db.execute("SELECT payload FROM messages")]
+                                users = [item["content"] for item in values if item["role"] == "user"]
+                            else:
+                                users = [row[0] for row in db.execute(
+                                    "SELECT content FROM messages WHERE role = 'user'"
+                                )]
+                        durable_inputs[id(record)] = message["content"] in users
+                    except sqlite3.Error:
+                        durable_inputs[id(record)] = False
+                return respond(record)
+
             with ExitStack() as stack:
                 if args.fixture_tools:
                     from tests.agent.test_run_agent import _make_tool_defs
@@ -64,7 +86,10 @@ def main():
                     stack.enter_context(patch("tools.schemas.get_tool_definitions",
                                               return_value=_make_tool_defs("fixture_echo")))
                     stack.enter_context(patch("tools.calls.handle_function_call", side_effect=echo))
-                server = stack.enter_context(FakeLLMServer(responder, aux=answer, api_key="sk-fake-e2e"))
+                server = stack.enter_context(FakeLLMServer(
+                    lambda record: observe(record, responder),
+                    aux=lambda record: observe(record, answer), api_key="sk-fake-e2e",
+                ))
                 write_hermes_home(home, server.base_url,
                                   extra_config=OFFLINE_CONFIG + NO_BACKGROUND_REVIEW)
                 python = InProcessSession(server.base_url, home, "provider-parity")
@@ -114,6 +139,9 @@ def main():
                 check_equal("Python request count", len(python_requests), request_count)
 
                 for expected, actual in zip(python_requests, rust, strict=True):
+                    if actual["body"]["messages"][-1]["role"] == "user":
+                        check_equal("Python input durable before provider request", durable_inputs.get(id(expected)), True)
+                        check_equal("Rust input durable before provider request", durable_inputs.get(id(actual)), True)
                     check_equal("provider path", actual["path"], "/v1/chat/completions")
                     check_equal("provider auth", actual["auth"], "Bearer sk-fake-e2e")
                     check_equal("request stream flag", actual["body"]["stream"], args.stream)

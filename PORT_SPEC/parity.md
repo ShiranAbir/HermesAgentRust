@@ -46,14 +46,18 @@ cargo build --locked -p hermes-cli
 The comparison runs the Python AIAgent with the OpenAI client and tool dispatch
 scripted. It checks final response, ordered message content, tool call ID, name
 and arguments, tool result, and persisted history across resume. Rust integration
-tests also cover output event order, preservation of the prior history after a
+tests also cover output event order, prior history and unanswered input after a
 fixture failure, and contention between two opens of the same session.
 
-This slice commits a complete fixture turn in one transaction. Upstream commits
-the user input and tool intent incrementally before external effects. Incremental
-durability, interrupted-turn replay, and external tool dispatch are still
-required. Transport-level token streaming, provider behavior, wire format
-compatibility, and non-local session coordination remain in the ledger.
+Rust and upstream both save user input before the first model request. The
+loopback differential reads both databases when the provider receives the
+request. After a failed request, `chat --resume SESSION_ID --retry` reuses the
+last unanswered user input without appending it again. A completed session
+tail rejects this retry. This flag is a Rust CLI recovery entry point.
+
+Tool intent and results currently commit with the final assistant reply.
+Incremental tool durability, interrupted tool-batch recovery, and external
+tool dispatch remain open.
 
 ## Session identity
 
