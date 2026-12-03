@@ -57,7 +57,8 @@ Track the port against Nous Research Hermes Agent at
     calls as ordinary tool results.
   - [ ] Port path and backend execution scope and remaining toolsets.
     - [x] Add workspace-scoped `read_file` for UTF-8 text pagination.
-    - [ ] Port directory and document reads, redaction and read tracking, writes,
+    - [x] List workspace directories through `read_file`.
+    - [ ] Port document reads, redaction and read tracking, writes,
       search, and backend-specific file behavior.
 - [ ] **Profiles, configuration, and migration.** Port config precedence,
   credential resolution, profile lifecycle, and snapshot import into a separate

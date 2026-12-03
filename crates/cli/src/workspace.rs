@@ -11,6 +11,12 @@ use cap_std::fs::{Dir, OpenOptions};
 
 pub struct Workspace {
     root: Dir,
+    path: PathBuf,
+}
+
+pub enum WorkspaceRead {
+    File(Vec<u8>),
+    Directory { path: PathBuf, handle: Dir },
 }
 
 impl Workspace {
@@ -31,11 +37,15 @@ impl Workspace {
             return Err(scope_error("workspace and Hermes state must be separate"));
         }
         Ok(Self {
-            root: Dir::open_ambient_dir(workspace, ambient_authority())?,
+            root: Dir::open_ambient_dir(&workspace, ambient_authority())?,
+            path: workspace,
         })
     }
 
     pub fn relative_path(raw: &str) -> io::Result<PathBuf> {
+        if raw.is_empty() {
+            return Err(scope_error("expected a path inside the workspace"));
+        }
         let mut path = PathBuf::new();
         for component in Path::new(raw).components() {
             match component {
@@ -44,24 +54,33 @@ impl Workspace {
                 _ => return Err(scope_error("expected a relative path inside the workspace")),
             }
         }
-        if path.as_os_str().is_empty() || raw.ends_with(std::path::is_separator) {
-            return Err(scope_error("expected a file path inside the workspace"));
-        }
         Ok(path)
     }
 
-    pub fn read_regular(&self, path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    pub fn read(&self, path: &Path, limit: u64) -> io::Result<WorkspaceRead> {
         let mut components = path.components();
-        let name = components
-            .next_back()
-            .ok_or_else(|| scope_error("file path is empty"))?;
+        let Some(name) = components.next_back() else {
+            return Ok(WorkspaceRead::Directory {
+                path: self.path.clone(),
+                handle: self.root.try_clone()?,
+            });
+        };
         let mut directories = self.root.try_clone()?;
         for component in components {
             directories = directories.open_dir_nofollow(component.as_os_str())?;
         }
         let name = name.as_os_str();
-        if !directories.symlink_metadata(name)?.is_file() {
-            return Err(scope_error("expected an unlinked regular file"));
+        let metadata = directories.symlink_metadata(name)?;
+        if metadata.is_dir() {
+            return Ok(WorkspaceRead::Directory {
+                path: self.path.join(path),
+                handle: directories.open_dir_nofollow(name)?,
+            });
+        }
+        if !metadata.is_file() {
+            return Err(scope_error(
+                "expected an unlinked regular file or directory",
+            ));
         }
         let mut options = OpenOptions::new();
         options.read(true).follow(FollowSymlinks::No);
@@ -80,7 +99,7 @@ impl Workspace {
         if bytes.len() as u64 > limit {
             return Err(io::Error::other("file exceeds the supported read size"));
         }
-        Ok(bytes)
+        Ok(WorkspaceRead::File(bytes))
     }
 }
 

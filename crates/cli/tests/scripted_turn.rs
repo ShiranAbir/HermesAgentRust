@@ -38,6 +38,8 @@ fn native_file_tool_reads_only_workspace_files() {
     std::fs::create_dir(&project).unwrap();
     std::fs::write(project.join("notes.txt"), "one\nδ\nthree\nlast").unwrap();
     std::fs::write(project.join(".env"), "protected value").unwrap();
+    std::fs::create_dir(project.join("docs")).unwrap();
+    std::fs::write(project.join("docs").join("intro.md"), "# Hello").unwrap();
     let outside = root.join("outside.txt");
     std::fs::write(&outside, "outside workspace").unwrap();
     std::fs::hard_link(&outside, project.join("linked.txt")).unwrap();
@@ -53,6 +55,7 @@ fn native_file_tool_reads_only_workspace_files() {
     if cfg!(unix) {
         calls.push(json!({"id": "symlink", "name": "read_file", "arguments": {"path": "escape/outside.txt"}}));
     }
+    calls.push(json!({"id": "directory", "name": "read_file", "arguments": {"path": "docs"}}));
     let config = fixture(
         root,
         json!([
@@ -98,9 +101,13 @@ fn native_file_tool_reads_only_workspace_files() {
             "not_found": false,
         })
     );
-    for index in 3..(messages.len() - 1) {
+    for index in 3..(messages.len() - 2) {
         assert!(result(index)["error"].is_string());
     }
+    let listing = result(messages.len() - 2);
+    assert_eq!(listing["is_directory"], true);
+    assert_eq!(listing["total_entries"], 1);
+    assert!(listing["content"].as_str().unwrap().ends_with("intro.md"));
     assert!(!text(&transcript).contains("outside workspace"));
     assert!(!text(&transcript).contains("protected value"));
 

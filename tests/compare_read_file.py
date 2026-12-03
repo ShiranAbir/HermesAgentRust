@@ -29,6 +29,17 @@ def compare(upstream, binary, root):
     (project / "empty.txt").touch()
     (project / "wide.txt").write_bytes(("x" * 2000 + "\n").encode() * 70)
     (project / "long.txt").write_bytes(("x" * 2600 + "\nsecond\n").encode())
+    listing = project / "listing"
+    listing.mkdir()
+    (listing / "subdirectory").mkdir()
+    (listing / "file.txt").write_text("text", encoding="utf-8")
+    if os.name == "posix":
+        (listing / "two\nrows").touch()
+        (listing / "link").symlink_to("file.txt")
+    capped = project / "capped"
+    capped.mkdir()
+    for index in range(503):
+        (capped / f"f{index:03}").touch()
     cases = [
         {"path": "notes.txt", "offset": 1, "limit": 2},
         {"path": "notes.txt", "offset": 2, "limit": 9},
@@ -38,6 +49,9 @@ def compare(upstream, binary, root):
         {"path": "empty.txt"},
         {"path": "long.txt"},
         {"path": "wide.txt"},
+        {"path": "listing"},
+        {"path": "capped"},
+        {"path": "."},
     ]
     calls = [
         {"id": str(index), "name": "read_file", "arguments": case}
@@ -76,8 +90,8 @@ def main():
     binary = args.rust_binary.resolve(strict=True)
     check_equal("upstream HEAD", run("git", "-C", upstream, "rev-parse", "HEAD"), UPSTREAM)
     with TemporaryDirectory(prefix="hermes-read-file-parity-") as directory:
-        count = compare(upstream, binary, Path(directory))
-    print(f"{count} text read cases agree with pinned Python Hermes.")
+        count = compare(upstream, binary, Path(directory).resolve())
+    print(f"{count} file and directory read cases agree with pinned Python Hermes.")
 
 
 if __name__ == "__main__":
