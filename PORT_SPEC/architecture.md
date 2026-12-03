@@ -1,0 +1,59 @@
+# Rust port architecture
+
+## Ownership and data flow
+
+Use a Cargo workspace. Shared contract types sit below the runtime and adapters.
+CLI, TUI, gateway, and desktop entry points compose concrete adapters at startup.
+Agent behavior stays in the runtime. Clients consume typed events and submit
+commands over the appropriate transport.
+
+- A resolved profile supplies its storage, credential, policy, and workspace
+  scope. Acquire one turn lease per session. A turn owns its current message
+  batch, budget, cancellation token, and bounded event queue.
+- The runtime prepares model requests and handles model events, ordered tool
+  results, and finalization. Providers own wire conversion and error
+  classification. The tool dispatcher validates schemas and checks authorization
+  immediately before invoking effects.
+- Persistence is profile-scoped behind typed repository methods, with SQLite via
+  the safe rusqlite interface. Separate blocking SQLite work from Tokio's async
+  executor. Define the durable outcome and retry behavior for each effect before
+  wiring it into turn or scheduled-job recovery.
+- Use Axum at the HTTP boundary. Keep gateway ticketing, RPC request and event
+  envelopes, stdio and WebSocket behavior, and raw PTY contracts compatible.
+  Use Ratatui for the terminal client, Dioxus for shared Rust/Wasm views, and
+  Tauri for the desktop host.
+- Port bundled Python plugins to Rust. Expose published plugin capabilities
+  through an explicitly enabled external Python worker. The worker receives
+  scoped credentials and a bounded protocol and runs with OS isolation. Require
+  capability checks in the host and terminate stalled workers.
+
+## Compatibility, safety, and performance
+
+Preserve observable CLI behavior, wire formats, config precedence, and existing
+feature semantics where recorded in the parity ledger. Import a consistent
+upstream profile snapshot into a separate store. Preserve supported IDs and
+relationships, validate before promotion, and keep cron and outbound delivery
+disabled until cutover. Reject incomplete or unsupported imports with actionable
+errors. Keep credentials out of errors, traces, and fixtures.
+
+Forbid unsafe code throughout first-party Rust, including tests and build scripts.
+Use reviewed dependency APIs for SQLite, PTYs, and operating system integration.
+The normal Rust runtime starts without Python. Python is needed for differential
+tests and explicitly enabled compatibility features.
+
+Track cold startup, first event with a scripted provider, large-session resume,
+peak memory, and concurrent gateway throughput using comparable release builds.
+Profile allocation and I/O before optimizing. Preserve event order, cancellation,
+and durable state semantics when changing performance-sensitive paths.
+
+## Landing order
+
+1. Typed contracts, deterministic model/tool adapter, durable session, CLI turn.
+2. State import, configuration, model providers, session lifecycle, context, and memory.
+3. Toolsets and approvals, execution, MCP, scheduling, gateway, and plugin ecosystem.
+4. TUI, dashboard, desktop, platform packaging, and release validation.
+
+Start each feature from `dev/port` on `feature/<area>-<name>`. Compare against
+the pinned upstream and record the evidence in the ledger. An independent
+designer code review and passing applicable checks are required before merging
+into `dev/port`.
