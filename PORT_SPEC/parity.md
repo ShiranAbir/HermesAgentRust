@@ -343,3 +343,19 @@ header. Rust tests cover distinct contiguous matches and benign names.
 Overlapping matches, keys split by control characters or line breaks,
 the SendGrid pattern, runtime-registered patterns, and non-prefix credential
 shapes remain open.
+
+## Private-key blocks
+
+Workspace file reads track PEM and PGP private-key delimiters before selecting
+the requested page. A block appears as one redaction marker when the page
+intersects it, while line numbers and continuation offsets still refer to the
+source file. Content searches exclude lines in a recognized private-key block
+from matches and counts. This closes the partial-page and search gaps observed
+in the pinned implementation, which does its private-key masking after
+extracting output.
+
+`tests/compare_read_file.py` compares a complete PEM block with pinned Python.
+Rust tests cover partial pages, an unterminated block, and both matching-line
+and count searches over a PGP block. Inline text on delimiter lines is
+redacted with the rest of the line. PuTTY, age, and base64-encoded PEM formats
+remain open.
