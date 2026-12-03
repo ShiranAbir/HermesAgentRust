@@ -8,7 +8,7 @@ use serde_json::Value;
 use crate::directory;
 use crate::workspace::{Workspace, WorkspaceRead};
 
-const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_LINES: usize = 2_000;
 const MAX_LINE_CHARS: usize = 2_000;
 const MAX_OUTPUT_CHARS: usize = 100_000;
