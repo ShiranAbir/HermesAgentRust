@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod fixture;
+mod profiles;
 
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -12,6 +13,7 @@ use fixture::{FixtureModel, FixtureTools};
 use hermes_contracts::{SessionId, TurnEvent};
 use hermes_runtime::{Session, TurnLimits, run_turn};
 use hermes_sqlite::SqliteSession;
+use profiles::Profiles;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -20,6 +22,8 @@ use tokio_util::sync::CancellationToken;
 struct Cli {
     #[arg(long, env = "HERMES_RUST_HOME", global = true)]
     state_dir: Option<PathBuf>,
+    #[arg(short, long, global = true)]
+    profile: Option<String>,
     #[command(subcommand)]
     action: Action,
 }
@@ -39,6 +43,18 @@ enum Action {
     },
     /// Inspect a Rust session transcript as JSON.
     Transcript { session: SessionId },
+    /// Create, list, or select an isolated Rust profile.
+    Profile {
+        #[command(subcommand)]
+        action: ProfileAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum ProfileAction {
+    Create { name: String },
+    Use { name: String },
+    List,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -48,6 +64,8 @@ async fn main() -> Result<()> {
         .state_dir
         .context("set --state-dir or HERMES_RUST_HOME")?;
 
+    let profiles = Profiles::at(root)?;
+
     match cli.action {
         Action::Chat {
             query,
@@ -55,6 +73,7 @@ async fn main() -> Result<()> {
             fixture,
             json,
         } => {
+            let root = profiles.select(cli.profile.as_deref())?;
             let mut model = FixtureModel::open(&fixture)?;
             let is_resume = resume.is_some();
             let id = resume.unwrap_or_else(SessionId::new_interactive);
@@ -108,6 +127,7 @@ async fn main() -> Result<()> {
             }
         }
         Action::Transcript { session } => {
+            let root = profiles.select(cli.profile.as_deref())?;
             let session = SqliteSession::open(root, session, true)
                 .await
                 .map_err(anyhow::Error::from_boxed)
@@ -117,6 +137,18 @@ async fn main() -> Result<()> {
             serde_json::to_writer(&mut stdout, &messages)?;
             writeln!(stdout)?;
         }
+        Action::Profile { action } => match action {
+            ProfileAction::Create { name } => {
+                let path = profiles.create(&name)?;
+                println!("{}", path.display());
+            }
+            ProfileAction::Use { name } => profiles.set_active(&name)?,
+            ProfileAction::List => {
+                for (name, active) in profiles.list()? {
+                    println!("{name}{}", if active { " (active)" } else { "" });
+                }
+            }
+        },
     }
 
     Ok(())

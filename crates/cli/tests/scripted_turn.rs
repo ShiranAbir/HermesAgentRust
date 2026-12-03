@@ -140,3 +140,59 @@ fn failed_resumed_turn_preserves_the_previous_transcript() {
     let after = run(root, &["transcript", session]);
     assert_eq!(text(&before), text(&after));
 }
+
+#[test]
+fn isolates_profiles_and_resolves_explicit_pin_then_sticky_selection() {
+    let directory = TempDir::new().unwrap();
+    let root = directory.path();
+    let state = root.join("state");
+    let path = fixture(
+        root,
+        json!([{"reply": {"type": "text", "chunks": ["saved"]}}]),
+    );
+
+    let output = run(root, &["profile", "create", " Work "]);
+    assert!(text(&output).trim().ends_with("work"));
+    assert!(run(root, &["profile", "use", "work"]).status.success());
+
+    let output = run(
+        root,
+        &["chat", "-q", "profile work", "--fixture", &path, "--json"],
+    );
+    let terminal: Value = serde_json::from_str(text(&output).lines().last().unwrap()).unwrap();
+    let session = terminal["session_id"].as_str().unwrap();
+    assert!(state.join("profiles/work/sessions.sqlite3").is_file());
+    assert!(!state.join("sessions.sqlite3").exists());
+
+    assert!(run(root, &["transcript", session]).status.success());
+    assert!(
+        !run(root, &["--profile", "default", "transcript", session])
+            .status
+            .success()
+    );
+    assert!(run(root, &["profile", "use", "default"]).status.success());
+    assert!(!state.join("active_profile").exists());
+    assert!(
+        run(root, &["-p", "WORK", "transcript", session])
+            .status
+            .success()
+    );
+
+    let from_pin = Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .arg("--state-dir")
+        .arg(state.join("profiles/work"))
+        .args(["transcript", session])
+        .output()
+        .unwrap();
+    assert!(from_pin.status.success());
+    assert!(
+        !run(root, &["-p", "../other", "transcript", session])
+            .status
+            .success()
+    );
+
+    std::fs::write(state.join("active_profile"), "gone\n").unwrap();
+    let stale = run(root, &["transcript", session]);
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("profile gone is unavailable"));
+}

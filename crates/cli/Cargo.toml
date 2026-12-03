@@ -17,12 +17,10 @@ hermes-runtime.workspace = true
 hermes-sqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 
 [[bin]]
 name = "hermes"
 path = "src/main.rs"
-
-[dev-dependencies]
-tempfile.workspace = true
