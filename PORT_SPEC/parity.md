@@ -88,4 +88,7 @@ This verifies selection precedence and root layout for the fixture CLI. Profile
 creation currently publishes the config marker atomically. Recovery from an
 interruption before marker publication, the full upstream identity-marker and
 tombstone rules, profile cloning, gateway lifecycle, launcher spelling, and
-credential handling remain open. Linked files are rejected in the Rust store.
+credential handling remain open. The Rust store rejects preexisting symlinks and reparse points and rejects
+hard links on Unix. This scope assumes the Rust profile tree is owned by the
+launching account. Concurrent hostile filesystem replacement and Windows hard
+link detection remain open.

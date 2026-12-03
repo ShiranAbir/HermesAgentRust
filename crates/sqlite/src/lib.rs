@@ -99,10 +99,20 @@ impl SqliteSession {
 fn check_local_file(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
-            if !metadata.is_file() || path.canonicalize()? != path {
+            if !metadata.is_file() {
                 return Err(io::Error::other(
                     "database and lock files must be local regular files",
                 ));
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+                if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    return Err(io::Error::other(
+                        "database and lock files cannot be reparse points",
+                    ));
+                }
             }
             #[cfg(unix)]
             {
