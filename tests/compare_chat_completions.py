@@ -54,25 +54,27 @@ def main():
                     return ToolCall("fixture_echo", {"text": "Echo result"})
                 return answer(record)
 
-            durable_inputs = {}
+            durable_messages = {}
 
             def observe(record, respond):
                 message = record["body"]["messages"][-1]
-                if message["role"] == "user" and message["content"] in questions:
+                role = message["role"]
+                if role == "tool" or (role == "user" and message["content"] in questions):
                     rust_db = root / "rust" / "sessions.sqlite3"
                     database = rust_db if rust_db.exists() else home / "state.db"
                     try:
                         with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as db:
                             if database == rust_db:
                                 values = [json.loads(row[0]) for row in db.execute("SELECT payload FROM messages")]
-                                users = [item["content"] for item in values if item["role"] == "user"]
+                                rows = [(item["role"], item["content"], item.get("tool_call_id"))
+                                        for item in values if item["role"] == role]
                             else:
-                                users = [row[0] for row in db.execute(
-                                    "SELECT content FROM messages WHERE role = 'user'"
-                                )]
-                        durable_inputs[id(record)] = message["content"] in users
+                                rows = db.execute(
+                                    "SELECT role, content, tool_call_id FROM messages WHERE role = ?", (role,)
+                                ).fetchall()
+                        durable_messages[id(record)] = (role, message["content"], message.get("tool_call_id")) in rows
                     except sqlite3.Error:
-                        durable_inputs[id(record)] = False
+                        durable_messages[id(record)] = False
                 return respond(record)
 
             with ExitStack() as stack:
@@ -139,9 +141,9 @@ def main():
                 check_equal("Python request count", len(python_requests), request_count)
 
                 for expected, actual in zip(python_requests, rust, strict=True):
-                    if actual["body"]["messages"][-1]["role"] == "user":
-                        check_equal("Python input durable before provider request", durable_inputs.get(id(expected)), True)
-                        check_equal("Rust input durable before provider request", durable_inputs.get(id(actual)), True)
+                    if actual["body"]["messages"][-1]["role"] in {"user", "tool"}:
+                        check_equal("Python message durable before provider request", durable_messages.get(id(expected)), True)
+                        check_equal("Rust message durable before provider request", durable_messages.get(id(actual)), True)
                     check_equal("provider path", actual["path"], "/v1/chat/completions")
                     check_equal("provider auth", actual["auth"], "Bearer sk-fake-e2e")
                     check_equal("request stream flag", actual["body"]["stream"], args.stream)

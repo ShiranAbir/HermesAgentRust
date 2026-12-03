@@ -2,11 +2,13 @@
 
 use std::collections::HashSet;
 use std::error::Error;
+use std::pin::Pin;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use hermes_contracts::{Message, ModelReply, SessionId, ToolCall, TurnEvent};
 use tokio::sync::mpsc;
+use tokio::time::Sleep;
 use tokio_util::sync::CancellationToken;
 
 pub type AdapterError = Box<dyn Error + Send + Sync>;
@@ -42,6 +44,7 @@ impl TextOutput<'_> {
 /// Fixture-only dispatch. Implementations must be deterministic and have no external effects.
 /// Real tools need a durable execution checkpoint and a separate dispatcher.
 pub trait FixtureTool: Sync {
+    fn validate(&self, call: &ToolCall) -> Result<(), AdapterError>;
     async fn invoke(&self, call: &ToolCall) -> Result<String, AdapterError>;
 }
 
@@ -61,6 +64,10 @@ pub enum TurnError {
     Deadline,
     #[error("there is no unanswered user input to retry")]
     NoPendingInput,
+    #[error("retry the unfinished tool batch before sending new input")]
+    PendingTools,
+    #[error("session contains inconsistent tool results")]
+    InvalidToolHistory,
     #[error("turn exceeded its model call budget")]
     Budget,
     #[error("model returned an empty response")]
@@ -89,6 +96,11 @@ pub enum TurnInput {
     Retry,
 }
 
+enum ModelStep {
+    Text(String),
+    Tools(Vec<ToolCall>),
+}
+
 pub struct CommittedTurn {
     pub session_id: SessionId,
     pub response: String,
@@ -111,18 +123,48 @@ pub async fn run_turn(
         () = &mut deadline => return Err(TurnError::Deadline),
         result = session.load() => result.map_err(adapter("load session"))?,
     };
-    if let TurnInput::New(content) = input {
-        let message = Message::User { content };
-        session
-            .append(std::slice::from_ref(&message))
-            .await
-            .map_err(adapter("save user input"))?;
-        transcript.push(message);
-    } else if !matches!(transcript.last(), Some(Message::User { .. })) {
-        return Err(TurnError::NoPendingInput);
-    }
-    let existing_len = transcript.len();
+    let last_user = transcript
+        .iter()
+        .rposition(|message| matches!(message, Message::User { .. }));
+    let turn_tail = last_user.map_or(&[][..], |index| &transcript[index + 1..]);
+    let pending = pending_tools(turn_tail)?;
     let mut call_ids = HashSet::new();
+    match input {
+        TurnInput::New(content) => {
+            if !pending.is_empty() {
+                return Err(TurnError::PendingTools);
+            }
+            let message = Message::User { content };
+            session
+                .append(std::slice::from_ref(&message))
+                .await
+                .map_err(adapter("save user input"))?;
+            transcript.push(message);
+        }
+        TurnInput::Retry => {
+            if last_user.is_none() || matches!(transcript.last(), Some(Message::Assistant { .. })) {
+                return Err(TurnError::NoPendingInput);
+            }
+            for message in turn_tail {
+                if let Message::AssistantToolCalls { calls } = message {
+                    call_ids.extend(calls.iter().map(|call| call.id.clone()));
+                }
+            }
+            for call in &pending {
+                tools.validate(call).map_err(adapter("tool"))?;
+            }
+            execute_tools(
+                pending,
+                tools,
+                session,
+                &mut transcript,
+                &events,
+                &cancel,
+                deadline.as_mut(),
+            )
+            .await?;
+        }
+    }
 
     for _ in 0..limits.max_model_calls {
         let step = async {
@@ -130,11 +172,11 @@ pub async fn run_turn(
                 events: &events,
                 response: String::new(),
             };
-            match model
+            let reply = model
                 .reply(&transcript, &mut output)
                 .await
-                .map_err(adapter("model"))?
-            {
+                .map_err(adapter("model"))?;
+            match reply {
                 ModelReply::Text { chunks } => {
                     if output.response.trim().is_empty()
                         && chunks.iter().all(|chunk| chunk.trim().is_empty())
@@ -144,70 +186,136 @@ pub async fn run_turn(
                     for delta in chunks {
                         output.push(delta).await?;
                     }
-                    let response = output.response;
-                    transcript.push(Message::Assistant {
-                        content: response.clone(),
-                    });
-                    Ok(Some(response))
+                    Ok(ModelStep::Text(output.response))
                 }
-                ModelReply::ToolCalls { calls } => {
-                    if calls.is_empty()
-                        || calls
-                            .iter()
-                            .any(|call| call.id.is_empty() || !call_ids.insert(call.id.clone()))
-                    {
-                        return Err(TurnError::InvalidCall);
-                    }
-                    let mut results = Vec::with_capacity(calls.len());
-                    for call in &calls {
-                        emit(
-                            &events,
-                            TurnEvent::ToolStarted {
-                                id: call.id.clone(),
-                                name: call.name.clone(),
-                            },
-                        )
-                        .await?;
-                        let content = tools.invoke(call).await.map_err(adapter("tool"))?;
-                        emit(
-                            &events,
-                            TurnEvent::ToolFinished {
-                                id: call.id.clone(),
-                            },
-                        )
-                        .await?;
-                        results.push(Message::Tool {
-                            tool_call_id: call.id.clone(),
-                            content,
-                        });
-                    }
-                    transcript.push(Message::AssistantToolCalls { calls });
-                    transcript.extend(results);
-                    Ok(None)
-                }
+                ModelReply::ToolCalls { calls } => Ok(ModelStep::Tools(calls)),
             }
         };
-
-        let response = tokio::select! {
+        let outcome = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(TurnError::Cancelled),
             () = &mut deadline => return Err(TurnError::Deadline),
             result = step => result?,
         };
-        if let Some(response) = response {
-            // Once persistence starts, wait for its result even if the caller cancels.
-            session
-                .append(&transcript[existing_len..])
-                .await
-                .map_err(adapter("commit turn"))?;
-            return Ok(CommittedTurn {
-                session_id: session.id().clone(),
-                response,
-            });
+        match outcome {
+            ModelStep::Text(response) => {
+                let message = Message::Assistant {
+                    content: response.clone(),
+                };
+                session
+                    .append(&[message])
+                    .await
+                    .map_err(adapter("commit turn"))?;
+                return Ok(CommittedTurn {
+                    session_id: session.id().clone(),
+                    response,
+                });
+            }
+            ModelStep::Tools(calls) => {
+                if calls.is_empty()
+                    || calls
+                        .iter()
+                        .any(|call| call.id.is_empty() || !call_ids.insert(call.id.clone()))
+                {
+                    return Err(TurnError::InvalidCall);
+                }
+                for call in &calls {
+                    tools.validate(call).map_err(adapter("tool"))?;
+                }
+                let intent = Message::AssistantToolCalls {
+                    calls: calls.clone(),
+                };
+                session
+                    .append(std::slice::from_ref(&intent))
+                    .await
+                    .map_err(adapter("save tool intent"))?;
+                transcript.push(intent);
+                execute_tools(
+                    calls,
+                    tools,
+                    session,
+                    &mut transcript,
+                    &events,
+                    &cancel,
+                    deadline.as_mut(),
+                )
+                .await?;
+            }
         }
     }
 
     Err(TurnError::Budget)
+}
+
+fn pending_tools(tail: &[Message]) -> Result<Vec<ToolCall>, TurnError> {
+    if matches!(tail.last(), Some(Message::Assistant { .. })) {
+        return Ok(Vec::new());
+    }
+    let Some((index, calls)) =
+        tail.iter()
+            .enumerate()
+            .rev()
+            .find_map(|(index, message)| match message {
+                Message::AssistantToolCalls { calls } => Some((index, calls)),
+                _ => None,
+            })
+    else {
+        return Ok(Vec::new());
+    };
+    let results = &tail[index + 1..];
+    if results.len() > calls.len() || results.iter().zip(calls).any(|(result, call)| {
+        !matches!(result, Message::Tool { tool_call_id, .. } if tool_call_id == &call.id)
+    }) {
+        return Err(TurnError::InvalidToolHistory);
+    }
+    Ok(calls[results.len()..].to_vec())
+}
+
+async fn execute_tools(
+    calls: Vec<ToolCall>,
+    tools: &impl FixtureTool,
+    session: &mut impl Session,
+    transcript: &mut Vec<Message>,
+    events: &mpsc::Sender<TurnEvent>,
+    cancel: &CancellationToken,
+    mut deadline: Pin<&mut Sleep>,
+) -> Result<(), TurnError> {
+    for call in calls {
+        let invoke = async {
+            emit(
+                events,
+                TurnEvent::ToolStarted {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                },
+            )
+            .await?;
+            tools.invoke(&call).await.map_err(adapter("tool"))
+        };
+        let content = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(TurnError::Cancelled),
+            () = &mut deadline => return Err(TurnError::Deadline),
+            result = invoke => result?,
+        };
+        let result = Message::Tool {
+            tool_call_id: call.id.clone(),
+            content,
+        };
+        session
+            .append(std::slice::from_ref(&result))
+            .await
+            .map_err(adapter("save tool result"))?;
+        transcript.push(result);
+        let finished = emit(events, TurnEvent::ToolFinished { id: call.id });
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(TurnError::Cancelled),
+            () = &mut deadline => return Err(TurnError::Deadline),
+            result = finished => result?,
+        }
+    }
+    Ok(())
 }
 
 async fn emit(events: &mpsc::Sender<TurnEvent>, event: TurnEvent) -> Result<(), TurnError> {
