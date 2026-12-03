@@ -102,12 +102,14 @@ Set `HERMES_CHAT_COMPLETIONS_API_KEY` to supply a bearer token for that endpoint
 The adapter uses HTTPS or loopback HTTP and rejects redirects. It replays text
 sessions and commits completed assistant replies to the selected Rust profile.
 Use `--stream` to opt into text deltas over Server-Sent Events. A streamed
-reply needs a successful stop frame before it can be persisted. Tool calling,
-model routing, and upstream configuration
+reply needs a successful stop frame before it can be persisted. Use `--fixture-tools` to expose the side-effect-free `fixture_echo` tool
+in buffered or streamed mode. Keep that flag when resuming a tool session.
+Mixed text and tool responses, production tools, model routing, and upstream configuration
 and credential resolution remain separate features.
 
 Run the differential comparison with the pinned upstream virtual environment.
-Append `--stream` to exercise the streaming path:
+Append `--stream` to exercise streaming and `--fixture-tools` to compare
+tool invocation, result replay, and resume:
 
 ```sh
 cargo build --locked -p hermes-cli

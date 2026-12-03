@@ -8,6 +8,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
+from contextlib import ExitStack
 
 from compare_scripted_turn import UPSTREAM, check_equal
 
@@ -17,6 +18,7 @@ def main():
     parser.add_argument("--upstream", required=True, type=Path)
     parser.add_argument("--rust-binary", required=True, type=Path)
     parser.add_argument("--stream", action="store_true")
+    parser.add_argument("--fixture-tools", action="store_true")
     args = parser.parse_args()
     upstream = args.upstream.resolve(strict=True)
     check_equal("upstream HEAD", subprocess.check_output(
@@ -36,7 +38,7 @@ def main():
             from tests.e2e.core.history._helpers import (
                 InProcessSession, NO_BACKGROUND_REVIEW, OFFLINE_CONFIG,
             )
-            from tests.fakes.fake_llm_provider import FakeLLMServer, Text, write_hermes_home
+            from tests.fakes.fake_llm_provider import FakeLLMServer, Text, ToolCall, write_hermes_home
 
             questions = ["First question.", "Follow-up."]
             answers = ["First answer.", "Second answer."]
@@ -45,7 +47,24 @@ def main():
                 prompt = next((m["content"] for m in reversed(messages) if m["role"] == "user"), "")
                 return Text(dict(zip(questions, answers)).get(prompt, "auxiliary"))
 
-            with FakeLLMServer(answer, aux=answer, api_key="sk-fake-e2e") as server:
+            def responder(record):
+                last = record["body"]["messages"][-1]
+                if args.fixture_tools and last["role"] == "user" and last["content"] == questions[0]:
+                    return ToolCall("fixture_echo", {"text": "Echo result"})
+                return answer(record)
+
+            with ExitStack() as stack:
+                if args.fixture_tools:
+                    from tests.agent.test_run_agent import _make_tool_defs
+
+                    def echo(name, arguments, *_args, **_kwargs):
+                        check_equal("upstream tool name", name, "fixture_echo")
+                        return arguments["text"]
+
+                    stack.enter_context(patch("tools.schemas.get_tool_definitions",
+                                              return_value=_make_tool_defs("fixture_echo")))
+                    stack.enter_context(patch("tools.calls.handle_function_call", side_effect=echo))
+                server = stack.enter_context(FakeLLMServer(responder, aux=answer, api_key="sk-fake-e2e"))
                 write_hermes_home(home, server.base_url,
                                   extra_config=OFFLINE_CONFIG + NO_BACKGROUND_REVIEW)
                 python = InProcessSession(server.base_url, home, "provider-parity")
@@ -61,32 +80,55 @@ def main():
                         str(binary), "--state-dir", str(root / "rust"), "chat", "-q", query,
                         "--model", "fake-model", "--base-url", server.base_url + "/", "--json",
                         *session, *(["--stream"] if args.stream else []),
+                        *(["--fixture-tools"] if args.fixture_tools else []),
                     ], text=True, timeout=30)
                     event = json.loads(output.splitlines()[-1])
                     check_equal("committed answer", event["response"], expected)
                     session = ["--resume", event["session_id"]]
 
                 rust = server.requests[requests_before_rust:]
+
                 def conversation(record):
-                    return [(msg["role"], msg["content"]) for msg in record["body"]["messages"]
-                            if msg["role"] in {"user", "assistant"}]
+                    history = []
+                    call_ids = {}
+                    for message in record["body"]["messages"]:
+                        role = message["role"]
+                        if role == "assistant" and message.get("tool_calls"):
+                            calls = []
+                            for call in message["tool_calls"]:
+                                call_ids[call["id"]] = len(call_ids)
+                                function = call["function"]
+                                calls.append((call_ids[call["id"]], function["name"],
+                                              json.loads(function["arguments"])))
+                            history.append((role, calls))
+                        elif role == "tool":
+                            history.append((role, call_ids[message["tool_call_id"]], message["content"]))
+                        elif role in {"user", "assistant"}:
+                            history.append((role, message["content"]))
+                    return history
 
                 python_requests = [req for req in server.requests[:requests_before_rust]
-                                   if req["kind"] == "main" and req["body"].get("model") == "fake-model"
-                                   and conversation(req)[-1:] in [[("user", q)] for q in questions]]
-                check_equal("Rust request count", len(rust), 2)
-
-                check_equal("Python request count", len(python_requests), 2)
+                                   if req["kind"] == "main" and req["body"].get("model") == "fake-model"]
+                request_count = 3 if args.fixture_tools else 2
+                check_equal("Rust request count", len(rust), request_count)
+                check_equal("Python request count", len(python_requests), request_count)
 
                 for expected, actual in zip(python_requests, rust, strict=True):
                     check_equal("provider path", actual["path"], "/v1/chat/completions")
                     check_equal("provider auth", actual["auth"], "Bearer sk-fake-e2e")
                     check_equal("request stream flag", actual["body"]["stream"], args.stream)
-                    check_equal("tool declarations absent", "tools" in actual["body"], False)
+                    check_equal("tool declarations present", "tools" in actual["body"], args.fixture_tools)
+                    if args.fixture_tools:
+                        check_equal("advertised tool", actual["body"]["tools"][0]["function"]["name"],
+                                    "fixture_echo")
                     check_equal("model request conversation", conversation(actual), conversation(expected))
-                check_equal("resumed history", conversation(rust[-1]), [
-                    ("user", questions[0]), ("assistant", answers[0]), ("user", questions[1]),
-                ])
+                resumed = [("user", questions[0])]
+                if args.fixture_tools:
+                    resumed.extend([("assistant", [(0, "fixture_echo", {"text": "Echo result"})]),
+                                    ("tool", 0, "Echo result")])
+                resumed.extend([("assistant", answers[0]), ("user", questions[1])])
+                check_equal("resumed history", conversation(rust[-1]), resumed)
+
     print("OpenAI-compatible text turns and resume agree with pinned Python upstream.")
 
 

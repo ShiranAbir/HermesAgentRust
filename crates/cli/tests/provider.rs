@@ -146,3 +146,90 @@ fn read_request(socket: &std::net::TcpStream) -> (Vec<String>, serde_json::Value
     let request = serde_json::from_slice(&request).unwrap();
     (headers, request)
 }
+
+#[test]
+fn streamed_tool_fragments_replay_in_call_index_order() {
+    use serde_json::json;
+
+    let home = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        for turn in 0..2 {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let (_, request) = read_request(&socket);
+            assert_eq!(request["tools"][0]["function"]["name"], "fixture_echo");
+            let frames = if turn == 0 {
+                vec![
+                    json!({"choices":[{"index":0,"delta":{"tool_calls":[
+                        {"index":1,"id":"second","type":"function","function":{"name":"fixture_echo","arguments":"{\"text\":\"b"}},
+                        {"index":0,"id":"first","type":"function","function":{"name":"fixture_echo","arguments":"{\"text\":\"a"}}
+                    ]}}]}),
+                    json!({"choices":[{"index":0,"delta":{"tool_calls":[
+                        {"index":0,"function":{"arguments":"\"}"}},
+                        {"index":1,"function":{"arguments":"\"}"}}
+                    ]},"finish_reason":"tool_calls"}]}),
+                ]
+            } else {
+                let messages = request["messages"].as_array().unwrap();
+                assert_eq!(messages.len(), 4);
+                assert_eq!(messages[1]["tool_calls"][0]["id"], "first");
+                assert_eq!(messages[1]["tool_calls"][1]["id"], "second");
+                assert_eq!(
+                    messages[2],
+                    json!({"role":"tool","tool_call_id":"first","content":"a"})
+                );
+                assert_eq!(
+                    messages[3],
+                    json!({"role":"tool","tool_call_id":"second","content":"b"})
+                );
+                vec![
+                    json!({"choices":[{"index":0,"delta":{"content":"Done"},"finish_reason":"stop"}]}),
+                ]
+            };
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            for frame in frames {
+                write!(socket, "data: {frame}\n\n").unwrap();
+            }
+            write!(socket, "data: [DONE]\n\n").unwrap();
+        }
+    });
+    let output = Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .arg("--state-dir")
+        .arg(home.path())
+        .args([
+            "chat",
+            "-q",
+            "Hi",
+            "--model",
+            "test",
+            "--base-url",
+            &base,
+            "--stream",
+            "--fixture-tools",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    server.join().unwrap();
+    let events: Vec<serde_json::Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events[0]["id"], "first");
+    assert_eq!(events[2]["id"], "second");
+    assert_eq!(events.last().unwrap()["response"], "Done");
+}
