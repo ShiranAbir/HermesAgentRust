@@ -12,6 +12,8 @@ workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 clap.workspace = true
+eventsource-stream = "0.2"
+futures-util = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 hermes-contracts.workspace = true
 hermes-runtime.workspace = true

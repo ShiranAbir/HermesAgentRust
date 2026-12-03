@@ -28,7 +28,11 @@ impl FixtureModel {
 
 #[async_trait]
 impl Model for FixtureModel {
-    async fn reply(&mut self, messages: &[Message]) -> Result<ModelReply, AdapterError> {
+    async fn reply(
+        &mut self,
+        messages: &[Message],
+        _output: &mut hermes_runtime::TextOutput<'_>,
+    ) -> Result<ModelReply, AdapterError> {
         let step = self.0.pop_front().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::UnexpectedEof,

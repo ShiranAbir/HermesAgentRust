@@ -16,6 +16,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--upstream", required=True, type=Path)
     parser.add_argument("--rust-binary", required=True, type=Path)
+    parser.add_argument("--stream", action="store_true")
     args = parser.parse_args()
     upstream = args.upstream.resolve(strict=True)
     check_equal("upstream HEAD", subprocess.check_output(
@@ -59,7 +60,7 @@ def main():
                     output = subprocess.check_output([
                         str(binary), "--state-dir", str(root / "rust"), "chat", "-q", query,
                         "--model", "fake-model", "--base-url", server.base_url + "/", "--json",
-                        *session,
+                        *session, *(["--stream"] if args.stream else []),
                     ], text=True, timeout=30)
                     event = json.loads(output.splitlines()[-1])
                     check_equal("committed answer", event["response"], expected)
@@ -80,7 +81,7 @@ def main():
                 for expected, actual in zip(python_requests, rust, strict=True):
                     check_equal("provider path", actual["path"], "/v1/chat/completions")
                     check_equal("provider auth", actual["auth"], "Bearer sk-fake-e2e")
-                    check_equal("nonstreaming request", actual["body"]["stream"], False)
+                    check_equal("request stream flag", actual["body"]["stream"], args.stream)
                     check_equal("tool declarations absent", "tools" in actual["body"], False)
                     check_equal("model request conversation", conversation(actual), conversation(expected))
                 check_equal("resumed history", conversation(rust[-1]), [

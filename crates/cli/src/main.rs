@@ -44,6 +44,8 @@ enum Action {
         model: Option<String>,
         #[arg(long, requires = "model")]
         base_url: Option<String>,
+        #[arg(long, requires = "model")]
+        stream: bool,
         #[arg(long)]
         json: bool,
     },
@@ -79,6 +81,7 @@ async fn main() -> Result<()> {
             fixture,
             model,
             base_url,
+            stream,
             json,
         } => {
             let root = profiles.select(cli.profile.as_deref())?;
@@ -87,6 +90,7 @@ async fn main() -> Result<()> {
                 None => ChatModel::Completions(Completions::new(
                     &base_url.context("missing --base-url")?,
                     model.context("missing --model")?,
+                    stream,
                 )?),
             };
             let is_resume = resume.is_some();
