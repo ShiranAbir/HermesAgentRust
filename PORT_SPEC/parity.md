@@ -8,7 +8,7 @@ for every verified row.
 
 | Capability | Upstream reference | Acceptance evidence | Status |
 | --- | --- | --- | --- |
-| CLI turn, streaming, tool result, resume | `run_agent.py`, `agent/conversation_loop.py`, `hermes_cli/main.py` | Scripted model and tool, event order, transcript across processes | Planned |
+| CLI turn, streaming, tool result, resume | `run_agent.py`, `agent/conversation_loop.py`, `hermes_cli/main.py` | Differential comparison below, CLI event and failure tests, local contention test | Implemented for the scripted slice |
 | Config, profiles, authentication, import, session lifecycle | `hermes_cli/`, `hermes_state.py`, `persistence/` | Precedence, profile isolation, ID preservation, rollback, restart | Planned |
 | Providers, routing, context, memory, delegation | `agent/`, `providers/`, `plugins/` | Request and event replay, retry limits, cancellation, context and budget boundaries | Planned |
 | Tools, approvals, execution backends | `tools/`, `approval/`, `terminal_backends/` | Catalog and result contracts, admission, capability scope, process cleanup | Planned |
@@ -20,3 +20,33 @@ for every verified row.
 Record comparison failures and unavailable live credentials as open items.
 Normalize nondeterministic values only where the underlying contract allows it.
 Full parity requires reviewed evidence across the complete feature inventory.
+
+## Scripted turn foundation
+
+Use an explicit state directory for the Rust fixture profile. The CLI accepts
+`chat -q TEXT --fixture PATH`, `--resume SESSION_ID`, and `--json`. Each fixture
+step supplies a text reply as chunks or a batch of calls to the pure
+`fixture_echo` tool. The transcript command exposes the logical fixture history.
+The first-party Rust build uses the workspace's forbidden unsafe lint.
+
+With the pinned Python checkout initialized via
+`uv sync --locked --no-default-groups --group dev`, run the direct comparison
+from the Rust checkout:
+
+```sh
+cargo build --locked -p hermes-cli
+/path/to/hermes-upstream/.venv/bin/python tests/compare_scripted_turn.py \
+  --upstream /path/to/hermes-upstream --rust-binary target/debug/hermes
+```
+
+The comparison runs the Python AIAgent with the OpenAI client and tool dispatch
+scripted. It checks final response, ordered message content, tool call ID, name
+and arguments, tool result, and persisted history across resume. Rust integration
+tests also cover output event order, preservation of the prior history after a
+fixture failure, and contention between two opens of the same session.
+
+This slice commits a complete fixture turn in one transaction. Upstream commits
+the user input and tool intent incrementally before external effects. Incremental
+durability, interrupted-turn replay, and external tool dispatch are still
+required. Transport-level token streaming, provider behavior, wire format
+compatibility, and non-local session coordination remain in the ledger.
