@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod fixture;
+mod model;
 mod profiles;
 
 use std::io::{self, Write};
@@ -13,6 +14,7 @@ use fixture::{FixtureModel, FixtureTools};
 use hermes_contracts::{SessionId, TurnEvent};
 use hermes_runtime::{Session, TurnLimits, run_turn};
 use hermes_sqlite::SqliteSession;
+use model::{ChatModel, Completions};
 use profiles::Profiles;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -30,14 +32,18 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
-    /// Run a scripted model turn for local development.
+    /// Run a model turn.
     Chat {
         #[arg(short, long)]
         query: String,
         #[arg(short, long)]
         resume: Option<SessionId>,
-        #[arg(long)]
-        fixture: PathBuf,
+        #[arg(long, conflicts_with_all = ["model", "base_url"], required_unless_present = "model")]
+        fixture: Option<PathBuf>,
+        #[arg(long, requires = "base_url")]
+        model: Option<String>,
+        #[arg(long, requires = "model")]
+        base_url: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -71,10 +77,18 @@ async fn main() -> Result<()> {
             query,
             resume,
             fixture,
+            model,
+            base_url,
             json,
         } => {
             let root = profiles.select(cli.profile.as_deref())?;
-            let mut model = FixtureModel::open(&fixture)?;
+            let mut model = match fixture {
+                Some(path) => ChatModel::Fixture(FixtureModel::open(&path)?),
+                None => ChatModel::Completions(Completions::new(
+                    &base_url.context("missing --base-url")?,
+                    model.context("missing --model")?,
+                )?),
+            };
             let is_resume = resume.is_some();
             let id = resume.unwrap_or_else(SessionId::new_interactive);
             let mut session = SqliteSession::open(root, id, is_resume)
