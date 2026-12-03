@@ -5,7 +5,8 @@ use hermes_runtime::AdapterError;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::workspace::Workspace;
+use crate::directory;
+use crate::workspace::{Workspace, WorkspaceRead};
 
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_LINES: usize = 2_000;
@@ -49,23 +50,32 @@ pub async fn invoke(workspace: Arc<Workspace>, arguments: &Value) -> Result<Stri
         .and_then(Value::as_i64)
         .unwrap_or(MAX_LINES as i64)
         .clamp(1, MAX_LINES as i64) as usize;
-    let page =
-        tokio::task::spawn_blocking(
-            move || match workspace.read_regular(&path, MAX_FILE_BYTES) {
-                Ok(bytes) => render(&bytes, offset, limit),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Page {
-                    error: Some(format!("File not found: {}", path.display())),
-                    not_found: true,
-                    ..Page::default()
-                },
-                Err(error) => Page {
-                    error: Some(format!("Cannot read workspace file: {error}")),
-                    ..Page::default()
-                },
-            },
-        )
-        .await?;
-    Ok(serde_json::to_string(&page)?)
+    tokio::task::spawn_blocking(move || {
+        let failure = match workspace.read(&path, MAX_FILE_BYTES) {
+            Ok(WorkspaceRead::File(bytes)) => {
+                return Ok(serde_json::to_string(&render(&bytes, offset, limit))?);
+            }
+            Ok(WorkspaceRead::Directory { path, handle }) => {
+                match directory::list(&path, &handle, MAX_OUTPUT_CHARS) {
+                    Ok(listing) => return Ok(serde_json::to_string(&listing)?),
+                    Err(error) => error,
+                }
+            }
+            Err(error) => error,
+        };
+        let not_found = failure.kind() == std::io::ErrorKind::NotFound;
+        let error = if not_found {
+            format!("File not found: {}", path.display())
+        } else {
+            format!("Cannot read workspace path: {failure}")
+        };
+        Ok(serde_json::to_string(&Page {
+            error: Some(error),
+            not_found,
+            ..Page::default()
+        })?)
+    })
+    .await?
 }
 
 fn render(bytes: &[u8], offset: i64, limit: usize) -> Page {

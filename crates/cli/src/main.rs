@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod directory;
 mod fixture;
 mod model;
 mod profiles;

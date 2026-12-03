@@ -524,6 +524,7 @@ dependencies = [
  "async-trait",
  "cap-fs-ext",
  "cap-std",
+ "chrono",
  "clap",
  "eventsource-stream",
  "futures-util",
