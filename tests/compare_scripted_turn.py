@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -133,6 +134,12 @@ def run_rust(binary, home, call, reference):
     ).splitlines()]
     check_equal("first Rust response", events[-1]["response"], first)
     session_id = events[-1]["session_id"]
+    from session_rules.session_ids import DEFAULT_HEX_LEN, is_known_session_id
+
+    check_equal("recognized upstream ID", is_known_session_id(session_id), True)
+    check_equal("interactive ID shape", bool(re.fullmatch(
+        rf"\d{{8}}_\d{{6}}_[0-9a-f]{{{DEFAULT_HEX_LEN}}}", session_id,
+    )), True)
     check_equal("first durable transcript", json.loads(run("transcript", session_id)), first_history)
 
     fixture.write_text(json.dumps([{

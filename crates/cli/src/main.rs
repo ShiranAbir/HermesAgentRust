@@ -56,14 +56,12 @@ async fn main() -> Result<()> {
             json,
         } => {
             let mut model = FixtureModel::open(&fixture)?;
-            let mut session = SqliteSession::open(
-                root,
-                resume.unwrap_or_else(SessionId::new_v4),
-                resume.is_some(),
-            )
-            .await
-            .map_err(anyhow::Error::from_boxed)
-            .context("open session")?;
+            let is_resume = resume.is_some();
+            let id = resume.unwrap_or_else(SessionId::new_interactive);
+            let mut session = SqliteSession::open(root, id, is_resume)
+                .await
+                .map_err(anyhow::Error::from_boxed)
+                .context("open session")?;
             let cancel = CancellationToken::new();
             let interrupt = cancel.clone();
             let signal = tokio::spawn(async move {
@@ -89,20 +87,19 @@ async fn main() -> Result<()> {
             signal.abort();
             match result {
                 Ok(committed) => {
-                    let session_id = committed.session_id;
-                    output?
-                        .and_then(|()| {
-                            write_event(
-                                TurnEvent::Committed {
-                                    session_id,
-                                    response: committed.response,
-                                },
-                                json,
-                            )
-                        })
-                        .with_context(|| {
-                            format!("session {session_id} committed, then output failed")
-                        })?;
+                    let label = committed.session_id.as_str().escape_debug().to_string();
+                    let output_error = || format!("session {label} committed, then output failed");
+                    output
+                        .with_context(output_error)?
+                        .with_context(output_error)?;
+                    write_event(
+                        TurnEvent::Committed {
+                            session_id: committed.session_id,
+                            response: committed.response,
+                        },
+                        json,
+                    )
+                    .with_context(output_error)?;
                 }
                 Err(error) => {
                     output??;
@@ -142,7 +139,11 @@ fn write_event(event: TurnEvent, json: bool) -> Result<()> {
             TurnEvent::Text { delta } => write!(stdout, "{delta}")?,
             TurnEvent::Committed { session_id, .. } => {
                 writeln!(stdout)?;
-                writeln!(io::stderr().lock(), "Session {session_id}")?;
+                writeln!(
+                    io::stderr().lock(),
+                    "Session {}",
+                    session_id.as_str().escape_debug()
+                )?;
             }
             TurnEvent::ToolStarted { .. } | TurnEvent::ToolFinished { .. } => {}
         }
