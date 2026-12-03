@@ -30,7 +30,11 @@ impl Profiles {
                 "invalid launch profile directory"
             );
             return Ok(Self {
-                root: root.to_path_buf(),
+                root: if root.as_os_str().is_empty() {
+                    PathBuf::from(".")
+                } else {
+                    root.to_path_buf()
+                },
                 pinned: Some(name),
             });
         }
@@ -90,15 +94,17 @@ impl Profiles {
         Ok(())
     }
 
-    pub fn list(&self) -> Result<Vec<(String, bool)>> {
-        let active = self.pinned.clone().map_or_else(|| self.active(), Ok)?;
-        let mut names = vec![DEFAULT.to_owned()];
-        let entries = match self.root.join("profiles").try_exists()? {
-            true => Some(fs::read_dir(self.named_base()?)?),
-            false => None,
+    pub fn list(&self, explicit: Option<&str>) -> Result<Vec<(String, bool)>> {
+        let active = if let Some(name) = explicit.or(self.pinned.as_deref()) {
+            let name = normalize(name)?;
+            self.resolve(&name)?;
+            name
+        } else {
+            self.active()?
         };
-        if let Some(entries) = entries {
-            for entry in entries {
+        let mut names = vec![DEFAULT.to_owned()];
+        if self.root.join("profiles").try_exists()? {
+            for entry in fs::read_dir(self.named_base()?)? {
                 let entry = entry?;
                 let Ok(name) = entry.file_name().into_string() else {
                     continue;
@@ -112,6 +118,15 @@ impl Profiles {
                 }
             }
         }
+        let active = if names.contains(&active) {
+            active
+        } else {
+            writeln!(
+                io::stderr().lock(),
+                "Warning: saved profile '{active}' is unavailable. Listing from default."
+            )?;
+            DEFAULT.to_owned()
+        };
         names[1..].sort_unstable();
         Ok(names
             .into_iter()
@@ -123,7 +138,16 @@ impl Profiles {
     }
 
     fn active(&self) -> Result<String> {
-        let value = match fs::read_to_string(self.root.join(ACTIVE_MARKER)) {
+        let marker = self.root.join(ACTIVE_MARKER);
+        match fs::symlink_metadata(&marker) {
+            Ok(metadata) => ensure!(
+                metadata.file_type().is_file(),
+                "active profile marker must be a regular file"
+            ),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(DEFAULT.to_owned()),
+            Err(error) => return Err(error).context("inspect active profile"),
+        }
+        let value = match fs::read_to_string(marker) {
             Ok(value) => value,
             Err(error)
                 if matches!(

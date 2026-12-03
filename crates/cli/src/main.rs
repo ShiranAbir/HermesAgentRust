@@ -137,18 +137,23 @@ async fn main() -> Result<()> {
             serde_json::to_writer(&mut stdout, &messages)?;
             writeln!(stdout)?;
         }
-        Action::Profile { action } => match action {
-            ProfileAction::Create { name } => {
-                let path = profiles.create(&name)?;
-                println!("{}", path.display());
+        Action::Profile { action } => {
+            if let Some(explicit) = cli.profile.as_deref() {
+                profiles.select(Some(explicit))?;
             }
-            ProfileAction::Use { name } => profiles.set_active(&name)?,
-            ProfileAction::List => {
-                for (name, active) in profiles.list()? {
-                    println!("{name}{}", if active { " (active)" } else { "" });
+            match action {
+                ProfileAction::Create { name } => {
+                    let path = profiles.create(&name)?;
+                    println!("{}", path.display());
+                }
+                ProfileAction::Use { name } => profiles.set_active(&name)?,
+                ProfileAction::List => {
+                    for (name, active) in profiles.list(cli.profile.as_deref())? {
+                        println!("{name}{}", if active { " (active)" } else { "" });
+                    }
                 }
             }
-        },
+        }
     }
 
     Ok(())

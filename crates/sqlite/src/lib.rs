@@ -9,7 +9,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use hermes_contracts::{Message, SessionId};
 use hermes_runtime::{AdapterError, Session};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OpenFlags, params};
 use sha2::{Digest, Sha256};
 
 pub struct SqliteSession {
@@ -21,8 +21,17 @@ pub struct SqliteSession {
 impl SqliteSession {
     pub async fn open(root: PathBuf, id: SessionId, resume: bool) -> Result<Self, AdapterError> {
         tokio::task::spawn_blocking(move || {
+            fs::create_dir_all(&root)?;
+            let root = root.canonicalize()?;
             let lock_dir = root.join("locks");
-            fs::create_dir_all(&lock_dir)?;
+            match fs::create_dir(&lock_dir) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error.into()),
+            }
+            if lock_dir.canonicalize()? != lock_dir || !lock_dir.is_dir() {
+                return Err(io::Error::other("invalid session lock directory").into());
+            }
             let db_path = root.join("sessions.sqlite3");
             let spelling = id.as_str();
             // Keep existing UUID locks compatible with the original fixture build.
@@ -32,12 +41,14 @@ impl SqliteSession {
                 } else {
                     hex::encode(Sha256::digest(spelling))
                 };
+            let lock_path = lock_dir.join(lock_name);
+            check_local_file(&lock_path)?;
             let lock = OpenOptions::new()
                 .read(true)
                 .write(true)
                 .create(true)
                 .truncate(false)
-                .open(lock_dir.join(lock_name))?;
+                .open(lock_path)?;
             match lock.try_lock() {
                 Ok(()) => {}
                 Err(std::fs::TryLockError::WouldBlock) => {
@@ -85,8 +96,41 @@ impl SqliteSession {
     }
 }
 
-fn connect(path: &Path) -> Result<Connection, rusqlite::Error> {
-    let connection = Connection::open(path)?;
+fn check_local_file(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if !metadata.is_file() || path.canonicalize()? != path {
+                return Err(io::Error::other(
+                    "database and lock files must be local regular files",
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if metadata.nlink() != 1 {
+                    return Err(io::Error::other(
+                        "database and lock files cannot have hard links",
+                    ));
+                }
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn connect(path: &Path) -> Result<Connection, AdapterError> {
+    for name in [
+        "sessions.sqlite3",
+        "sessions.sqlite3-journal",
+        "sessions.sqlite3-wal",
+        "sessions.sqlite3-shm",
+    ] {
+        check_local_file(&path.with_file_name(name))?;
+    }
+    let connection =
+        Connection::open_with_flags(path, OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
     connection.busy_timeout(Duration::from_secs(5))?;
     Ok(connection)
 }

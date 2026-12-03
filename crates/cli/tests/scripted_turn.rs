@@ -195,4 +195,53 @@ fn isolates_profiles_and_resolves_explicit_pin_then_sticky_selection() {
     let stale = run(root, &["transcript", session]);
     assert!(!stale.status.success());
     assert!(String::from_utf8_lossy(&stale.stderr).contains("profile gone is unavailable"));
+    let listing = run(root, &["profile", "list"]);
+    assert!(text(&listing).contains("default (active)"));
+    assert!(
+        !run(root, &["-p", "gone", "profile", "list"])
+            .status
+            .success()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn profile_selection_refuses_linked_state_and_active_markers() {
+    use std::os::unix::fs::symlink;
+
+    let directory = TempDir::new().unwrap();
+    let root = directory.path();
+    let state = root.join("state");
+    let path = fixture(
+        root,
+        json!([{"reply": {"type": "text", "chunks": ["saved"]}}]),
+    );
+    assert!(run(root, &["profile", "create", "work"]).status.success());
+    let output = run(
+        root,
+        &["chat", "-q", "default only", "--fixture", &path, "--json"],
+    );
+    let committed: Value = serde_json::from_str(text(&output).lines().last().unwrap()).unwrap();
+    let session = committed["session_id"].as_str().unwrap();
+
+    let profile = state.join("profiles/work");
+    let linked_db = profile.join("sessions.sqlite3");
+    symlink(state.join("sessions.sqlite3"), &linked_db).unwrap();
+    let linked = run(root, &["-p", "work", "transcript", session]);
+    assert!(!linked.status.success());
+    assert!(String::from_utf8_lossy(&linked.stderr).contains("local regular files"));
+    std::fs::remove_file(linked_db).unwrap();
+
+    std::fs::rename(profile.join("locks"), profile.join("old-locks")).unwrap();
+    symlink(state.join("locks"), profile.join("locks")).unwrap();
+    let linked = run(root, &["-p", "work", "transcript", session]);
+    assert!(!linked.status.success());
+    assert!(String::from_utf8_lossy(&linked.stderr).contains("invalid session lock directory"));
+
+    let alternate = root.join("outside");
+    std::fs::write(&alternate, "work\n").unwrap();
+    symlink(alternate, state.join("active_profile")).unwrap();
+    let linked = run(root, &["transcript", session]);
+    assert!(!linked.status.success());
+    assert!(String::from_utf8_lossy(&linked.stderr).contains("active profile marker"));
 }
