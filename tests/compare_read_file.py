@@ -39,6 +39,15 @@ def compare(upstream, binary, root):
         "Cookie: browser feature\n",
         encoding="utf-8",
     )
+    (project / "provider.txt").write_text(
+        f"token=ghp_{'Ab1c' * 10}\n"
+        f"bare sk-{'De2f' * 10}\n"
+        f"build-ghp_{'Gh3i' * 10}\n"
+        f"Authorization: Bearer ghp_{'Ab1c' * 10}\n"
+        f"Slack xoxb-{'Jk4l' * 6}\n"
+        "build-sk-not-for-production\n",
+        encoding="utf-8",
+    )
     listing = project / "listing"
     listing.mkdir()
     (listing / "subdirectory").mkdir()
@@ -65,6 +74,7 @@ def compare(upstream, binary, root):
         {"path": "long.txt"},
         {"path": "wide.txt"},
         {"path": "headers.txt"},
+        {"path": "provider.txt"},
         {"path": "listing"},
         {"path": "capped"},
         {"path": "."},

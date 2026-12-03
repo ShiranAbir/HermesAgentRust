@@ -318,5 +318,20 @@ page with the pinned `read_file_tool` result. Rust tests cover case folding,
 references, CRLF, cookie prose and raw API-key values. The pinned
 `tests/agent/test_redact_headers.py` and `tests/agent/test_redact_header_references.py`
 document the broader surface. Inline shell and JSON contexts, advanced
-references, provider token prefixes, key blocks, and redaction across other
-outputs remain open.
+references, key blocks, and redaction across other outputs remain open.
+
+## Contiguous provider keys
+
+`read_file` replaces recognized contiguous provider keys with the pinned
+non-reusable marker format. It preserves the provider label and omits the
+credential body. Supported shapes include the OpenAI-style, GitHub, Slack,
+Google, AWS, and GitLab families in the ported prefix table. For a token joined
+to an identifier by a separator, the masker uses the pinned mixed-character
+test to preserve ordinary project and configuration names.
+
+The provider fixture in `tests/compare_read_file.py` compares the complete
+page with pinned `read_file_tool`, including a prefixed token in a bearer
+header. Rust tests cover distinct contiguous matches and benign names.
+Overlapping matches, keys split by control characters or line breaks,
+the SendGrid pattern, runtime-registered patterns, and non-prefix credential
+shapes remain open.

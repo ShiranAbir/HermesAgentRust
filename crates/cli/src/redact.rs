@@ -3,6 +3,8 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
+mod provider_tokens;
+
 static HEADER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)^[ \t]*(?:[<>][ \t]+)?",
@@ -24,8 +26,16 @@ static AUTH_VALUE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"\A(\x60?[A-Za-z][\w.+-]*[ \t]+)?([^\s"']+)"#).expect("authorization value regex")
 });
 
+pub fn file_line(line: &str) -> Cow<'_, str> {
+    let tokens = provider_tokens::mask(line);
+    match http_header(&tokens) {
+        Cow::Owned(header) => Cow::Owned(header),
+        Cow::Borrowed(_) => tokens,
+    }
+}
+
 /// Mask literal credentials on a raw HTTP header line.
-pub fn http_header(line: &str) -> Cow<'_, str> {
+fn http_header(line: &str) -> Cow<'_, str> {
     if !line.contains(':') {
         return Cow::Borrowed(line);
     }
