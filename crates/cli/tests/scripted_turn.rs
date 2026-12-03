@@ -110,7 +110,7 @@ fn streams_tool_turn_and_reuses_durable_transcript_in_a_new_process() {
 }
 
 #[test]
-fn failed_resumed_turn_preserves_the_previous_transcript() {
+fn failed_turn_saves_input_and_explicit_retry_does_not_duplicate_it() {
     let directory = TempDir::new().expect("temporary profile");
     let root = directory.path();
     let path = fixture(
@@ -138,7 +138,38 @@ fn failed_resumed_turn_preserves_the_previous_transcript() {
     assert!(!failed.status.success());
     assert!(String::from_utf8_lossy(&failed.stderr).contains("model fixture ran out"));
     let after = run(root, &["transcript", session]);
-    assert_eq!(text(&before), text(&after));
+    let mut expected: Vec<Value> = serde_json::from_str(text(&before)).unwrap();
+    expected.push(json!({"role":"user","content":"second"}));
+    assert_eq!(
+        serde_json::from_str::<Vec<Value>>(text(&after)).unwrap(),
+        expected
+    );
+
+    let retry = fixture(
+        root,
+        json!([{
+            "expected_messages": expected,
+            "reply": {"type": "text", "chunks": ["recovered"]}
+        }]),
+    );
+    let recovered = run(
+        root,
+        &["chat", "--retry", "--resume", session, "--fixture", &retry],
+    );
+    assert_eq!(text(&recovered), "recovered\n");
+    expected.push(json!({"role":"assistant","content":"recovered"}));
+    let after = run(root, &["transcript", session]);
+    assert_eq!(
+        serde_json::from_str::<Vec<Value>>(text(&after)).unwrap(),
+        expected
+    );
+
+    let completed = run(
+        root,
+        &["chat", "--retry", "--resume", session, "--fixture", &retry],
+    );
+    assert!(!completed.status.success());
+    assert!(String::from_utf8_lossy(&completed.stderr).contains("no unanswered user input"));
 }
 
 #[test]

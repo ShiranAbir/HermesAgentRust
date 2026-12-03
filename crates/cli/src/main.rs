@@ -12,7 +12,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use fixture::{FixtureModel, FixtureTools};
 use hermes_contracts::{SessionId, TurnEvent};
-use hermes_runtime::{Session, TurnLimits, run_turn};
+use hermes_runtime::{Session, TurnInput, TurnLimits, run_turn};
 use hermes_sqlite::SqliteSession;
 use model::{ChatModel, Completions};
 use profiles::Profiles;
@@ -34,8 +34,11 @@ struct Cli {
 enum Action {
     /// Run a model turn.
     Chat {
-        #[arg(short, long)]
-        query: String,
+        #[arg(short, long, required_unless_present = "retry")]
+        query: Option<String>,
+        /// Retry the last unanswered input in the resumed session.
+        #[arg(long, requires = "resume", conflicts_with = "query")]
+        retry: bool,
         #[arg(short, long)]
         resume: Option<SessionId>,
         #[arg(long, conflicts_with_all = ["model", "base_url"], required_unless_present = "model")]
@@ -79,6 +82,7 @@ async fn main() -> Result<()> {
     match cli.action {
         Action::Chat {
             query,
+            retry: _,
             resume,
             fixture,
             model,
@@ -97,6 +101,7 @@ async fn main() -> Result<()> {
                     fixture_tools,
                 )?),
             };
+            let input = query.map_or(TurnInput::Retry, TurnInput::New);
             let is_resume = resume.is_some();
             let id = resume.unwrap_or_else(SessionId::new_interactive);
             let mut session = SqliteSession::open(root, id, is_resume)
@@ -115,7 +120,7 @@ async fn main() -> Result<()> {
                 &mut session,
                 &mut model,
                 &FixtureTools,
-                query,
+                input,
                 sender,
                 cancel,
                 TurnLimits {
@@ -144,7 +149,9 @@ async fn main() -> Result<()> {
                 }
                 Err(error) => {
                     output??;
-                    return Err(error.into());
+                    let id = session.id().as_str().escape_debug();
+                    return Err(anyhow::Error::from(error))
+                        .with_context(|| format!("session {id}"));
                 }
             }
         }

@@ -59,6 +59,8 @@ pub enum TurnError {
     Cancelled,
     #[error("turn deadline exceeded")]
     Deadline,
+    #[error("there is no unanswered user input to retry")]
+    NoPendingInput,
     #[error("turn exceeded its model call budget")]
     Budget,
     #[error("model returned an empty response")]
@@ -82,6 +84,11 @@ pub struct TurnLimits {
     pub timeout: Duration,
 }
 
+pub enum TurnInput {
+    New(String),
+    Retry,
+}
+
 pub struct CommittedTurn {
     pub session_id: SessionId,
     pub response: String,
@@ -91,7 +98,7 @@ pub async fn run_turn(
     session: &mut impl Session,
     model: &mut impl Model,
     tools: &impl FixtureTool,
-    query: String,
+    input: TurnInput,
     events: mpsc::Sender<TurnEvent>,
     cancel: CancellationToken,
     limits: TurnLimits,
@@ -104,8 +111,17 @@ pub async fn run_turn(
         () = &mut deadline => return Err(TurnError::Deadline),
         result = session.load() => result.map_err(adapter("load session"))?,
     };
+    if let TurnInput::New(content) = input {
+        let message = Message::User { content };
+        session
+            .append(std::slice::from_ref(&message))
+            .await
+            .map_err(adapter("save user input"))?;
+        transcript.push(message);
+    } else if !matches!(transcript.last(), Some(Message::User { .. })) {
+        return Err(TurnError::NoPendingInput);
+    }
     let existing_len = transcript.len();
-    transcript.push(Message::User { content: query });
     let mut call_ids = HashSet::new();
 
     for _ in 0..limits.max_model_calls {
