@@ -302,7 +302,7 @@ Five direct comparisons in `tests/compare_read_file.py` cover case-insensitive
 patterns, per-file line counts, glob filters, missing matches, and an offset past
 an explicit file. The comparison normalizes workspace paths and discovery order
 and excludes upstream's completeness note for ignore rules. Rust tests cover
-filtering and count-only results. Multiline patterns and context, full ignore
+filtering and count-only results. Multiline patterns, full ignore
 rules, and upstream zero-match guidance remain open.
 
 Content mode returns matching lines with file paths and line numbers. It
@@ -312,6 +312,12 @@ pinned path-grouped format unless an embedded newline makes a path ambiguous.
 Two direct comparisons cover a paged result with a masked credential and a
 complete grouped result. The comparison normalizes workspace paths and omits
 the upstream ignore verification note.
+
+Content mode accepts `context` up to 1,000 lines before and after a match.
+It merges overlapping windows within each file and applies the same workspace
+redaction to matching and context rows. Pagination counts each emitted source
+line once. Two additional pinned Python cases cover overlapping windows and a
+page boundary inside the window.
 
 ## Raw HTTP header redaction
 

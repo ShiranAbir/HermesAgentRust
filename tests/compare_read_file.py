@@ -108,6 +108,8 @@ def compare(upstream, binary, root):
         {"path": "search/top.rs", "target": "content", "pattern": "needle", "output_mode": "count", "offset": 1},
         {"path": "search/matches.txt", "target": "content", "pattern": "match", "offset": 1, "limit": 2},
         {"path": "search/matches.txt", "target": "content", "pattern": "match"},
+        {"path": "search/matches.txt", "target": "content", "pattern": "indented|fourth", "context": 1},
+        {"path": "search/matches.txt", "target": "content", "pattern": "indented|fourth", "context": 1, "offset": 1, "limit": 2},
     ]
     calls = [
         {"id": str(index), "name": "search_files" if "target" in case else "read_file", "arguments": case}

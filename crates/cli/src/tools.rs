@@ -69,6 +69,7 @@ impl Tool {
                         "path": {"type": "string", "description": "Workspace-relative search root", "default": "."},
                         "output_mode": {"type": "string", "enum": ["content", "files_only", "count"], "default": "content"},
                         "file_glob": {"type": "string", "description": "Restrict content search by filename glob"},
+                        "context": {"type": "integer", "description": "Lines to show before and after each content match", "default": 0, "maximum": 1000},
                         "limit": {"type": "integer", "default": 50, "maximum": 1000},
                         "offset": {"type": "integer", "default": 0}
                     },
