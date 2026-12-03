@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+pub mod approval;
+
 use std::collections::HashSet;
 use std::error::Error;
 use std::pin::Pin;
@@ -48,10 +50,12 @@ pub enum ToolEffect {
     External,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub enum ApprovalDecision {
     Approved,
     Denied,
     Unavailable,
+    TimedOut,
 }
 
 impl ApprovalDecision {
@@ -62,6 +66,7 @@ impl ApprovalDecision {
             Self::Unavailable => Some(
                 "This tool call requires human approval, but no approval channel is available.",
             ),
+            Self::TimedOut => Some("No human response arrived before the approval deadline."),
         }
     }
 }

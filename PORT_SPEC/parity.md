@@ -177,9 +177,25 @@ exercised by the pinned Python `tests/tools/test_request_tool_approval.py`, and
 the blocked-result contract in `agent/tool_executor.py`. Rust integration
 tests exercise a refusal followed by an approved invocation, a model-provided
 approval flag, cancellation before execution, and a resumed session without an
-approval channel. Rust supplies its own refusal wording. CLI and gateway
-prompts, approval policy configuration, grants beyond one call, production
-external tools, and tool-specific scope rules remain open.
+approval channel. Rust supplies its own refusal wording.
+
+The shared runtime approval service takes a handler-owned request and a trusted
+async prompt. An affirmative one-time answer allows the current call. A session
+answer caches the handler's tool and rule pair for the live conversation. Hosts
+bind the service to one profile and session and drop it when the conversation
+closes. A timeout withdraws the prompt and produces a no-effect refusal distinct
+from explicit denial and an absent channel. A handler can restrict the choice to
+one-time approval. The service rejects a wider grant for such requests.
+
+Compare `approval/gate.py::_run_approval_gate` and `approval/prompt.py` at the
+pinned revision. `cargo test --locked -p hermes-runtime --test approval`
+checks once, session cache hits, scope isolation, unanswered timeout, and
+unavailable or denied prompts. The reference tests run with
+`python -m pytest -q tests/tools/test_request_tool_approval.py
+tests/tools/test_approval_answer_allowlist.py`. Rust keys session grants by tool
+and rule and rejects an out-of-scope answer from the transport. CLI and gateway
+transports, policy configuration, permanent grants, production external tools,
+and tool-specific scope rules remain open.
 
 ## Toolset scope refusals
 
