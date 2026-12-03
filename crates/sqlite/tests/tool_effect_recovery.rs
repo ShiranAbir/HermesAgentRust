@@ -44,7 +44,7 @@ impl ToolDispatcher for ExternalTool {
         Ok(ToolEffect::External)
     }
 
-    async fn invoke(&self, call: &ToolCall) -> Result<String, AdapterError> {
+    async fn invoke(&self, call: &ToolCall, _: &[Message]) -> Result<String, AdapterError> {
         let mut log = OpenOptions::new()
             .create(true)
             .append(true)

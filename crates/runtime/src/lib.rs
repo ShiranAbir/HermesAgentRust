@@ -52,7 +52,7 @@ pub enum ToolEffect {
 pub trait ToolDispatcher: Sync {
     /// Validate without running the tool and classify the effect before dispatch.
     fn validate(&self, call: &ToolCall) -> Result<ToolEffect, AdapterError>;
-    async fn invoke(&self, call: &ToolCall) -> Result<String, AdapterError>;
+    async fn invoke(&self, call: &ToolCall, history: &[Message]) -> Result<String, AdapterError>;
 }
 
 /// A store provides one active writer lease per session.
@@ -345,7 +345,7 @@ async fn execute_tools(
             biased;
             () = cancel.cancelled() => return Err(TurnError::Cancelled),
             () = &mut deadline => return Err(TurnError::Deadline),
-            result = tools.invoke(&call) => result.map_err(adapter("tool"))?,
+            result = tools.invoke(&call, transcript) => result.map_err(adapter("tool"))?,
         };
         let result = Message::Tool {
             tool_call_id: call.id.clone(),

@@ -5,8 +5,8 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use hermes_contracts::{Message, ModelReply, ToolCall};
-use hermes_runtime::{AdapterError, Model, ToolDispatcher, ToolEffect};
+use hermes_contracts::{Message, ModelReply};
+use hermes_runtime::{AdapterError, Model};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -45,40 +45,5 @@ impl Model for FixtureModel {
             return Err(io::Error::other("transcript differs from model fixture").into());
         }
         Ok(step.reply)
-    }
-}
-
-pub struct FixtureTools(pub bool);
-
-#[async_trait]
-impl ToolDispatcher for FixtureTools {
-    fn validate(&self, call: &ToolCall) -> Result<ToolEffect, AdapterError> {
-        self.echo_text(call).map(|_| ToolEffect::ReplaySafe)
-    }
-
-    async fn invoke(&self, call: &ToolCall) -> Result<String, AdapterError> {
-        self.echo_text(call).map(str::to_owned)
-    }
-}
-
-impl FixtureTools {
-    fn echo_text<'a>(&self, call: &'a ToolCall) -> Result<&'a str, AdapterError> {
-        if !self.0 {
-            return Err(io::Error::other("enable --fixture-tools to retry a tool batch").into());
-        }
-        if call.name != "fixture_echo" {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "unknown fixture tool").into());
-        }
-        let text = call
-            .arguments
-            .get("text")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "fixture_echo requires a text string",
-                )
-            })?;
-        Ok(text)
     }
 }

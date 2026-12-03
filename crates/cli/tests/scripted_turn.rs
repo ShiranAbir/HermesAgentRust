@@ -276,3 +276,75 @@ fn profile_selection_refuses_linked_state_and_active_markers() {
     assert!(!linked.status.success());
     assert!(String::from_utf8_lossy(&linked.stderr).contains("active profile marker"));
 }
+
+#[test]
+fn native_todo_toolset_replays_its_snapshot_across_processes() {
+    let directory = TempDir::new().unwrap();
+    let root = directory.path();
+    let item = json!({"id": "a", "content": "Verify the port", "status": "pending"});
+    let tool_fixture = |arguments| {
+        fixture(
+            root,
+            json!([
+                {"reply": {"type": "tool_calls", "calls": [
+                    {"id": "call-1", "name": "todo_list", "arguments": arguments}
+                ]}},
+                {"reply": {"type": "text", "chunks": ["done"]}}
+            ]),
+        )
+    };
+
+    let first = tool_fixture(json!({"todos": [item.clone()]}));
+    let output = run(
+        root,
+        &[
+            "chat",
+            "-q",
+            "write",
+            "--fixture",
+            &first,
+            "--toolset",
+            "todo",
+            "--json",
+        ],
+    );
+    let committed: Value = serde_json::from_str(text(&output).lines().last().unwrap()).unwrap();
+    let session = committed["session_id"].as_str().unwrap();
+
+    let read = tool_fixture(json!({}));
+    let disabled = run(
+        root,
+        &[
+            "chat",
+            "-q",
+            "read",
+            "--fixture",
+            &read,
+            "--resume",
+            session,
+        ],
+    );
+    assert!(!disabled.status.success());
+    assert!(String::from_utf8_lossy(&disabled.stderr).contains("todo_list"));
+
+    let output = run(
+        root,
+        &[
+            "chat",
+            "--retry",
+            "--fixture",
+            &read,
+            "--toolset",
+            "todo",
+            "--resume",
+            session,
+        ],
+    );
+    assert_eq!(text(&output).trim(), "done");
+    let output = run(root, &["transcript", session]);
+    let history: Vec<Value> = serde_json::from_str(text(&output)).unwrap();
+    let result: Value =
+        serde_json::from_str(history[history.len() - 2]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(result["todos"], json!([item]));
+    assert_eq!(result["revision"], 1);
+}

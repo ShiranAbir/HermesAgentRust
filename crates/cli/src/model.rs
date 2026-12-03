@@ -11,7 +11,7 @@ use hermes_contracts::{Message, ModelReply, ToolCall};
 use hermes_runtime::{AdapterError, Model, TextOutput};
 use reqwest::{Client, Url};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::fixture::FixtureModel;
 
@@ -28,11 +28,11 @@ pub struct Completions {
     model: String,
     key: Option<String>,
     stream: bool,
-    fixture_tools: bool,
+    tools: Vec<Value>,
 }
 
 impl Completions {
-    pub fn new(base_url: &str, model: String, stream: bool, fixture_tools: bool) -> Result<Self> {
+    pub fn new(base_url: &str, model: String, stream: bool, tools: Vec<Value>) -> Result<Self> {
         let mut endpoint = Url::parse(base_url).context("invalid model base URL")?;
         let loopback = endpoint.host_str().is_some_and(|host| {
             host == "localhost"
@@ -73,7 +73,7 @@ impl Completions {
             model,
             key,
             stream,
-            fixture_tools,
+            tools,
         })
     }
 
@@ -82,6 +82,7 @@ impl Completions {
         history: &[Message],
         output: &mut TextOutput<'_>,
     ) -> Result<ModelReply, AdapterError> {
+        let tools_enabled = !self.tools.is_empty();
         let messages = history
             .iter()
             .map(|message| {
@@ -90,7 +91,7 @@ impl Completions {
                     Message::Assistant { content } => {
                         json!({"role": "assistant", "content": content})
                     }
-                    Message::AssistantToolCalls { calls } if self.fixture_tools => {
+                    Message::AssistantToolCalls { calls } if tools_enabled => {
                         let calls: Vec<_> = calls.iter().map(|call| json!({
                             "id": call.id, "type": "function",
                             "function": {"name": call.name, "arguments": call.arguments.to_string()}
@@ -101,29 +102,20 @@ impl Completions {
                         tool_call_id,
                         content,
                         ..
-                    } if self.fixture_tools => {
+                    } if tools_enabled => {
                         json!({"role": "tool", "tool_call_id": tool_call_id, "content": content})
                     }
                     _ => {
                         return Err(io::Error::other(
-                            "enable --fixture-tools to replay a tool session",
+                            "enable a toolset to replay a tool session",
                         ));
                     }
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
         let mut body = json!({"model": self.model, "messages": messages, "stream": self.stream});
-        if self.fixture_tools {
-            body["tools"] = json!([{
-                "type": "function",
-                "function": {
-                    "name": "fixture_echo", "description": "Return the supplied text unchanged.",
-                    "parameters": {
-                        "type": "object", "properties": {"text": {"type": "string"}},
-                        "required": ["text"], "additionalProperties": false
-                    }
-                }
-            }]);
+        if tools_enabled {
+            body["tools"] = json!(self.tools);
         }
         let mut request = self.client.post(self.endpoint.clone()).json(&body);
         if let Some(key) = &self.key {
@@ -136,7 +128,7 @@ impl Completions {
             );
         }
         if self.stream {
-            return read_stream(response, output, self.fixture_tools).await;
+            return read_stream(response, output, tools_enabled).await;
         }
         let mut body = Vec::new();
         while let Some(chunk) = response
@@ -162,7 +154,7 @@ impl Completions {
             return Err(io::Error::other("invalid assistant message").into());
         }
         let reason = choice.finish_reason.as_deref();
-        if self.fixture_tools
+        if tools_enabled
             && reason.is_some_and(|reason| reason.eq_ignore_ascii_case("tool_calls"))
             && !calls.is_empty()
             && message
@@ -247,7 +239,7 @@ struct Delta {
 async fn read_stream(
     response: reqwest::Response,
     output: &mut TextOutput<'_>,
-    fixture_tools: bool,
+    tools_enabled: bool,
 ) -> Result<ModelReply, AdapterError> {
     let chunks = stream::try_unfold((response, 0), |(mut response, total)| async move {
         let Some(chunk) = response
@@ -292,7 +284,7 @@ async fn read_stream(
                 return Err(io::Error::other("model returned an unsupported stream delta").into());
             }
             for update in delta.tool_calls.unwrap_or_default() {
-                if !fixture_tools
+                if !tools_enabled
                     || update
                         .kind
                         .as_deref()

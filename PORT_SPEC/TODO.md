@@ -43,6 +43,9 @@ Track the port against Nous Research Hermes Agent at
 - [ ] **Production tool dispatch.** Port schemas, toolsets, capability checks,
   approval flows, and execution lifecycles. Validate denied actions, filesystem
   and profile scope, timeouts, and child cleanup.
+  - [x] Drive provider tool definitions and dispatch from the selected toolsets.
+  - [x] Port the native `todo_list` tool and restore its snapshot on resume.
+  - [ ] Port production approval, execution scope, and remaining toolsets.
 - [ ] **Profiles, configuration, and migration.** Port config precedence,
   credential resolution, profile lifecycle, and snapshot import into a separate
   Rust store. Verify preserved IDs and relationships, rollback, stale state,
@@ -68,6 +71,8 @@ Track the port against Nous Research Hermes Agent at
 - [ ] **Release verification.** Reconcile the inventory against the pinned
   upstream tree. Close all in-scope gaps and run end-to-end, upgrade, migration,
   rollback, safety, and performance checks on applicable targets.
+  - [ ] Verify macOS Arm64 release builds and tests. PR CI uses the hosted
+    macOS Intel runner after the Arm64 runner timed out waiting for capacity.
 
 ## Completion
 

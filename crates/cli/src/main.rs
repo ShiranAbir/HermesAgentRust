@@ -3,6 +3,8 @@
 mod fixture;
 mod model;
 mod profiles;
+mod todo;
+mod tools;
 
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -10,7 +12,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use fixture::{FixtureModel, FixtureTools};
+use fixture::FixtureModel;
 use hermes_contracts::{SessionId, TurnEvent};
 use hermes_runtime::{Session, TurnInput, TurnLimits, run_turn};
 use hermes_sqlite::SqliteSession;
@@ -18,6 +20,7 @@ use model::{ChatModel, Completions};
 use profiles::Profiles;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use tools::{Tools, Toolset};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -51,6 +54,9 @@ enum Action {
         stream: bool,
         #[arg(long, requires = "model")]
         fixture_tools: bool,
+        /// Enable a native toolset.
+        #[arg(long = "toolset", value_enum)]
+        toolsets: Vec<Toolset>,
         #[arg(long)]
         json: bool,
     },
@@ -89,17 +95,18 @@ async fn main() -> Result<()> {
             base_url,
             stream,
             fixture_tools,
+            toolsets,
             json,
         } => {
             let root = profiles.select(cli.profile.as_deref())?;
-            let tools = FixtureTools(fixture.is_some() || fixture_tools);
+            let tools = Tools::new(fixture.is_some() || fixture_tools, &toolsets);
             let mut model = match fixture {
                 Some(path) => ChatModel::Fixture(FixtureModel::open(&path)?),
                 None => ChatModel::Completions(Completions::new(
                     &base_url.context("missing --base-url")?,
                     model.context("missing --model")?,
                     stream,
-                    fixture_tools,
+                    tools.definitions()?,
                 )?),
             };
             let input = query.map_or(TurnInput::Retry, TurnInput::New);

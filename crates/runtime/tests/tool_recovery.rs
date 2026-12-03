@@ -70,7 +70,7 @@ impl ToolDispatcher for Tool {
         Ok(ToolEffect::ReplaySafe)
     }
 
-    async fn invoke(&self, call: &ToolCall) -> Result<String, AdapterError> {
+    async fn invoke(&self, call: &ToolCall, _: &[Message]) -> Result<String, AdapterError> {
         let history = self.history.lock().unwrap();
         assert!(matches!(&history[1], Message::AssistantToolCalls { calls } if calls.len() == 2));
         self.invoked.lock().unwrap().push(call.id.clone());
