@@ -9,6 +9,19 @@ const DEFAULT: &str = "default";
 const ACTIVE_MARKER: &str = "active_profile";
 const CONFIG_MARKER: &str = "config.yaml";
 
+pub fn read_config(root: &Path) -> Result<String> {
+    let path = root.join(CONFIG_MARKER);
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) => ensure!(
+            metadata.file_type().is_file(),
+            "profile config must be a regular file"
+        ),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(error) => return Err(error).context("inspect profile config"),
+    }
+    fs::read_to_string(&path).context("read profile config")
+}
+
 pub struct Profiles {
     root: PathBuf,
     pinned: Option<String>,
