@@ -211,8 +211,25 @@ limits, and immediate revocation. Compare the pinned Python tests in
 `tests/approval/test_approval_profile_config_paths.py`,
 `tests/approval/test_permanent_allowlist_live_reload.py`, and
 `tests/approval/test_permanent_allowlist_reconcile.py`. CLI and gateway prompt
-transports, approvals configuration, production external tools, and tool-specific
-scope rules remain open.
+transports, production external tools, and tool-specific scope rules remain open.
+
+`hermes --profile NAME approvals policy` reads the profile's `config.yaml` and
+reports the normalized approval mode, timeout, and unattended settings without
+opening SQLite. Rust preserves upstream's YAML 1.1 boolean handling for the
+mode fields, including distinct plain and quoted `off` values for unattended
+settings. Timeout durations clamp to the upstream platform limit and negative
+values become zero before being handed to a Rust wait.
+
+```sh
+cargo build --locked -p hermes-cli
+/path/to/hermes-upstream/.venv/bin/python tests/compare_approval_policy.py \
+  --upstream /path/to/hermes-upstream --rust-binary target/debug/hermes
+```
+
+The nine cases compare against the actual `approval/context.py` getters for
+each case. Rust reports invalid YAML as an error. Full configuration precedence,
+YAML merges, remaining policy fields, and enforcement in production handlers
+remain open.
 
 ## Toolset scope refusals
 

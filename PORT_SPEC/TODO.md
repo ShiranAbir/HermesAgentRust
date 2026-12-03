@@ -50,7 +50,9 @@ Track the port against Nous Research Hermes Agent at
   - [ ] Port approval prompts, policy configuration, and grants.
     - [x] Resolve bounded prompt outcomes and keep session grants in memory.
     - [x] Persist permanent grants per profile and expose listing and revocation.
-    - [ ] Wire CLI and gateway transports and load operator policy.
+    - [x] Load the core approval settings from the selected profile.
+    - [ ] Apply those settings to production tools and wire CLI and gateway
+      prompt transports.
   - [x] Enforce selected toolset scope before approval and replay blocked
     calls as ordinary tool results.
   - [ ] Port path and backend execution scope and remaining toolsets.

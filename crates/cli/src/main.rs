@@ -13,6 +13,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use fixture::FixtureModel;
+use hermes_config::approval::ApprovalPolicy;
 use hermes_contracts::{SessionId, TurnEvent};
 use hermes_runtime::{Session, TurnInput, TurnLimits, run_turn};
 use hermes_sqlite::{SqliteApprovalGrants, SqliteSession};
@@ -62,7 +63,7 @@ enum Action {
     },
     /// Inspect a Rust session transcript as JSON.
     Transcript { session: SessionId },
-    /// Inspect or revoke permanent tool approvals for a Rust profile.
+    /// Inspect approval settings or revoke permanent approvals for a Rust profile.
     Approvals {
         #[command(subcommand)]
         action: ApprovalAction,
@@ -83,8 +84,13 @@ enum ProfileAction {
 
 #[derive(Subcommand)]
 enum ApprovalAction {
+    /// Show the selected profile's approval policy as JSON.
+    Policy,
     List,
-    Revoke { tool: String, rule: String },
+    Revoke {
+        tool: String,
+        rule: String,
+    },
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -187,20 +193,34 @@ async fn main() -> Result<()> {
         }
         Action::Approvals { action } => {
             let root = profiles.select(cli.profile.as_deref())?;
-            let grants = SqliteApprovalGrants::open(root)
-                .await
-                .map_err(anyhow::Error::from_boxed)
-                .context("open profile approval store")?;
+            let open_grants = async {
+                SqliteApprovalGrants::open(root.clone())
+                    .await
+                    .map_err(anyhow::Error::from_boxed)
+                    .context("open profile approval store")
+            };
             match action {
+                ApprovalAction::Policy => {
+                    let source = profiles::read_config(&root)?;
+                    let policy = ApprovalPolicy::parse(&source)?;
+                    let mut stdout = io::stdout().lock();
+                    serde_json::to_writer(&mut stdout, &policy)?;
+                    writeln!(stdout)?;
+                }
                 ApprovalAction::List => {
-                    let grants = grants.list().await.map_err(anyhow::Error::from_boxed)?;
+                    let grants = open_grants
+                        .await?
+                        .list()
+                        .await
+                        .map_err(anyhow::Error::from_boxed)?;
                     let mut stdout = io::stdout().lock();
                     for (tool, rule) in grants {
                         writeln!(stdout, "{}\t{}", tool.escape_debug(), rule.escape_debug())?;
                     }
                 }
                 ApprovalAction::Revoke { tool, rule } => {
-                    grants
+                    open_grants
+                        .await?
                         .revoke(&tool, &rule)
                         .await
                         .map_err(anyhow::Error::from_boxed)?;
