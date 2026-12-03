@@ -7,8 +7,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use hermes_contracts::{Message, ModelReply, SessionId, ToolCall};
 use hermes_runtime::{
-    AdapterError, Model, Session, TextOutput, ToolDispatcher, ToolEffect, TurnInput, TurnLimits,
-    run_turn,
+    AdapterError, Model, Session, TextOutput, ToolDispatcher, ToolEffect, ToolPreparation,
+    TurnInput, TurnLimits, run_turn,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -66,8 +66,8 @@ struct Tool {
 
 #[async_trait]
 impl ToolDispatcher for Tool {
-    fn validate(&self, _: &ToolCall) -> Result<ToolEffect, AdapterError> {
-        Ok(ToolEffect::ReplaySafe)
+    fn prepare(&self, _: &ToolCall) -> Result<ToolPreparation, AdapterError> {
+        Ok(ToolPreparation::Ready(ToolEffect::ReplaySafe))
     }
 
     async fn invoke(&self, call: &ToolCall, _: &[Message]) -> Result<String, AdapterError> {

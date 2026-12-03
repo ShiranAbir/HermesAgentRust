@@ -180,3 +180,14 @@ approval flag, cancellation before execution, and a resumed session without an
 approval channel. Rust supplies its own refusal wording. CLI and gateway
 prompts, approval policy configuration, grants beyond one call, production
 external tools, and tool-specific scope rules remain open.
+
+## Toolset scope refusals
+
+A tool outside the active selection produces a durable, paired no-effect
+result. The runtime skips approval and execution for a scope refusal and
+continues with the next call in the batch. The refusal matches
+`tools/deferral.py::unavailable_in_session_reason` in the pinned Python
+checkout. The Todo differential compares the exact error and checks the
+stored call ID and effect disposition. Provider and SQLite integration tests
+cover mixed batches with blocked and permitted calls. Per-path and backend
+scope, tool search, and hosted policy remain open.

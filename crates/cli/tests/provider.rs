@@ -243,7 +243,7 @@ fn provider_advertises_and_invokes_only_the_selected_native_toolset() {
         let schema: serde_json::Value =
             serde_json::from_str(include_str!("../src/todo_schema.json")).unwrap();
         for (step, body) in [
-            r#"{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"id":"todo-1","type":"function","function":{"name":"todo_list","arguments":"{}"}}]}}]}"#,
+            r#"{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"id":"out-of-scope","type":"function","function":{"name":"fixture_echo","arguments":"{}"}},{"id":"todo-1","type":"function","function":{"name":"todo_list","arguments":"{}"}}]}}]}"#,
             r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"No tasks."}}]}"#,
         ].into_iter().enumerate() {
             let (mut socket, _) = listener.accept().unwrap();
@@ -256,7 +256,14 @@ fn provider_advertises_and_invokes_only_the_selected_native_toolset() {
                 serde_json::json!([{"type": "function", "function": schema}])
             );
             if step == 1 {
-                let result = &request["messages"][2];
+                let blocked = &request["messages"][2];
+                assert_eq!(blocked["role"], "tool");
+                assert_eq!(blocked["tool_call_id"], "out-of-scope");
+                let refusal: serde_json::Value =
+                    serde_json::from_str(blocked["content"].as_str().unwrap()).unwrap();
+                assert!(refusal["error"].as_str().unwrap().contains("fixture_echo"));
+
+                let result = &request["messages"][3];
                 assert_eq!(result["role"], "tool");
                 assert_eq!(result["tool_call_id"], "todo-1");
                 let content: serde_json::Value =

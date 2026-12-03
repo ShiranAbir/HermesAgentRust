@@ -66,10 +66,15 @@ impl ApprovalDecision {
     }
 }
 
+pub enum ToolPreparation {
+    Ready(ToolEffect),
+    Blocked(String),
+}
+
 #[async_trait]
 pub trait ToolDispatcher: Sync {
-    /// Validate without running the tool and classify the effect before dispatch.
-    fn validate(&self, call: &ToolCall) -> Result<ToolEffect, AdapterError>;
+    /// Check execution scope and validate the call without running the tool.
+    fn prepare(&self, call: &ToolCall) -> Result<ToolPreparation, AdapterError>;
     /// Resolve approval through a trusted channel for this exact call in this session.
     /// Call arguments and model output cannot supply an approval decision.
     async fn approve_external(&self, _session: &SessionId, _call: &ToolCall) -> ApprovalDecision {
@@ -206,7 +211,7 @@ pub async fn run_turn(
                 transcript.push(result);
                 pending.remove(0);
             }
-            let pending = validate_tools(pending, tools)?;
+            let pending = prepare_tools(pending, tools)?;
             execute_tools(
                 pending,
                 tools,
@@ -276,7 +281,7 @@ pub async fn run_turn(
                 let intent = Message::AssistantToolCalls {
                     calls: calls.clone(),
                 };
-                let calls = validate_tools(calls, tools)?;
+                let calls = prepare_tools(calls, tools)?;
                 session
                     .append(std::slice::from_ref(&intent))
                     .await
@@ -323,21 +328,21 @@ fn pending_tools(tail: &[Message]) -> Result<Vec<ToolCall>, TurnError> {
     Ok(calls[results.len()..].to_vec())
 }
 
-fn validate_tools(
+fn prepare_tools(
     calls: Vec<ToolCall>,
     tools: &impl ToolDispatcher,
-) -> Result<Vec<(ToolCall, ToolEffect)>, TurnError> {
+) -> Result<Vec<(ToolCall, ToolPreparation)>, TurnError> {
     calls
         .into_iter()
         .map(|call| {
-            let effect = tools.validate(&call).map_err(adapter("tool"))?;
-            Ok((call, effect))
+            let preparation = tools.prepare(&call).map_err(adapter("tool"))?;
+            Ok((call, preparation))
         })
         .collect()
 }
 
 async fn execute_tools(
-    calls: Vec<(ToolCall, ToolEffect)>,
+    calls: Vec<(ToolCall, ToolPreparation)>,
     tools: &impl ToolDispatcher,
     session: &mut impl Session,
     transcript: &mut Vec<Message>,
@@ -345,15 +350,26 @@ async fn execute_tools(
     cancel: &CancellationToken,
     mut deadline: Pin<&mut Sleep>,
 ) -> Result<(), TurnError> {
-    for (call, effect) in calls {
-        if matches!(effect, ToolEffect::External) {
-            let decision = tokio::select! {
-                biased;
-                () = cancel.cancelled() => return Err(TurnError::Cancelled),
-                () = &mut deadline => return Err(TurnError::Deadline),
-                decision = tools.approve_external(session.id(), &call) => decision,
-            };
-            if let Some(reason) = decision.refusal() {
+    for (call, preparation) in calls {
+        let authorized = match preparation {
+            ToolPreparation::Ready(ToolEffect::External) => {
+                let decision = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Err(TurnError::Cancelled),
+                    () = &mut deadline => return Err(TurnError::Deadline),
+                    decision = tools.approve_external(session.id(), &call) => decision,
+                };
+                match decision.refusal() {
+                    Some(reason) => Err(reason.to_owned()),
+                    None => Ok(ToolEffect::External),
+                }
+            }
+            ToolPreparation::Ready(effect) => Ok(effect),
+            ToolPreparation::Blocked(reason) => Err(reason),
+        };
+        let effect = match authorized {
+            Ok(effect) => effect,
+            Err(reason) => {
                 let result = Message::Tool {
                     tool_call_id: call.id.clone(),
                     content: serde_json::json!({ "error": reason }).to_string(),
@@ -373,7 +389,7 @@ async fn execute_tools(
                 }
                 continue;
             }
-        }
+        };
         let started = emit(
             events,
             TurnEvent::ToolStarted {
