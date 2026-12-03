@@ -5,6 +5,7 @@ mod fixture;
 mod model;
 mod profiles;
 mod read_file;
+mod redact;
 mod search_files;
 mod todo;
 mod tools;

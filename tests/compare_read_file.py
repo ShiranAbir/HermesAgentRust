@@ -30,6 +30,15 @@ def compare(upstream, binary, root):
     (project / "empty.txt").touch()
     (project / "wide.txt").write_bytes(("x" * 2000 + "\n").encode() * 70)
     (project / "long.txt").write_bytes(("x" * 2600 + "\nsecond\n").encode())
+    (project / "headers.txt").write_text(
+        "Authorization: Bearer DemoOpaque1234567890\n"
+        "pRoXy-AuthoriZation: Basic short\n"
+        "x-api-key: synthetic-value\n"
+        "Set-Cookie: sid=synthetic; Path=/\n"
+        "Authorization: Bearer ${DEMO_KEY}\n"
+        "Cookie: browser feature\n",
+        encoding="utf-8",
+    )
     listing = project / "listing"
     listing.mkdir()
     (listing / "subdirectory").mkdir()
@@ -55,6 +64,7 @@ def compare(upstream, binary, root):
         {"path": "empty.txt"},
         {"path": "long.txt"},
         {"path": "wide.txt"},
+        {"path": "headers.txt"},
         {"path": "listing"},
         {"path": "capped"},
         {"path": "."},
