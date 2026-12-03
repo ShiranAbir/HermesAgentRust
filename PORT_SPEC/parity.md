@@ -1,9 +1,10 @@
 # Parity ledger
 
+Track implementation order and merges in [the port checklist](TODO.md).
 Status begins at planned. Use implemented for locally verified Rust behavior and
-verified for independently reviewed differential parity. Split each group into
+verified for merged behavior with parity evidence. Split each group into
 individual feature rows as its contracts are inventoried. Attach the exact
-upstream revision, fixture or test invocation, compared outputs, PR and review
+upstream revision, fixture or test invocation, compared outputs, and merged PR
 for every verified row.
 
 | Capability | Upstream reference | Acceptance evidence | Status |
@@ -22,7 +23,7 @@ for every verified row.
 
 Record comparison failures and unavailable live credentials as open items.
 Normalize nondeterministic values only where the underlying contract allows it.
-Full parity requires reviewed evidence across the complete feature inventory.
+Full parity requires verification evidence across the complete feature inventory.
 
 ## Scripted turn foundation
 

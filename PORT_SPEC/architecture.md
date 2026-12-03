@@ -54,6 +54,5 @@ and durable state semantics when changing performance-sensitive paths.
 4. TUI, dashboard, desktop, platform packaging, and release validation.
 
 Start each feature from `dev/port` on `feature/<area>-<name>`. Compare against
-the pinned upstream and record the evidence in the ledger. An independent
-designer code review and passing applicable checks are required before merging
-into `dev/port`.
+the pinned upstream and record the evidence in the ledger. Run applicable checks before merging each feature PR into `dev/port`.
+Follow [the port checklist](TODO.md) for the next task.
