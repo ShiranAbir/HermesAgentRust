@@ -46,6 +46,8 @@ enum Action {
         base_url: Option<String>,
         #[arg(long, requires = "model")]
         stream: bool,
+        #[arg(long, requires = "model")]
+        fixture_tools: bool,
         #[arg(long)]
         json: bool,
     },
@@ -82,6 +84,7 @@ async fn main() -> Result<()> {
             model,
             base_url,
             stream,
+            fixture_tools,
             json,
         } => {
             let root = profiles.select(cli.profile.as_deref())?;
@@ -91,6 +94,7 @@ async fn main() -> Result<()> {
                     &base_url.context("missing --base-url")?,
                     model.context("missing --model")?,
                     stream,
+                    fixture_tools,
                 )?),
             };
             let is_resume = resume.is_some();
