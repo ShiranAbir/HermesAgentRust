@@ -233,3 +233,61 @@ fn streamed_tool_fragments_replay_in_call_index_order() {
     assert_eq!(events[2]["id"], "second");
     assert_eq!(events.last().unwrap()["response"], "Done");
 }
+
+#[test]
+fn provider_advertises_and_invokes_only_the_selected_native_toolset() {
+    let home = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../src/todo_schema.json")).unwrap();
+        for (step, body) in [
+            r#"{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"id":"todo-1","type":"function","function":{"name":"todo_list","arguments":"{}"}}]}}]}"#,
+            r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"No tasks."}}]}"#,
+        ].into_iter().enumerate() {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let (_, request) = read_request(&socket);
+            assert_eq!(
+                request["tools"],
+                serde_json::json!([{"type": "function", "function": schema}])
+            );
+            if step == 1 {
+                let result = &request["messages"][2];
+                assert_eq!(result["role"], "tool");
+                assert_eq!(result["tool_call_id"], "todo-1");
+                let content: serde_json::Value =
+                    serde_json::from_str(result["content"].as_str().unwrap()).unwrap();
+                assert_eq!(content["todos"], serde_json::json!([]));
+                assert_eq!(content["revision"], 0);
+            }
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+    let output = Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .arg("--state-dir")
+        .arg(home.path())
+        .args([
+            "chat",
+            "-q",
+            "List tasks",
+            "--model",
+            "test",
+            "--base-url",
+            &base,
+            "--toolset",
+            "todo",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"No tasks.\n");
+    server.join().unwrap();
+}

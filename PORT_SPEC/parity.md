@@ -135,3 +135,29 @@ cargo build --locked -p hermes-cli
 /path/to/hermes-upstream/.venv/bin/python tests/compare_chat_completions.py \
   --upstream /path/to/hermes-upstream --rust-binary target/debug/hermes
 ```
+
+## Native todo toolset
+
+Use `chat --toolset todo` to expose the pinned upstream's `todo_list` schema.
+The selected toolsets feed both the OpenAI-compatible provider request and
+runtime dispatch. Session-local updates produce revisioned snapshots in
+ordinary tool results. A later call restores the newest usable snapshot
+paired to a Todo tool call in that session.
+
+The pinned `tools/todo_tool.py` differential covers replace, merge, priority
+ordering, nesting, rejected-write rollback, reads, and authoritative clears
+across CLI process restarts. It also checks session isolation and rejects calls
+to the disabled toolset. The provider integration test verifies that the
+advertised schema and resulting tool response are sent over the normal API
+path.
+
+```sh
+cargo build --locked -p hermes-cli
+/path/to/hermes-upstream/.venv/bin/python tests/compare_todo.py \
+  --upstream /path/to/hermes-upstream --rust-binary target/debug/hermes
+```
+
+The Rust CLI enables this toolset explicitly while provider defaults and tool
+deferral remain open. Context-compaction injection, the tool-call bridge,
+client revision events, and permissive coercion for out-of-schema argument
+types remain open.
