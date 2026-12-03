@@ -57,15 +57,14 @@ impl Profiles {
         fs::create_dir_all(self.root.join("profiles"))?;
         let path = self.named_base()?.join(&name);
 
-        let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let created = {
             use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder
-            .create(&path)
-            .with_context(|| format!("create profile {name}"))?;
+            fs::DirBuilder::new().mode(0o700).create(&path)
+        };
+        #[cfg(not(unix))]
+        let created = fs::create_dir(&path);
+        created.with_context(|| format!("create profile {name}"))?;
 
         if let Err(error) = initialize(&path) {
             let _ = fs::remove_dir(&path);
