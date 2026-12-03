@@ -161,3 +161,22 @@ The Rust CLI enables this toolset explicitly while provider defaults and tool
 deferral remain open. Context-compaction injection, the tool-call bridge,
 client revision events, and permissive coercion for out-of-schema argument
 types remain open.
+
+## External tool approval
+
+The runtime asks the dispatcher for approval of the exact external call and
+session after persisting intent and before emitting a start event or writing an
+execution checkpoint. A dispatcher with no approval channel defaults to refusal.
+The runtime persists a paired JSON error with `effect_disposition: none` before
+reporting the call blocked. Approval in progress is cancellable and a queued
+call asks again on retry. A recorded refusal survives retry alongside ordinary
+tool results.
+
+This matches the default unattended refusal and explicit denial behavior
+exercised by the pinned Python `tests/tools/test_request_tool_approval.py`, and
+the blocked-result contract in `agent/tool_executor.py`. Rust integration
+tests exercise a refusal followed by an approved invocation, a model-provided
+approval flag, cancellation before execution, and a resumed session without an
+approval channel. Rust supplies its own refusal wording. CLI and gateway
+prompts, approval policy configuration, grants beyond one call, production
+external tools, and tool-specific scope rules remain open.

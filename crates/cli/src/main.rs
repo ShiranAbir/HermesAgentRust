@@ -219,7 +219,9 @@ fn write_event(event: TurnEvent, json: bool) -> Result<()> {
                     session_id.as_str().escape_debug()
                 )?;
             }
-            TurnEvent::ToolStarted { .. } | TurnEvent::ToolFinished { .. } => {}
+            TurnEvent::ToolStarted { .. }
+            | TurnEvent::ToolFinished { .. }
+            | TurnEvent::ToolBlocked { .. } => {}
         }
     }
     stdout.flush()?;
