@@ -304,3 +304,19 @@ an explicit file. The comparison normalizes workspace paths and discovery order
 and excludes upstream's completeness note for ignore rules. Rust tests cover
 filtering and count-only results. Content rows, multiline patterns and context,
 full ignore rules, and upstream zero-match guidance remain open.
+
+## Raw HTTP header redaction
+
+`read_file` masks literal credentials on raw Authorization, Proxy-Authorization,
+API-key, Cookie, and Set-Cookie lines. It preserves header names, supported
+variable references, the authorization scheme, and cookie prose without a
+name-value pair. Redaction runs before line and page clamping so a clipped
+token is never passed to the matcher as if it were complete.
+
+The HTTP header fixture in `tests/compare_read_file.py` compares the complete
+page with the pinned `read_file_tool` result. Rust tests cover case folding,
+references, CRLF, cookie prose and raw API-key values. The pinned
+`tests/agent/test_redact_headers.py` and `tests/agent/test_redact_header_references.py`
+document the broader surface. Inline shell and JSON contexts, advanced
+references, provider token prefixes, key blocks, and redaction across other
+outputs remain open.

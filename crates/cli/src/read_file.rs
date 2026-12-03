@@ -118,6 +118,8 @@ fn render(bytes: &[u8], offset: i64, limit: usize) -> Page {
         if index == 0 {
             line = line.strip_prefix('\u{feff}').unwrap_or(line);
         }
+        let redacted = crate::redact::http_header(line);
+        let line = redacted.as_ref();
         let gutter = format!("{}|", index + 1);
         let (text, suffix) = match line.char_indices().nth(MAX_LINE_CHARS) {
             Some((cut, _)) => {
