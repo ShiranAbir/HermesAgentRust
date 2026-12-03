@@ -64,6 +64,16 @@ def compare(upstream, binary, root):
     (search / "other.txt").write_text("needle in other text\n", encoding="utf-8")
     (search / "top.rs").write_text("needle needle\nsecond needle\nnone", encoding="utf-8")
     (search / "subtree" / "nested.rs").write_text("uppercase NEEDLE\n", encoding="utf-8")
+    (search / "matches.txt").write_text(
+        "match first\n"
+        "not this line\n"
+        "  match indented\n"
+        f"match token ghp_{'Ab1c' * 10}\n"
+        "match fourth\n"
+        "match fifth   \n"
+        "match sixth",
+        encoding="utf-8",
+    )
     cases = [
         {"path": "notes.txt", "offset": 1, "limit": 2},
         {"path": "notes.txt", "offset": 2, "limit": 9},
@@ -89,6 +99,8 @@ def compare(upstream, binary, root):
         {"path": "search", "target": "content", "pattern": "missing", "output_mode": "count"},
         {"path": "search/top.rs", "target": "content", "pattern": "needle", "output_mode": "count"},
         {"path": "search/top.rs", "target": "content", "pattern": "needle", "output_mode": "count", "offset": 1},
+        {"path": "search/matches.txt", "target": "content", "pattern": "match", "offset": 1, "limit": 2},
+        {"path": "search/matches.txt", "target": "content", "pattern": "match"},
     ]
     calls = [
         {"id": str(index), "name": "search_files" if "target" in case else "read_file", "arguments": case}
@@ -116,6 +128,13 @@ def compare(upstream, binary, root):
     for case, result, baseline in zip(cases, actual, expected):
         if case.get("target") == "content":
             baseline.pop("complete", None)
+        for match in baseline.get("matches", []):
+            match["path"] = str(Path(match["path"]).relative_to(project))
+        if "matches_text" in baseline:
+            baseline["matches_text"] = "\n".join(
+                str(Path(line).relative_to(project)) if not line.startswith("  ") else line
+                for line in baseline["matches_text"].split("\n")
+            )
         if "counts" in baseline:
             baseline["counts"] = {str(Path(path).relative_to(project)): count for path, count in baseline["counts"].items()}
         if "files" in baseline:
