@@ -61,6 +61,7 @@ Track the port against Nous Research Hermes Agent at
     - [x] Find workspace names by glob through `search_files`.
     - [x] Find files with matching lines and count matches through regex search.
     - [x] Mask credentials on raw HTTP header lines returned by `read_file`.
+    - [x] Mask common contiguous provider keys in `read_file` output.
     - [ ] Port document reads, redaction and read tracking, writes,
       search, and backend-specific file behavior.
 - [ ] **Profiles, configuration, and migration.** Port config precedence,
