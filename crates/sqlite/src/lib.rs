@@ -1,5 +1,9 @@
 #![forbid(unsafe_code)]
 
+mod approval;
+
+pub use approval::SqliteApprovalGrants;
+
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};

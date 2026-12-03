@@ -49,8 +49,8 @@ Track the port against Nous Research Hermes Agent at
     without starting the tool.
   - [ ] Port approval prompts, policy configuration, and grants.
     - [x] Resolve bounded prompt outcomes and keep session grants in memory.
-    - [ ] Wire CLI and gateway transports, load operator policy, and persist
-      permanent grants per profile.
+    - [x] Persist permanent grants per profile and expose listing and revocation.
+    - [ ] Wire CLI and gateway transports and load operator policy.
   - [x] Enforce selected toolset scope before approval and replay blocked
     calls as ordinary tool results.
   - [ ] Port path and backend execution scope and remaining toolsets.

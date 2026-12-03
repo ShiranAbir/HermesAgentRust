@@ -193,9 +193,26 @@ checks once, session cache hits, scope isolation, unanswered timeout, and
 unavailable or denied prompts. The reference tests run with
 `python -m pytest -q tests/tools/test_request_tool_approval.py
 tests/tools/test_approval_answer_allowlist.py`. Rust keys session grants by tool
-and rule and rejects an out-of-scope answer from the transport. CLI and gateway
-transports, policy configuration, permanent grants, production external tools,
-and tool-specific scope rules remain open.
+and rule and rejects an out-of-scope answer from the transport.
+
+Permanent grants are exact tool and rule pairs in the selected profile's SQLite
+store. A handler can allow an `always` answer and the runtime requires that grant
+to commit before returning approval. `hermes --profile NAME approvals list`
+shows stored grants and `hermes --profile NAME approvals revoke TOOL RULE`
+withdraws one. New decisions read the store directly, so revocation takes effect
+in a running process. A permanent decision does not create a second session
+grant. The pinned Python implementation stores `command_allowlist` in YAML and
+also records a session grant for an `always` decision. Migration of those
+entries is pending.
+
+`cargo test --locked -p hermes-sqlite --test approval_grants` covers reopening
+the store, using the grant in another conversation of the same profile, scope
+limits, and immediate revocation. Compare the pinned Python tests in
+`tests/approval/test_approval_profile_config_paths.py`,
+`tests/approval/test_permanent_allowlist_live_reload.py`, and
+`tests/approval/test_permanent_allowlist_reconcile.py`. CLI and gateway prompt
+transports, approvals configuration, production external tools, and tool-specific
+scope rules remain open.
 
 ## Toolset scope refusals
 
