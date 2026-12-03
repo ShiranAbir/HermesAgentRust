@@ -58,8 +58,20 @@ tail rejects this retry. This flag is a Rust CLI recovery entry point.
 The runtime saves the fixture tool batch before invocation and each result
 before its completion event. Retry reuses saved results and invokes only the
 unfinished calls from that batch. Recovering an unrecorded fixture invocation
-is safe because fixture tools have no external effects. Production dispatch and
-reconciliation of ambiguous external effects remain open.
+is safe because fixture tools have no external effects.
+
+The runtime's external dispatcher contract commits one start checkpoint per
+session before invocation. SQLite clears it and saves the result in one
+transaction. If a session is reopened with the checkpoint still present,
+retry saves a tool result with `effect_disposition: unknown` and the pinned
+upstream's warning text, then continues with any calls that had not started.
+This matches the unknown-effect result in `agent/replay_cleanup.py` while
+using Rust's per-call checkpoint to distinguish started and queued calls.
+The OpenAI-compatible adapter sends the warning as ordinary tool result
+content. A SQLite integration test injects cancellation and a result commit
+failure after a simulated effect, then verifies the model sees the original
+call ID and warning and the effect runs once. Live production dispatch and
+tool-specific reconciliation remain open.
 
 ## Session identity
 

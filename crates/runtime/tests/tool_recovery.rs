@@ -7,7 +7,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use hermes_contracts::{Message, ModelReply, SessionId, ToolCall};
 use hermes_runtime::{
-    AdapterError, FixtureTool, Model, Session, TextOutput, TurnInput, TurnLimits, run_turn,
+    AdapterError, Model, Session, TextOutput, ToolDispatcher, ToolEffect, TurnInput, TurnLimits,
+    run_turn,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -29,6 +30,18 @@ impl Session for Store {
     async fn append(&mut self, messages: &[Message]) -> Result<(), AdapterError> {
         self.1.lock().unwrap().extend_from_slice(messages);
         Ok(())
+    }
+
+    async fn started_tool(&self) -> Result<Option<String>, AdapterError> {
+        Ok(None)
+    }
+
+    async fn start_tool(&mut self, _: &str) -> Result<(), AdapterError> {
+        unreachable!("replay-safe tools require no checkpoint")
+    }
+
+    async fn finish_tool(&mut self, _: &Message) -> Result<(), AdapterError> {
+        unreachable!("replay-safe tools require no checkpoint")
     }
 }
 
@@ -52,9 +65,9 @@ struct Tool {
 }
 
 #[async_trait]
-impl FixtureTool for Tool {
-    fn validate(&self, _: &ToolCall) -> Result<(), AdapterError> {
-        Ok(())
+impl ToolDispatcher for Tool {
+    fn validate(&self, _: &ToolCall) -> Result<ToolEffect, AdapterError> {
+        Ok(ToolEffect::ReplaySafe)
     }
 
     async fn invoke(&self, call: &ToolCall) -> Result<String, AdapterError> {
