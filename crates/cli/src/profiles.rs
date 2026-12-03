@@ -28,6 +28,10 @@ pub struct Profiles {
 }
 
 impl Profiles {
+    pub fn state_root(&self) -> &Path {
+        &self.root
+    }
+
     pub fn at(launch: PathBuf) -> Result<Self> {
         if let Some(parent) = launch.parent()
             && parent.file_name().is_some_and(|name| name == "profiles")

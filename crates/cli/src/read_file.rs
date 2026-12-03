@@ -1,0 +1,158 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use hermes_runtime::AdapterError;
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::workspace::Workspace;
+
+const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_LINES: usize = 2_000;
+const MAX_LINE_CHARS: usize = 2_000;
+const MAX_OUTPUT_CHARS: usize = 100_000;
+
+#[derive(Default, Serialize)]
+struct Page {
+    content: String,
+    total_lines: usize,
+    file_size: usize,
+    truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    truncated_lines: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hint: Option<String>,
+    is_binary: bool,
+    is_image: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    not_found: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    truncated_by: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_offset: Option<usize>,
+}
+
+pub fn path(arguments: &Value) -> std::io::Result<PathBuf> {
+    let path = arguments
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    Workspace::relative_path(path)
+}
+
+pub async fn invoke(workspace: Arc<Workspace>, arguments: &Value) -> Result<String, AdapterError> {
+    let path = path(arguments)?;
+    let offset = arguments.get("offset").and_then(Value::as_i64).unwrap_or(1);
+    let limit = arguments
+        .get("limit")
+        .and_then(Value::as_i64)
+        .unwrap_or(MAX_LINES as i64)
+        .clamp(1, MAX_LINES as i64) as usize;
+    let page =
+        tokio::task::spawn_blocking(
+            move || match workspace.read_regular(&path, MAX_FILE_BYTES) {
+                Ok(bytes) => render(&bytes, offset, limit),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Page {
+                    error: Some(format!("File not found: {}", path.display())),
+                    not_found: true,
+                    ..Page::default()
+                },
+                Err(error) => Page {
+                    error: Some(format!("Cannot read workspace file: {error}")),
+                    ..Page::default()
+                },
+            },
+        )
+        .await?;
+    Ok(serde_json::to_string(&page)?)
+}
+
+fn render(bytes: &[u8], offset: i64, limit: usize) -> Page {
+    let mut page = Page {
+        file_size: bytes.len(),
+        ..Page::default()
+    };
+    if bytes.is_empty() {
+        page.hint = Some("File is empty (0 bytes).".into());
+        return page;
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return binary(page);
+    };
+    if bytes.contains(&0) {
+        return binary(page);
+    }
+
+    let lines = text.split_terminator('\n');
+    page.total_lines = lines.clone().count();
+    let mut limit = limit;
+    let start = if offset < 0 {
+        let tail = usize::try_from(offset.unsigned_abs()).unwrap_or(usize::MAX);
+        limit = limit.min(tail);
+        page.total_lines.saturating_sub(tail)
+    } else {
+        usize::try_from(offset.saturating_sub(1).max(0)).unwrap_or(usize::MAX)
+    };
+    if start >= page.total_lines {
+        let lines = page.total_lines;
+        let offset = offset.max(1);
+        page.hint = Some(format!(
+            "Note: offset {offset} is beyond the end of the file ({lines} lines total). Retry with offset <= {lines}."
+        ));
+        return page;
+    }
+
+    let mut chars = 0;
+    for (index, mut line) in lines.enumerate().skip(start).take(limit) {
+        if index == 0 {
+            line = line.strip_prefix('\u{feff}').unwrap_or(line);
+        }
+        let gutter = format!("{}|", index + 1);
+        let (text, suffix) = match line.char_indices().nth(MAX_LINE_CHARS) {
+            Some((cut, _)) => {
+                page.truncated_lines = Some(true);
+                (&line[..cut], "... [truncated]")
+            }
+            None => (line, ""),
+        };
+        let separator = usize::from(index > start);
+        chars += gutter.len() + text.chars().count() + suffix.len() + separator;
+        if chars > MAX_OUTPUT_CHARS {
+            page.truncated = true;
+            page.truncated_by = Some("bytes");
+            page.next_offset = Some(index + 1);
+            page.hint = Some(format!(
+                "Output truncated at the 100,000-char read budget after {} line(s) (showing lines {}-{index} of {}). Use offset={} to continue.",
+                index - start,
+                start + 1,
+                page.total_lines,
+                index + 1,
+            ));
+            return page;
+        }
+        if separator != 0 {
+            page.content.push('\n');
+        }
+        page.content.push_str(&gutter);
+        page.content.push_str(text);
+        page.content.push_str(suffix);
+    }
+    let end = start + limit;
+    page.truncated = end < page.total_lines;
+    if page.truncated {
+        page.hint = Some(format!(
+            "Use offset={} to continue reading (showing {}-{end} of {} lines)",
+            end + 1,
+            start + 1,
+            page.total_lines
+        ));
+    }
+    page
+}
+
+fn binary(mut page: Page) -> Page {
+    page.is_binary = true;
+    page.error = Some("Cannot read binary workspace file.".into());
+    page
+}

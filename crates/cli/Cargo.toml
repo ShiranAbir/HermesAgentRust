@@ -11,6 +11,8 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
+cap-fs-ext = "4.0.3"
+cap-std = "4.0.3"
 clap.workspace = true
 eventsource-stream = "0.2"
 futures-util = "0.3"

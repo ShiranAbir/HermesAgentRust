@@ -3,8 +3,10 @@
 mod fixture;
 mod model;
 mod profiles;
+mod read_file;
 mod todo;
 mod tools;
+mod workspace;
 
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -22,6 +24,7 @@ use profiles::Profiles;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tools::{Tools, Toolset};
+use workspace::Workspace;
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -58,6 +61,9 @@ enum Action {
         /// Enable a native toolset.
         #[arg(long = "toolset", value_enum)]
         toolsets: Vec<Toolset>,
+        /// Directory the native file toolset is allowed to read.
+        #[arg(long, requires = "toolsets")]
+        workspace: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -113,10 +119,19 @@ async fn main() -> Result<()> {
             stream,
             fixture_tools,
             toolsets,
+            workspace,
             json,
         } => {
             let root = profiles.select(cli.profile.as_deref())?;
-            let tools = Tools::new(fixture.is_some() || fixture_tools, &toolsets);
+            anyhow::ensure!(
+                toolsets.contains(&Toolset::File) == workspace.is_some(),
+                "--toolset file and --workspace must be specified together"
+            );
+            let workspace = workspace
+                .map(|path| Workspace::open(&path, profiles.state_root()))
+                .transpose()
+                .context("open tool workspace")?;
+            let tools = Tools::new(fixture.is_some() || fixture_tools, &toolsets, workspace);
             let mut model = match fixture {
                 Some(path) => ChatModel::Fixture(FixtureModel::open(&path)?),
                 None => ChatModel::Completions(Completions::new(

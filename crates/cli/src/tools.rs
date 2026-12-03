@@ -1,4 +1,5 @@
 use std::io;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use clap::ValueEnum;
@@ -6,28 +7,30 @@ use hermes_contracts::{Message, ToolCall};
 use hermes_runtime::{AdapterError, ToolDispatcher, ToolEffect, ToolPreparation};
 use serde_json::{Value, json};
 
-use crate::todo;
+use crate::{read_file, todo, workspace::Workspace};
 
 #[derive(Clone, Copy, PartialEq, ValueEnum)]
 pub enum Toolset {
     Todo,
+    File,
 }
 
-#[derive(Clone, Copy)]
 enum Tool {
     FixtureEcho,
     TodoList,
+    ReadFile(Arc<Workspace>),
 }
 
 impl Tool {
-    fn name(self) -> &'static str {
+    fn name(&self) -> &'static str {
         match self {
             Self::FixtureEcho => "fixture_echo",
             Self::TodoList => "todo_list",
+            Self::ReadFile(_) => "read_file",
         }
     }
 
-    fn definition(self) -> Result<Value, serde_json::Error> {
+    fn definition(&self) -> Result<Value, serde_json::Error> {
         let function = match self {
             Self::FixtureEcho => json!({
                 "name": self.name(),
@@ -40,6 +43,19 @@ impl Tool {
                 }
             }),
             Self::TodoList => serde_json::from_str(include_str!("todo_schema.json"))?,
+            Self::ReadFile(_) => json!({
+                "name": self.name(),
+                "description": "Read a UTF-8 text file inside the workspace with line numbers and pagination. Output format: 'LINE_NUM|CONTENT'.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Path relative to the workspace"},
+                        "offset": {"type": "integer", "description": "Line to start at (1-indexed); negative reads from the last N lines", "default": 1},
+                        "limit": {"type": "integer", "description": "Maximum number of lines to read", "default": 2000, "maximum": 2000}
+                    },
+                    "required": ["path"]
+                }
+            }),
         };
         Ok(json!({"type": "function", "function": function}))
     }
@@ -48,13 +64,16 @@ impl Tool {
 pub struct Tools(Vec<Tool>);
 
 impl Tools {
-    pub fn new(fixture_echo: bool, toolsets: &[Toolset]) -> Self {
+    pub fn new(fixture_echo: bool, toolsets: &[Toolset], workspace: Option<Workspace>) -> Self {
         let mut tools = Vec::new();
         if fixture_echo {
             tools.push(Tool::FixtureEcho);
         }
         if toolsets.contains(&Toolset::Todo) {
             tools.push(Tool::TodoList);
+        }
+        if let Some(workspace) = workspace {
+            tools.push(Tool::ReadFile(Arc::new(workspace)));
         }
         Self(tools)
     }
@@ -63,10 +82,9 @@ impl Tools {
         self.0.iter().map(|tool| tool.definition()).collect()
     }
 
-    fn selected(&self, name: &str) -> Option<Tool> {
+    fn selected(&self, name: &str) -> Option<&Tool> {
         self.0
             .iter()
-            .copied()
             .find(|tool| tool.name() == name || matches!(tool, Tool::TodoList) && name == "todo")
     }
 }
@@ -83,6 +101,11 @@ impl ToolDispatcher for Tools {
         if matches!(tool, Tool::FixtureEcho) {
             echo_text(call)?;
         }
+        if matches!(tool, Tool::ReadFile(_))
+            && let Err(error) = read_file::path(&call.arguments)
+        {
+            return Ok(ToolPreparation::Blocked(error.to_string()));
+        }
         Ok(ToolPreparation::Ready(ToolEffect::ReplaySafe))
     }
 
@@ -90,6 +113,9 @@ impl ToolDispatcher for Tools {
         match self.selected(&call.name) {
             Some(Tool::FixtureEcho) => echo_text(call).map(str::to_owned),
             Some(Tool::TodoList) => Ok(todo::invoke(&call.arguments, history)),
+            Some(Tool::ReadFile(workspace)) => {
+                read_file::invoke(Arc::clone(workspace), &call.arguments).await
+            }
             None => Err(io::Error::other("cannot dispatch an unavailable tool").into()),
         }
     }
