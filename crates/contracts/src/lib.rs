@@ -1,9 +1,55 @@
 #![forbid(unsafe_code)]
 
+use std::{fmt, str::FromStr};
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub type SessionId = uuid::Uuid;
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(try_from = "String")]
+pub struct SessionId(String);
+
+#[derive(Debug, thiserror::Error)]
+#[error("a session ID must be nonempty and contain no NUL bytes")]
+pub struct InvalidSessionId;
+
+impl SessionId {
+    /// Match the pinned upstream CLI's local timestamp and six hex digits.
+    pub fn new_interactive() -> Self {
+        let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
+        let entropy = uuid::Uuid::new_v4().simple().to_string();
+        Self(format!("{stamp}_{}", &entropy[..6]))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for SessionId {
+    type Error = InvalidSessionId;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if value.is_empty() || value.contains('\0') {
+            return Err(InvalidSessionId);
+        }
+        Ok(Self(value))
+    }
+}
+
+impl FromStr for SessionId {
+    type Err = InvalidSessionId;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::try_from(value.to_owned())
+    }
+}
+
+impl fmt::Display for SessionId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct ToolCall {

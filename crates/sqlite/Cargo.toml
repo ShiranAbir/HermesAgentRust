@@ -12,9 +12,12 @@ workspace = true
 async-trait.workspace = true
 hermes-contracts.workspace = true
 hermes-runtime.workspace = true
+hex.workspace = true
 rusqlite.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

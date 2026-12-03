@@ -10,6 +10,7 @@ use async_trait::async_trait;
 use hermes_contracts::{Message, SessionId};
 use hermes_runtime::{AdapterError, Session};
 use rusqlite::{Connection, params};
+use sha2::{Digest, Sha256};
 
 pub struct SqliteSession {
     id: SessionId,
@@ -23,12 +24,20 @@ impl SqliteSession {
             let lock_dir = root.join("locks");
             fs::create_dir_all(&lock_dir)?;
             let db_path = root.join("sessions.sqlite3");
+            let spelling = id.as_str();
+            // Keep existing UUID locks compatible with the original fixture build.
+            let lock_name =
+                if uuid::Uuid::parse_str(spelling).is_ok_and(|id| id.to_string() == spelling) {
+                    spelling.to_owned()
+                } else {
+                    hex::encode(Sha256::digest(spelling))
+                };
             let lock = OpenOptions::new()
                 .read(true)
                 .write(true)
                 .create(true)
                 .truncate(false)
-                .open(lock_dir.join(id.to_string()))?;
+                .open(lock_dir.join(lock_name))?;
             match lock.try_lock() {
                 Ok(()) => {}
                 Err(std::fs::TryLockError::WouldBlock) => {
@@ -48,17 +57,22 @@ impl SqliteSession {
                 CREATE INDEX IF NOT EXISTS messages_by_session
                     ON messages(session_id, sequence);",
             )?;
-            if resume {
-                let exists: bool = connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM messages WHERE session_id = ?1)",
-                    [id.to_string()],
-                    |row| row.get(0),
-                )?;
-                if !exists {
-                    return Err(
-                        io::Error::new(io::ErrorKind::NotFound, "session was not found").into(),
-                    );
-                }
+            let exists: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE session_id = ?1)",
+                [id.as_str()],
+                |row| row.get(0),
+            )?;
+            if resume && !exists {
+                return Err(
+                    io::Error::new(io::ErrorKind::NotFound, "session was not found").into(),
+                );
+            }
+            if !resume && exists {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "session ID already exists",
+                )
+                .into());
             }
 
             Ok(Self {
@@ -79,8 +93,8 @@ fn connect(path: &Path) -> Result<Connection, rusqlite::Error> {
 
 #[async_trait]
 impl Session for SqliteSession {
-    fn id(&self) -> SessionId {
-        self.id
+    fn id(&self) -> &SessionId {
+        &self.id
     }
 
     async fn load(&self) -> Result<Vec<Message>, AdapterError> {

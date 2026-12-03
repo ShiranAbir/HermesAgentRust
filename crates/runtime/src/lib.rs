@@ -26,7 +26,7 @@ pub trait FixtureTool: Sync {
 /// A store provides one active writer lease per session.
 #[async_trait]
 pub trait Session: Sync {
-    fn id(&self) -> SessionId;
+    fn id(&self) -> &SessionId;
     async fn load(&self) -> Result<Vec<Message>, AdapterError>;
     async fn append(&mut self, messages: &[Message]) -> Result<(), AdapterError>;
 }
@@ -153,7 +153,7 @@ pub async fn run_turn(
                 .await
                 .map_err(adapter("commit turn"))?;
             return Ok(CommittedTurn {
-                session_id: session.id(),
+                session_id: session.id().clone(),
                 response,
             });
         }
