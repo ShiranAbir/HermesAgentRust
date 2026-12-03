@@ -47,8 +47,10 @@ Track the port against Nous Research Hermes Agent at
   - [x] Port the native `todo_list` tool and restore its snapshot on resume.
   - [x] Gate external invocations on per-call approval and persist refusals
     without starting the tool.
-  - [ ] Port approval prompts, policy configuration, and session and permanent
-    grants.
+  - [ ] Port approval prompts, policy configuration, and grants.
+    - [x] Resolve bounded prompt outcomes and keep session grants in memory.
+    - [ ] Wire CLI and gateway transports, load operator policy, and persist
+      permanent grants per profile.
   - [x] Enforce selected toolset scope before approval and replay blocked
     calls as ordinary tool results.
   - [ ] Port path and backend execution scope and remaining toolsets.
