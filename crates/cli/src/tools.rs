@@ -7,7 +7,7 @@ use hermes_contracts::{Message, ToolCall};
 use hermes_runtime::{AdapterError, ToolDispatcher, ToolEffect, ToolPreparation};
 use serde_json::{Value, json};
 
-use crate::{read_file, todo, workspace::Workspace};
+use crate::{read_file, search_files, todo, workspace::Workspace};
 
 #[derive(Clone, Copy, PartialEq, ValueEnum)]
 pub enum Toolset {
@@ -19,6 +19,7 @@ enum Tool {
     FixtureEcho,
     TodoList,
     ReadFile(Arc<Workspace>),
+    SearchFiles(Arc<Workspace>),
 }
 
 impl Tool {
@@ -27,6 +28,7 @@ impl Tool {
             Self::FixtureEcho => "fixture_echo",
             Self::TodoList => "todo_list",
             Self::ReadFile(_) => "read_file",
+            Self::SearchFiles(_) => "search_files",
         }
     }
 
@@ -56,6 +58,21 @@ impl Tool {
                     "required": ["path"]
                 }
             }),
+            Self::SearchFiles(_) => json!({
+                "name": self.name(),
+                "description": "Find workspace files and directories by filename glob.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "pattern": {"type": "string", "description": "Filename glob such as '*.py'"},
+                        "target": {"type": "string", "enum": ["files"]},
+                        "path": {"type": "string", "description": "Workspace-relative search root", "default": "."},
+                        "limit": {"type": "integer", "default": 50, "maximum": 1000},
+                        "offset": {"type": "integer", "default": 0}
+                    },
+                    "required": ["pattern", "target"]
+                }
+            }),
         };
         Ok(json!({"type": "function", "function": function}))
     }
@@ -73,7 +90,9 @@ impl Tools {
             tools.push(Tool::TodoList);
         }
         if let Some(workspace) = workspace {
-            tools.push(Tool::ReadFile(Arc::new(workspace)));
+            let workspace = Arc::new(workspace);
+            tools.push(Tool::ReadFile(Arc::clone(&workspace)));
+            tools.push(Tool::SearchFiles(workspace));
         }
         Self(tools)
     }
@@ -98,12 +117,16 @@ impl ToolDispatcher for Tools {
                 call.name
             )));
         };
-        if matches!(tool, Tool::FixtureEcho) {
-            echo_text(call)?;
-        }
-        if matches!(tool, Tool::ReadFile(_))
-            && let Err(error) = read_file::path(&call.arguments)
-        {
+        let path_result = match tool {
+            Tool::FixtureEcho => {
+                echo_text(call)?;
+                Ok(())
+            }
+            Tool::ReadFile(_) => read_file::path(&call.arguments).map(|_| ()),
+            Tool::SearchFiles(_) => search_files::path(&call.arguments).map(|_| ()),
+            Tool::TodoList => Ok(()),
+        };
+        if let Err(error) = path_result {
             return Ok(ToolPreparation::Blocked(error.to_string()));
         }
         Ok(ToolPreparation::Ready(ToolEffect::ReplaySafe))
@@ -115,6 +138,9 @@ impl ToolDispatcher for Tools {
             Some(Tool::TodoList) => Ok(todo::invoke(&call.arguments, history)),
             Some(Tool::ReadFile(workspace)) => {
                 read_file::invoke(Arc::clone(workspace), &call.arguments).await
+            }
+            Some(Tool::SearchFiles(workspace)) => {
+                search_files::invoke(Arc::clone(workspace), &call.arguments).await
             }
             None => Err(io::Error::other("cannot dispatch an unavailable tool").into()),
         }

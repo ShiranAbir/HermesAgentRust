@@ -19,6 +19,11 @@ pub enum WorkspaceRead {
     Directory { path: PathBuf, handle: Dir },
 }
 
+pub enum SearchRoot {
+    Directory(Dir),
+    File,
+}
+
 impl Workspace {
     pub fn open(path: &Path, state: &Path) -> io::Result<Self> {
         let workspace = path.canonicalize()?;
@@ -58,18 +63,12 @@ impl Workspace {
     }
 
     pub fn read(&self, path: &Path, limit: u64) -> io::Result<WorkspaceRead> {
-        let mut components = path.components();
-        let Some(name) = components.next_back() else {
+        let Some((directories, name)) = self.parent_and_name(path)? else {
             return Ok(WorkspaceRead::Directory {
                 path: self.path.clone(),
                 handle: self.root.try_clone()?,
             });
         };
-        let mut directories = self.root.try_clone()?;
-        for component in components {
-            directories = directories.open_dir_nofollow(component.as_os_str())?;
-        }
-        let name = name.as_os_str();
         let metadata = directories.symlink_metadata(name)?;
         if metadata.is_dir() {
             return Ok(WorkspaceRead::Directory {
@@ -101,9 +100,35 @@ impl Workspace {
         }
         Ok(WorkspaceRead::File(bytes))
     }
+
+    pub fn search_root(&self, path: &Path) -> io::Result<SearchRoot> {
+        let Some((directory, name)) = self.parent_and_name(path)? else {
+            return self.root.try_clone().map(SearchRoot::Directory);
+        };
+        let metadata = directory.symlink_metadata(name)?;
+        if metadata.is_dir() {
+            return directory.open_dir_nofollow(name).map(SearchRoot::Directory);
+        }
+        if metadata.is_file() {
+            return Ok(SearchRoot::File);
+        }
+        Err(scope_error("expected a regular file or directory"))
+    }
+
+    fn parent_and_name<'a>(&self, path: &'a Path) -> io::Result<Option<(Dir, &'a OsStr)>> {
+        let mut components = path.components();
+        let Some(name) = components.next_back() else {
+            return Ok(None);
+        };
+        let mut directory = self.root.try_clone()?;
+        for component in components {
+            directory = directory.open_dir_nofollow(component.as_os_str())?;
+        }
+        Ok(Some((directory, name.as_os_str())))
+    }
 }
 
-fn permitted_component(part: &OsStr) -> bool {
+pub fn permitted_component(part: &OsStr) -> bool {
     let Some(part) = part.to_str() else {
         return false;
     };
