@@ -59,6 +59,7 @@ Track the port against Nous Research Hermes Agent at
     - [x] Add workspace-scoped `read_file` for UTF-8 text pagination.
     - [x] List workspace directories through `read_file`.
     - [x] Find workspace names by glob through `search_files`.
+    - [x] Find files with matching lines and count matches through regex search.
     - [ ] Port document reads, redaction and read tracking, writes,
       search, and backend-specific file behavior.
 - [ ] **Profiles, configuration, and migration.** Port config precedence,

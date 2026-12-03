@@ -1,9 +1,13 @@
+mod content;
+
+use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use cap_fs_ext::DirExt;
 use cap_std::fs::{Dir, ReadDir};
+use content::ContentQuery;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use hermes_runtime::AdapterError;
 use serde_json::{Value, json};
@@ -24,28 +28,28 @@ pub fn path(arguments: &Value) -> io::Result<PathBuf> {
 }
 
 pub async fn invoke(workspace: Arc<Workspace>, arguments: &Value) -> Result<String, AdapterError> {
-    if !matches!(
-        arguments.get("target").and_then(Value::as_str),
-        Some("files" | "find")
-    ) {
-        return Ok(
-            json!({"error": "Specify target='files' to search workspace names."}).to_string(),
-        );
-    }
     if arguments
         .get("order")
         .is_some_and(|value| value != "discovery")
     {
-        return Ok(
-            json!({"error": "Workspace filename search supports discovery order."}).to_string(),
-        );
+        return Ok(json!({"error": "Workspace search supports discovery order."}).to_string());
     }
     let pattern = arguments
         .get("pattern")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let Ok(matcher) = filename_glob(pattern) else {
-        return Ok(json!({"error": "Invalid filename glob."}).to_string());
+    let query = match arguments.get("target").and_then(Value::as_str) {
+        Some("files" | "find") => filename_glob(pattern)
+            .map(Query::Names)
+            .map_err(|_| "Invalid filename glob."),
+        Some("content" | "grep") | None => {
+            ContentQuery::parse(arguments, pattern).map(Query::Content)
+        }
+        _ => Err("Unsupported search target."),
+    };
+    let query = match query {
+        Ok(query) => query,
+        Err(error) => return Ok(json!({"error": error}).to_string()),
     };
     let offset = arguments
         .get("offset")
@@ -61,8 +65,9 @@ pub async fn invoke(workspace: Arc<Workspace>, arguments: &Value) -> Result<Stri
     let root = path(arguments)?;
     let cancellation = CancellationToken::new();
     let _cancel_on_drop = cancellation.clone().drop_guard();
-    let result = tokio::task::spawn_blocking(move || {
-        search(&workspace, &root, &matcher, offset, limit, &cancellation)
+    let result = tokio::task::spawn_blocking(move || match query {
+        Query::Names(matcher) => search(&workspace, &root, &matcher, offset, limit, &cancellation),
+        Query::Content(query) => query.search(&workspace, &root, offset, limit, &cancellation),
     })
     .await?;
     Ok(result
@@ -92,27 +97,76 @@ fn search(
     let last = offset + limit;
     let mut count = 0;
     let mut files = Vec::new();
+    walk(workspace, root, cancel, |entry| {
+        if entry.explicit || matcher.is_match(entry.name) {
+            count += 1;
+            if count > last {
+                return Ok(false);
+            }
+            if count > offset {
+                files.push(entry.path.to_owned());
+            }
+        }
+        Ok(true)
+    })?;
+    let mut result = result_page(count, count > last, last);
+    if !files.is_empty() {
+        result["files"] = json!(files);
+    }
+    Ok(result)
+}
+
+fn result_page(total: u64, truncated: bool, next_offset: u64) -> Value {
+    let mut result = json!({"total_count": total});
+    if truncated {
+        result["truncated"] = json!(true);
+        result["total_count_is_lower_bound"] = json!(true);
+        result["_hint"] = json!(format!(
+            "Results truncated. Use offset={next_offset} to see more, or narrow with a more specific pattern or file_glob."
+        ));
+    }
+    result
+}
+
+enum Query {
+    Names(GlobSet),
+    Content(ContentQuery),
+}
+
+struct Entry<'a> {
+    parent: &'a Dir,
+    name: &'a OsStr,
+    path: &'a Path,
+    is_directory: bool,
+    explicit: bool,
+}
+
+fn walk(
+    workspace: &Workspace,
+    root: &Path,
+    cancel: &CancellationToken,
+    mut visit: impl FnMut(Entry<'_>) -> io::Result<bool>,
+) -> io::Result<()> {
+    check_cancelled(cancel)?;
     let display = if root.as_os_str().is_empty() {
         PathBuf::from(".")
     } else {
         root.to_path_buf()
     };
     match workspace.search_root(root)? {
-        SearchRoot::File => {
-            count = 1;
-            if offset == 0 {
-                files.push(display);
-            }
+        SearchRoot::File { parent, name } => {
+            visit(Entry {
+                parent: &parent,
+                name: &name,
+                path: &display,
+                is_directory: false,
+                explicit: true,
+            })?;
         }
         SearchRoot::Directory(directory) => {
             let mut frames = vec![Directory::new(directory, display)?];
             while let Some(frame) = frames.last_mut() {
-                if cancel.is_cancelled() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Interrupted,
-                        "search cancelled",
-                    ));
-                }
+                check_cancelled(cancel)?;
                 let Some(entry) = frame.entries.next() else {
                     frames.pop();
                     continue;
@@ -127,23 +181,23 @@ fn search(
                     Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                     Err(error) => return Err(error),
                 };
-                let directory = entry_type.is_dir() && !name.to_string_lossy().starts_with('.');
-                let matches = (directory || entry_type.is_file()) && matcher.is_match(&name);
-                if matches {
-                    count += 1;
-                    if count > last {
-                        break;
-                    }
-                    if count > offset {
-                        files.push(frame.path.join(&name));
-                    }
+                let is_directory = entry_type.is_dir() && !name.to_string_lossy().starts_with('.');
+                if !is_directory && !entry_type.is_file() {
+                    continue;
                 }
-                if directory {
+                let path = frame.path.join(&name);
+                if !visit(Entry {
+                    parent: &frame.handle,
+                    name: &name,
+                    path: &path,
+                    is_directory,
+                    explicit: false,
+                })? {
+                    break;
+                }
+                if is_directory {
                     match frame.handle.open_dir_nofollow(&name) {
-                        Ok(handle) => {
-                            let nested = Directory::new(handle, frame.path.join(name))?;
-                            frames.push(nested);
-                        }
+                        Ok(handle) => frames.push(Directory::new(handle, path)?),
                         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                         Err(error) => return Err(error),
                     }
@@ -151,18 +205,18 @@ fn search(
             }
         }
     }
-    let mut result = json!({"total_count": count});
-    if !files.is_empty() {
-        result["files"] = json!(files);
+    Ok(())
+}
+
+fn check_cancelled(cancel: &CancellationToken) -> io::Result<()> {
+    if cancel.is_cancelled() {
+        Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "search cancelled",
+        ))
+    } else {
+        Ok(())
     }
-    if count > last {
-        result["truncated"] = json!(true);
-        result["total_count_is_lower_bound"] = json!(true);
-        result["_hint"] = json!(format!(
-            "Results truncated. Use offset={last} to see more, or narrow with a more specific pattern or file_glob."
-        ));
-    }
-    Ok(result)
 }
 
 struct Directory {

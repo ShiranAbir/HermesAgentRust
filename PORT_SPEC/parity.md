@@ -288,4 +288,19 @@ relative paths and ignores discovery ordering within a complete page. Rust
 tests cover continuation pages, cancellation, and excluded subtrees.
 
 Ripgrep ignore rules, exact modification-time ordering, multi-root arguments,
-permission diagnostics, repeated-search tracking, and content search remain open.
+permission diagnostics, and repeated-search tracking remain open.
+
+## Workspace regex search summaries
+
+`search_files` supports `target: content` with `output_mode: files_only` or
+`output_mode: count`. It searches regular UTF-8 workspace files with single-line
+regexes and an optional filename glob. Results contain only paths and counts.
+Count mode counts matching lines once per line and paginates by matching file.
+The reader uses the same size, link, and workspace checks as `read_file`.
+
+Five direct comparisons in `tests/compare_read_file.py` cover case-insensitive
+patterns, per-file line counts, glob filters, missing matches, and an offset past
+an explicit file. The comparison normalizes workspace paths and discovery order
+and excludes upstream's completeness note for ignore rules. Rust tests cover
+filtering and count-only results. Content rows, multiline patterns and context,
+full ignore rules, and upstream zero-match guidance remain open.

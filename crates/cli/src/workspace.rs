@@ -21,7 +21,10 @@ pub enum WorkspaceRead {
 
 pub enum SearchRoot {
     Directory(Dir),
-    File,
+    File {
+        parent: Dir,
+        name: std::ffi::OsString,
+    },
 }
 
 impl Workspace {
@@ -81,24 +84,7 @@ impl Workspace {
                 "expected an unlinked regular file or directory",
             ));
         }
-        let mut options = OpenOptions::new();
-        options.read(true).follow(FollowSymlinks::No);
-        #[cfg(unix)]
-        options.nonblock(true);
-        let mut file = directories.open_with(name, &options)?;
-        let metadata = file.metadata()?;
-        if !metadata.is_file() || metadata.nlink() != 1 {
-            return Err(scope_error("expected an unlinked regular file"));
-        }
-        if metadata.len() > limit {
-            return Err(io::Error::other("file exceeds the supported read size"));
-        }
-        let mut bytes = Vec::with_capacity(metadata.len() as usize);
-        file.by_ref().take(limit + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > limit {
-            return Err(io::Error::other("file exceeds the supported read size"));
-        }
-        Ok(WorkspaceRead::File(bytes))
+        read_regular(&directories, name, limit).map(WorkspaceRead::File)
     }
 
     pub fn search_root(&self, path: &Path) -> io::Result<SearchRoot> {
@@ -110,7 +96,10 @@ impl Workspace {
             return directory.open_dir_nofollow(name).map(SearchRoot::Directory);
         }
         if metadata.is_file() {
-            return Ok(SearchRoot::File);
+            return Ok(SearchRoot::File {
+                parent: directory,
+                name: name.to_owned(),
+            });
         }
         Err(scope_error("expected a regular file or directory"))
     }
@@ -126,6 +115,33 @@ impl Workspace {
         }
         Ok(Some((directory, name.as_os_str())))
     }
+}
+
+pub fn read_regular(directory: &Dir, name: &OsStr, limit: u64) -> io::Result<Vec<u8>> {
+    let mut options = OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    options.nonblock(true);
+    let mut file = directory.open_with(name, &options)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(scope_error("expected an unlinked regular file"));
+    }
+    if metadata.len() > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            "file exceeds the supported read size",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.by_ref().take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            "file exceeds the supported read size",
+        ));
+    }
+    Ok(bytes)
 }
 
 pub fn permitted_component(part: &OsStr) -> bool {

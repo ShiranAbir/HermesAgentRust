@@ -60,13 +60,15 @@ impl Tool {
             }),
             Self::SearchFiles(_) => json!({
                 "name": self.name(),
-                "description": "Find workspace files and directories by filename glob.",
+                "description": "Find workspace paths by filename glob, or find files containing a regex and count matching lines.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "pattern": {"type": "string", "description": "Filename glob such as '*.py'"},
-                        "target": {"type": "string", "enum": ["files"]},
+                        "pattern": {"type": "string", "description": "Filename glob for files mode, or line regex for content mode"},
+                        "target": {"type": "string", "enum": ["files", "content"]},
                         "path": {"type": "string", "description": "Workspace-relative search root", "default": "."},
+                        "output_mode": {"type": "string", "enum": ["files_only", "count"], "description": "Required for content search"},
+                        "file_glob": {"type": "string", "description": "Restrict content search by filename glob"},
                         "limit": {"type": "integer", "default": 50, "maximum": 1000},
                         "offset": {"type": "integer", "default": 0}
                     },
