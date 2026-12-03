@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use regex::{Regex, RegexBuilder};
+use serde::Serialize;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -13,6 +14,7 @@ use crate::workspace::{Workspace, read_regular};
 
 #[derive(Clone, Copy)]
 enum ContentMode {
+    Lines,
     FilesOnly,
     Count,
 }
@@ -38,11 +40,8 @@ impl ContentQuery {
         let mode = match arguments.get("output_mode").and_then(Value::as_str) {
             Some("files_only") => ContentMode::FilesOnly,
             Some("count") => ContentMode::Count,
-            _ => {
-                return Err(
-                    "Workspace content search supports output_mode='files_only' or 'count'.",
-                );
-            }
+            Some("content") | None => ContentMode::Lines,
+            _ => return Err("Unknown content search output mode."),
         };
         if arguments
             .get("context")
@@ -50,7 +49,7 @@ impl ContentQuery {
             .unwrap_or(0)
             > 0
         {
-            return Err("Context rows require content output.");
+            return Err("Workspace search supports context=0.");
         }
         let regex = RegexBuilder::new(pattern)
             .size_limit(10 * 1024 * 1024)
@@ -89,6 +88,90 @@ impl ContentQuery {
         let mut matched_lines = 0;
         let mut files = Vec::new();
         let mut counts = BTreeMap::new();
+        let mut rows = Vec::new();
+        let skipped_files = self.walk_text(workspace, root, cancel, |path, text| {
+            let mut count = 0;
+            for (index, line) in text.lines().enumerate() {
+                check_cancelled(cancel)?;
+                if !self.regex.is_match(line) {
+                    continue;
+                }
+                match self.mode {
+                    ContentMode::Lines => {
+                        matched_lines += 1;
+                        if matched_lines > last {
+                            return Ok(false);
+                        }
+                        if matched_lines > offset {
+                            let safe = crate::redact::file_line(line);
+                            let body = safe.chars().take(500).collect();
+                            rows.push(MatchRow {
+                                path: path.to_owned(),
+                                line: index + 1,
+                                content: body,
+                            });
+                        }
+                    }
+                    ContentMode::Count => count += 1,
+                    ContentMode::FilesOnly => {
+                        count = 1;
+                        break;
+                    }
+                }
+            }
+            if count == 0 {
+                return Ok(true);
+            }
+
+            matched_files += 1;
+            if matched_files > last {
+                return Ok(false);
+            }
+            matched_lines += count;
+            if matched_files > offset {
+                match self.mode {
+                    ContentMode::FilesOnly => files.push(path.to_owned()),
+                    ContentMode::Count => {
+                        counts.insert(path.to_owned(), count);
+                    }
+                    ContentMode::Lines => {}
+                }
+            }
+            Ok(true)
+        })?;
+        let total = match self.mode {
+            ContentMode::FilesOnly => matched_files,
+            ContentMode::Count | ContentMode::Lines => matched_lines,
+        };
+        let rows_seen = if matches!(self.mode, ContentMode::Lines) {
+            matched_lines
+        } else {
+            matched_files
+        };
+        let mut result = result_page(total, rows_seen > last, last);
+        render_rows(&mut result, rows);
+        if !files.is_empty() {
+            result["files"] = json!(files);
+        }
+        if !counts.is_empty()
+            || matches!(self.mode, ContentMode::Count) && offset == 0 && !skipped_files
+        {
+            result["counts"] = json!(counts);
+        }
+        if skipped_files {
+            result["warning"] =
+                json!("Some files were too large or unavailable in this workspace.");
+        }
+        Ok(result)
+    }
+
+    fn walk_text(
+        &self,
+        workspace: &Workspace,
+        root: &Path,
+        cancel: &CancellationToken,
+        mut visit: impl FnMut(&Path, &str) -> io::Result<bool>,
+    ) -> io::Result<bool> {
         let mut skipped_files = false;
         walk(workspace, root, cancel, |entry| {
             if entry.is_directory || !self.accepts(&entry) {
@@ -114,52 +197,9 @@ impl ContentQuery {
             if bytes.contains(&0) {
                 return Ok(true);
             }
-            let mut count = 0;
-            for line in text.lines() {
-                check_cancelled(cancel)?;
-                if self.regex.is_match(line) {
-                    count += 1;
-                    if matches!(self.mode, ContentMode::FilesOnly) {
-                        break;
-                    }
-                }
-            }
-            if count == 0 {
-                return Ok(true);
-            }
-            matched_files += 1;
-            if matched_files > last {
-                return Ok(false);
-            }
-            matched_lines += count;
-            if matched_files > offset {
-                match self.mode {
-                    ContentMode::FilesOnly => files.push(entry.path.to_owned()),
-                    ContentMode::Count => {
-                        counts.insert(entry.path.to_owned(), count);
-                    }
-                }
-            }
-            Ok(true)
+            visit(entry.path, text)
         })?;
-        let total = match self.mode {
-            ContentMode::FilesOnly => matched_files,
-            ContentMode::Count => matched_lines,
-        };
-        let mut result = result_page(total, matched_files > last, last);
-        if !files.is_empty() {
-            result["files"] = json!(files);
-        }
-        if !counts.is_empty()
-            || matches!(self.mode, ContentMode::Count) && offset == 0 && !skipped_files
-        {
-            result["counts"] = json!(counts);
-        }
-        if skipped_files {
-            result["warning"] =
-                json!("Some files were too large or unavailable in this workspace.");
-        }
-        Ok(result)
+        Ok(skipped_files)
     }
 
     fn accepts(&self, entry: &Entry<'_>) -> bool {
@@ -173,17 +213,58 @@ impl ContentQuery {
     }
 }
 
+#[derive(Serialize)]
+struct MatchRow {
+    path: PathBuf,
+    line: usize,
+    content: String,
+}
+
+fn render_rows(result: &mut Value, matches: Vec<MatchRow>) {
+    if matches.is_empty() {
+        return;
+    }
+    if matches.len() < 5
+        || matches
+            .iter()
+            .any(|row| row.path.to_string_lossy().contains(['\n', '\r']))
+    {
+        result["matches"] = json!(matches);
+        return;
+    }
+
+    use std::fmt::Write as _;
+
+    let mut text = String::new();
+    let mut previous = None::<&Path>;
+    for row in &matches {
+        if previous != Some(row.path.as_path()) {
+            writeln!(text, "{}", row.path.display()).expect("write to a string");
+            previous = Some(&row.path);
+        }
+        writeln!(text, "  {}: {}", row.line, row.content.trim_end()).expect("write to a string");
+    }
+    text.pop();
+    result["matches_format"] = json!(
+        "path-grouped: each file path on its own line, followed by indented '<line>: <content>' rows for matches in that file"
+    );
+    result["matches_text"] = json!(text);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn counts_matching_lines_without_returning_file_contents() {
+    fn counts_and_pages_matching_lines_with_shared_workspace_redaction() {
         let root = tempfile::tempdir().unwrap();
         let project = root.path().join("project");
         std::fs::create_dir(&project).unwrap();
         for (name, contents) in [
-            ("match.txt", "two tokens: example example\nEXAMPLE\nother\n"),
+            (
+                "match.txt",
+                "two tokens: example example\nEXAMPLE ghp_Ab1cAb1cAb1cAb1cAb1c\nother\n",
+            ),
             ("ignored.md", "example"),
             (".env", "example"),
         ] {
@@ -203,5 +284,19 @@ mod tests {
         let file = Path::new(".").join("match.txt");
         assert_eq!(result["counts"][file.to_str().unwrap()], 2);
         assert!(result.get("matches").is_none());
+
+        let query = ContentQuery::parse(&json!({"file_glob": "*.txt"}), "(?i)example").unwrap();
+        let cancellation = CancellationToken::new();
+        let first = query
+            .search(&workspace, Path::new(""), 0, 1, &cancellation)
+            .unwrap();
+        assert_eq!(first["truncated"], true);
+        assert_eq!(first["total_count"], 2);
+        assert_eq!(first["matches"][0]["line"], 1);
+        let second = query
+            .search(&workspace, Path::new(""), 1, 1, &cancellation)
+            .unwrap();
+        assert_eq!(second["matches"][0]["line"], 2);
+        assert_eq!(second["matches"][0]["content"], "EXAMPLE «redacted:ghp_…»");
     }
 }
