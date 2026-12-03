@@ -55,9 +55,11 @@ request. After a failed request, `chat --resume SESSION_ID --retry` reuses the
 last unanswered user input without appending it again. A completed session
 tail rejects this retry. This flag is a Rust CLI recovery entry point.
 
-Tool intent and results currently commit with the final assistant reply.
-Incremental tool durability, interrupted tool-batch recovery, and external
-tool dispatch remain open.
+The runtime saves the fixture tool batch before invocation and each result
+before its completion event. Retry reuses saved results and invokes only the
+unfinished calls from that batch. Recovering an unrecorded fixture invocation
+is safe because fixture tools have no external effects. Production dispatch and
+reconciliation of ambiguous external effects remain open.
 
 ## Session identity
 

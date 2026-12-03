@@ -48,11 +48,24 @@ impl Model for FixtureModel {
     }
 }
 
-pub struct FixtureTools;
+pub struct FixtureTools(pub bool);
 
 #[async_trait]
 impl FixtureTool for FixtureTools {
+    fn validate(&self, call: &ToolCall) -> Result<(), AdapterError> {
+        self.echo_text(call).map(|_| ())
+    }
+
     async fn invoke(&self, call: &ToolCall) -> Result<String, AdapterError> {
+        self.echo_text(call).map(str::to_owned)
+    }
+}
+
+impl FixtureTools {
+    fn echo_text<'a>(&self, call: &'a ToolCall) -> Result<&'a str, AdapterError> {
+        if !self.0 {
+            return Err(io::Error::other("enable --fixture-tools to retry a tool batch").into());
+        }
         if call.name != "fixture_echo" {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "unknown fixture tool").into());
         }
@@ -66,6 +79,6 @@ impl FixtureTool for FixtureTools {
                     "fixture_echo requires a text string",
                 )
             })?;
-        Ok(text.to_owned())
+        Ok(text)
     }
 }

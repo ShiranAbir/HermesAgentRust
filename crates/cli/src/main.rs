@@ -92,6 +92,7 @@ async fn main() -> Result<()> {
             json,
         } => {
             let root = profiles.select(cli.profile.as_deref())?;
+            let tools = FixtureTools(fixture.is_some() || fixture_tools);
             let mut model = match fixture {
                 Some(path) => ChatModel::Fixture(FixtureModel::open(&path)?),
                 None => ChatModel::Completions(Completions::new(
@@ -119,7 +120,7 @@ async fn main() -> Result<()> {
             let run = run_turn(
                 &mut session,
                 &mut model,
-                &FixtureTools,
+                &tools,
                 input,
                 sender,
                 cancel,

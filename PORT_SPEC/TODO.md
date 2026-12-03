@@ -34,7 +34,8 @@ Track the port against Nous Research Hermes Agent at
   retry without repeating external effects.
   - [x] Save user input before calling the model and retry unanswered input
     without appending it twice.
-  - [ ] Persist tool intent and each result at the upstream boundaries.
+  - [x] Persist fixture tool intent and each result at the upstream boundaries.
+  - [x] Retry interrupted fixture batches while retaining completed results.
   - [ ] Recover interrupted tool batches and reconcile ambiguous effects.
 - [ ] **Production tool dispatch.** Port schemas, toolsets, capability checks,
   approval flows, and execution lifecycles. Validate denied actions, filesystem
