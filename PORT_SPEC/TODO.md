@@ -45,7 +45,11 @@ Track the port against Nous Research Hermes Agent at
   and profile scope, timeouts, and child cleanup.
   - [x] Drive provider tool definitions and dispatch from the selected toolsets.
   - [x] Port the native `todo_list` tool and restore its snapshot on resume.
-  - [ ] Port production approval, execution scope, and remaining toolsets.
+  - [x] Gate external invocations on per-call approval and persist refusals
+    without starting the tool.
+  - [ ] Port approval prompts, policy configuration, and session and permanent
+    grants.
+  - [ ] Port execution scope and remaining toolsets.
 - [ ] **Profiles, configuration, and migration.** Port config precedence,
   credential resolution, profile lifecycle, and snapshot import into a separate
   Rust store. Verify preserved IDs and relationships, rollback, stale state,

@@ -61,6 +61,7 @@ pub struct ToolCall {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EffectDisposition {
+    None,
     Unknown,
 }
 
@@ -102,6 +103,9 @@ pub enum TurnEvent {
         name: String,
     },
     ToolFinished {
+        id: String,
+    },
+    ToolBlocked {
         id: String,
     },
     Committed {

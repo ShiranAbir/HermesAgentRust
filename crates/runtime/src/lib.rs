@@ -48,10 +48,34 @@ pub enum ToolEffect {
     External,
 }
 
+pub enum ApprovalDecision {
+    Approved,
+    Denied,
+    Unavailable,
+}
+
+impl ApprovalDecision {
+    fn refusal(self) -> Option<&'static str> {
+        match self {
+            Self::Approved => None,
+            Self::Denied => Some("The user denied approval for this tool call."),
+            Self::Unavailable => Some(
+                "This tool call requires human approval, but no approval channel is available.",
+            ),
+        }
+    }
+}
+
 #[async_trait]
 pub trait ToolDispatcher: Sync {
     /// Validate without running the tool and classify the effect before dispatch.
     fn validate(&self, call: &ToolCall) -> Result<ToolEffect, AdapterError>;
+    /// Resolve approval through a trusted channel for this exact call in this session.
+    /// Call arguments and model output cannot supply an approval decision.
+    async fn approve_external(&self, _session: &SessionId, _call: &ToolCall) -> ApprovalDecision {
+        ApprovalDecision::Unavailable
+    }
+
     async fn invoke(&self, call: &ToolCall, history: &[Message]) -> Result<String, AdapterError>;
 }
 
@@ -322,6 +346,34 @@ async fn execute_tools(
     mut deadline: Pin<&mut Sleep>,
 ) -> Result<(), TurnError> {
     for (call, effect) in calls {
+        if matches!(effect, ToolEffect::External) {
+            let decision = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(TurnError::Cancelled),
+                () = &mut deadline => return Err(TurnError::Deadline),
+                decision = tools.approve_external(session.id(), &call) => decision,
+            };
+            if let Some(reason) = decision.refusal() {
+                let result = Message::Tool {
+                    tool_call_id: call.id.clone(),
+                    content: serde_json::json!({ "error": reason }).to_string(),
+                    effect_disposition: Some(EffectDisposition::None),
+                };
+                session
+                    .append(std::slice::from_ref(&result))
+                    .await
+                    .map_err(adapter("save blocked tool result"))?;
+                transcript.push(result);
+                let blocked = emit(events, TurnEvent::ToolBlocked { id: call.id });
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Err(TurnError::Cancelled),
+                    () = &mut deadline => return Err(TurnError::Deadline),
+                    result = blocked => result?,
+                }
+                continue;
+            }
+        }
         let started = emit(
             events,
             TurnEvent::ToolStarted {
