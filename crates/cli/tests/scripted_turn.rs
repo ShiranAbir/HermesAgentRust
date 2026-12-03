@@ -31,6 +31,101 @@ fn fixture(root: &Path, value: Value) -> String {
 }
 
 #[test]
+fn native_file_tool_reads_only_workspace_files() {
+    let directory = TempDir::new().expect("temporary workspace");
+    let root = directory.path();
+    let project = root.join("project");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("notes.txt"), "one\nδ\nthree\nlast").unwrap();
+    std::fs::write(project.join(".env"), "protected value").unwrap();
+    let outside = root.join("outside.txt");
+    std::fs::write(&outside, "outside workspace").unwrap();
+    std::fs::hard_link(&outside, project.join("linked.txt")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root, project.join("escape")).unwrap();
+
+    let mut calls = vec![
+        json!({"id": "page", "name": "read_file", "arguments": {"path": "notes.txt", "offset": -3, "limit": 2}}),
+        json!({"id": "traversal", "name": "read_file", "arguments": {"path": "../outside.txt"}}),
+        json!({"id": "hard-link", "name": "read_file", "arguments": {"path": "linked.txt"}}),
+        json!({"id": "protected", "name": "read_file", "arguments": {"path": ".env"}}),
+    ];
+    if cfg!(unix) {
+        calls.push(json!({"id": "symlink", "name": "read_file", "arguments": {"path": "escape/outside.txt"}}));
+    }
+    let config = fixture(
+        root,
+        json!([
+            {"reply": {"type": "tool_calls", "calls": calls}},
+            {"reply": {"type": "text", "chunks": ["done"]}}
+        ]),
+    );
+    let output = run(
+        root,
+        &[
+            "chat",
+            "-q",
+            "read",
+            "--fixture",
+            &config,
+            "--toolset",
+            "file",
+            "--workspace",
+            project.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    let events: Vec<Value> = text(&output)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let id = events.last().unwrap()["session_id"].as_str().unwrap();
+    let transcript = run(root, &["transcript", id]);
+    let messages: Vec<Value> = serde_json::from_str(text(&transcript)).unwrap();
+    let result = |index: usize| -> Value {
+        serde_json::from_str(messages[index]["content"].as_str().unwrap()).unwrap()
+    };
+    assert_eq!(
+        result(2),
+        json!({
+            "content": "2|δ\n3|three",
+            "total_lines": 4,
+            "file_size": 17,
+            "truncated": true,
+            "hint": "Use offset=4 to continue reading (showing 2-3 of 4 lines)",
+            "is_binary": false,
+            "is_image": false,
+            "not_found": false,
+        })
+    );
+    for index in 3..(messages.len() - 1) {
+        assert!(result(index)["error"].is_string());
+    }
+    assert!(!text(&transcript).contains("outside workspace"));
+    assert!(!text(&transcript).contains("protected value"));
+
+    let overlap = run(
+        root,
+        &[
+            "chat",
+            "-q",
+            "read",
+            "--fixture",
+            &config,
+            "--toolset",
+            "file",
+            "--workspace",
+            root.to_str().unwrap(),
+        ],
+    );
+    assert!(!overlap.status.success());
+    assert!(
+        String::from_utf8_lossy(&overlap.stderr)
+            .contains("workspace and Hermes state must be separate")
+    );
+}
+
+#[test]
 fn streams_tool_turn_and_reuses_durable_transcript_in_a_new_process() {
     let directory = TempDir::new().expect("temporary profile");
     let root = directory.path();

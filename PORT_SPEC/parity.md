@@ -241,3 +241,27 @@ checkout. The Todo differential compares the exact error and checks the
 stored call ID and effect disposition. Provider and SQLite integration tests
 cover mixed batches with blocked and permitted calls. Per-path and backend
 scope, tool search, and hosted policy remain open.
+
+## Workspace text reads
+
+`chat --toolset file --workspace PATH` exposes a native `read_file` tool for
+UTF-8 regular files up to 16 MiB. The host opens a directory capability for the
+selected workspace and resolves relative components under that handle without
+following links. The workspace must be separate from the Rust state tree.
+The tool rejects path escapes, hard links, special files, and the protected
+project environment filenames from the pinned read guard. It returns bounded
+line-numbered pages, supports tail offsets, and emits continuation hints.
+
+```sh
+cargo build --locked -p hermes-cli
+/path/to/hermes-upstream/.venv/bin/python tests/compare_read_file.py \
+  --upstream /path/to/hermes-upstream --rust-binary target/debug/hermes
+```
+
+This compares eight complete text results with `tools/file_tools.py::read_file_tool`,
+covering BOM and CRLF, tail offsets, paging, empty and past-EOF reads, line
+clamping, and the output character budget. The CLI integration test also checks
+scope failures for traversal, hard links, protected files, state directory
+overlap, and directory symlinks on Unix. Directory listings, extraction,
+full content redaction, missing-file suggestions, read deduplication, large
+files, and remote backends remain open.

@@ -1,0 +1,149 @@
+use std::ffi::OsStr;
+use std::fs;
+use std::io::{self, Read};
+use std::path::{Component, Path, PathBuf};
+
+#[cfg(unix)]
+use cap_fs_ext::OpenOptionsSyncExt;
+use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
+use cap_std::ambient_authority;
+use cap_std::fs::{Dir, OpenOptions};
+
+pub struct Workspace {
+    root: Dir,
+}
+
+impl Workspace {
+    pub fn open(path: &Path, state: &Path) -> io::Result<Self> {
+        let workspace = path.canonicalize()?;
+        #[cfg(target_os = "linux")]
+        if ["/dev", "/proc", "/sys"]
+            .iter()
+            .any(|root| workspace.starts_with(root))
+        {
+            return Err(scope_error(
+                "device and process directories cannot be workspaces",
+            ));
+        }
+        fs::create_dir_all(state)?;
+        let state = state.canonicalize()?;
+        if overlaps(&workspace, &state) {
+            return Err(scope_error("workspace and Hermes state must be separate"));
+        }
+        Ok(Self {
+            root: Dir::open_ambient_dir(workspace, ambient_authority())?,
+        })
+    }
+
+    pub fn relative_path(raw: &str) -> io::Result<PathBuf> {
+        let mut path = PathBuf::new();
+        for component in Path::new(raw).components() {
+            match component {
+                Component::CurDir => {}
+                Component::Normal(part) if permitted_component(part) => path.push(part),
+                _ => return Err(scope_error("expected a relative path inside the workspace")),
+            }
+        }
+        if path.as_os_str().is_empty() || raw.ends_with(std::path::is_separator) {
+            return Err(scope_error("expected a file path inside the workspace"));
+        }
+        Ok(path)
+    }
+
+    pub fn read_regular(&self, path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+        let mut components = path.components();
+        let name = components
+            .next_back()
+            .ok_or_else(|| scope_error("file path is empty"))?;
+        let mut directories = self.root.try_clone()?;
+        for component in components {
+            directories = directories.open_dir_nofollow(component.as_os_str())?;
+        }
+        let name = name.as_os_str();
+        if !directories.symlink_metadata(name)?.is_file() {
+            return Err(scope_error("expected an unlinked regular file"));
+        }
+        let mut options = OpenOptions::new();
+        options.read(true).follow(FollowSymlinks::No);
+        #[cfg(unix)]
+        options.nonblock(true);
+        let mut file = directories.open_with(name, &options)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.nlink() != 1 {
+            return Err(scope_error("expected an unlinked regular file"));
+        }
+        if metadata.len() > limit {
+            return Err(io::Error::other("file exceeds the supported read size"));
+        }
+        let mut bytes = Vec::with_capacity(metadata.len() as usize);
+        file.by_ref().take(limit + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > limit {
+            return Err(io::Error::other("file exceeds the supported read size"));
+        }
+        Ok(bytes)
+    }
+}
+
+fn permitted_component(part: &OsStr) -> bool {
+    let Some(part) = part.to_str() else {
+        return false;
+    };
+    let part = part.to_lowercase().replace('ſ', "s");
+    if part.contains('\0') {
+        return false;
+    }
+    if matches!(
+        part.as_str(),
+        ".hermes"
+            | ".ssh"
+            | ".aws"
+            | ".gnupg"
+            | ".git"
+            | ".env"
+            | ".env.local"
+            | ".env.development"
+            | ".env.production"
+            | ".env.test"
+            | ".env.staging"
+            | ".envrc"
+    ) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        windows_file_name(&part)
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+#[cfg(windows)]
+fn windows_file_name(part: &str) -> bool {
+    if part.contains(':') || part.ends_with(['.', ' ']) {
+        return false;
+    }
+    let base = part.split('.').next().unwrap_or_default();
+    !matches!(base, "con" | "prn" | "aux" | "nul" | "conin$" | "conout$")
+        && !((base.starts_with("com") || base.starts_with("lpt"))
+            && matches!(
+                base.get(3..),
+                Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+            ))
+}
+
+fn overlaps(workspace: &Path, state: &Path) -> bool {
+    #[cfg(any(windows, target_os = "macos"))]
+    let (workspace_key, state_key) = (
+        PathBuf::from(workspace.to_string_lossy().to_lowercase()),
+        PathBuf::from(state.to_string_lossy().to_lowercase()),
+    );
+    #[cfg(any(windows, target_os = "macos"))]
+    let (workspace, state) = (&workspace_key, &state_key);
+    workspace.starts_with(state) || state.starts_with(workspace)
+}
+
+fn scope_error(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, message)
+}
