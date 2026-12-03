@@ -48,6 +48,12 @@ def compare(upstream, binary, root):
         "build-sk-not-for-production\n",
         encoding="utf-8",
     )
+    (project / "keys.txt").write_text(
+        "before\n-----BEGIN OPENSSH PRIVATE KEY-----\n"
+        "SyntheticKeyMaterialNotValidBase64000000000000==\n"
+        "-----END OPENSSH PRIVATE KEY-----\nafter\n",
+        encoding="utf-8",
+    )
     listing = project / "listing"
     listing.mkdir()
     (listing / "subdirectory").mkdir()
@@ -85,6 +91,7 @@ def compare(upstream, binary, root):
         {"path": "wide.txt"},
         {"path": "headers.txt"},
         {"path": "provider.txt"},
+        {"path": "keys.txt"},
         {"path": "listing"},
         {"path": "capped"},
         {"path": "."},

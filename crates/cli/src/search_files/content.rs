@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{Entry, check_cancelled, result_page, walk};
 use crate::read_file::MAX_FILE_BYTES;
+use crate::redact::{KeyLine, PrivateKeyBlocks};
 use crate::workspace::{Workspace, read_regular};
 
 #[derive(Clone, Copy)]
@@ -91,9 +92,10 @@ impl ContentQuery {
         let mut rows = Vec::new();
         let skipped_files = self.walk_text(workspace, root, cancel, |path, text| {
             let mut count = 0;
+            let mut keys = PrivateKeyBlocks::default();
             for (index, line) in text.lines().enumerate() {
                 check_cancelled(cancel)?;
-                if !self.regex.is_match(line) {
+                if !matches!(keys.observe(line), KeyLine::Ordinary) || !self.regex.is_match(line) {
                     continue;
                 }
                 match self.mode {
@@ -298,5 +300,27 @@ mod tests {
             .unwrap();
         assert_eq!(second["matches"][0]["line"], 2);
         assert_eq!(second["matches"][0]["content"], "EXAMPLE «redacted:ghp_…»");
+    }
+
+    #[test]
+    fn excludes_private_key_lines_from_search_modes() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(
+            project.join("mixed.txt"),
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----\nneedle in a private key\n-----END PGP PRIVATE KEY BLOCK-----\nneedle in ordinary text\n",
+        ).unwrap();
+        let workspace = Workspace::open(&project, &root.path().join("state")).unwrap();
+        let cancellation = CancellationToken::new();
+        let search = |mode| {
+            ContentQuery::parse(&json!({"output_mode":mode}), "needle")
+                .unwrap()
+                .search(&workspace, Path::new(""), 0, 20, &cancellation)
+                .unwrap()
+        };
+        assert_eq!(search("content")["matches"][0]["line"], 4);
+        assert_eq!(search("content")["total_count"], 1);
+        assert_eq!(search("count")["total_count"], 1);
     }
 }

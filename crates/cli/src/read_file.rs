@@ -6,6 +6,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::directory;
+use crate::redact::{KeyLine, PRIVATE_KEY_MARKER, PrivateKeyBlocks};
 use crate::workspace::{Workspace, WorkspaceRead};
 
 pub(crate) const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -114,7 +115,18 @@ fn render(bytes: &[u8], offset: i64, limit: usize) -> Page {
     }
 
     let mut chars = 0;
-    for (index, mut line) in lines.enumerate().skip(start).take(limit) {
+    let mut keys = PrivateKeyBlocks::default();
+    for (index, mut line) in lines.enumerate().take(start + limit) {
+        let classification = keys.observe(line);
+        if index < start {
+            continue;
+        }
+        match classification {
+            KeyLine::Ordinary => {}
+            KeyLine::Beginning => line = PRIVATE_KEY_MARKER,
+            KeyLine::Covered if index == start => line = PRIVATE_KEY_MARKER,
+            KeyLine::Covered => continue,
+        }
         if index == 0 {
             line = line.strip_prefix('\u{feff}').unwrap_or(line);
         }
@@ -128,7 +140,7 @@ fn render(bytes: &[u8], offset: i64, limit: usize) -> Page {
             }
             None => (line, ""),
         };
-        let separator = usize::from(index > start);
+        let separator = usize::from(!page.content.is_empty());
         chars += gutter.len() + text.chars().count() + suffix.len() + separator;
         if chars > MAX_OUTPUT_CHARS {
             page.truncated = true;
@@ -167,4 +179,27 @@ fn binary(mut page: Page) -> Page {
     page.is_binary = true;
     page.error = Some("Cannot read binary workspace file.".into());
     page
+}
+
+#[cfg(test)]
+mod tests {
+    use super::render;
+
+    #[test]
+    fn protects_private_key_fragments_across_read_pages() {
+        let file = b"before\n-----BEGIN OPENSSH PRIVATE KEY-----\nsynthetic-private-key\n-----END OPENSSH PRIVATE KEY-----\nafter\n";
+        assert_eq!(
+            render(file, 1, 10).content,
+            "1|before\n2|[REDACTED PRIVATE KEY]\n5|after"
+        );
+        assert_eq!(
+            render(file, 3, 3).content,
+            "3|[REDACTED PRIVATE KEY]\n5|after"
+        );
+        assert_eq!(render(file, 3, 1).content, "3|[REDACTED PRIVATE KEY]");
+        assert_eq!(
+            render(b"-----BEGIN PRIVATE KEY-----\nsynthetic-partial\n", 1, 10).content,
+            "1|[REDACTED PRIVATE KEY]"
+        );
+    }
 }

@@ -63,6 +63,7 @@ Track the port against Nous Research Hermes Agent at
     - [x] Mask credentials on raw HTTP header lines returned by `read_file`.
     - [x] Mask common contiguous provider keys in `read_file` output.
     - [x] Return redacted matching lines from single-line regex searches.
+    - [x] Protect PEM and PGP private-key blocks across reads and searches.
     - [ ] Port document reads, redaction and read tracking, writes,
       search, and backend-specific file behavior.
 - [ ] **Profiles, configuration, and migration.** Port config precedence,

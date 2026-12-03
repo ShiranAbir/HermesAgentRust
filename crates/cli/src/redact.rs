@@ -5,6 +5,45 @@ use regex::Regex;
 
 mod provider_tokens;
 
+pub const PRIVATE_KEY_MARKER: &str = "[REDACTED PRIVATE KEY]";
+
+static KEY_DELIMITER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"-----(BEGIN|END)(?:[A-Z ]*PRIVATE KEY| PGP PRIVATE KEY BLOCK)-----")
+        .expect("private key delimiter regex")
+});
+
+#[derive(Default)]
+pub struct PrivateKeyBlocks {
+    inside: bool,
+}
+
+pub enum KeyLine {
+    Ordinary,
+    Beginning,
+    Covered,
+}
+
+impl PrivateKeyBlocks {
+    /// Observe every original line so a page or search cannot expose the middle of a key.
+    pub fn observe(&mut self, line: &str) -> KeyLine {
+        let covered = self.inside;
+        let mut began = false;
+        if line.contains("PRIVATE KEY") {
+            for delimiter in KEY_DELIMITER.captures_iter(line) {
+                self.inside = &delimiter[1] == "BEGIN";
+                began |= self.inside;
+            }
+        }
+        if covered {
+            KeyLine::Covered
+        } else if began {
+            KeyLine::Beginning
+        } else {
+            KeyLine::Ordinary
+        }
+    }
+}
+
 static HEADER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)^[ \t]*(?:[<>][ \t]+)?",
