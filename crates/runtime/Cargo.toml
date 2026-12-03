@@ -1,0 +1,16 @@
+[package]
+name = "hermes-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+hermes-contracts.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true

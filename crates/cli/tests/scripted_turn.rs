@@ -1,0 +1,142 @@
+#![forbid(unsafe_code)]
+
+use std::path::Path;
+use std::process::{Command, Output};
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+fn run(root: &Path, arguments: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .arg("--state-dir")
+        .arg(root.join("state"))
+        .args(arguments)
+        .output()
+        .expect("launch CLI")
+}
+
+fn text(output: &Output) -> &str {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    std::str::from_utf8(&output.stdout).expect("UTF-8 output")
+}
+
+fn fixture(root: &Path, value: Value) -> String {
+    let path = root.join("replies.json");
+    std::fs::write(&path, value.to_string()).expect("write fixture");
+    path.to_str().expect("UTF-8 path").to_owned()
+}
+
+#[test]
+fn streams_tool_turn_and_reuses_durable_transcript_in_a_new_process() {
+    let directory = TempDir::new().expect("temporary profile");
+    let root = directory.path();
+    let first = json!([
+        {"role": "user", "content": "echo hello"},
+        {"role": "assistant_tool_calls", "calls": [
+            {"id": "c1", "name": "fixture_echo", "arguments": {"text": "hello"}}
+        ]},
+        {"role": "tool", "tool_call_id": "c1", "content": "hello"},
+        {"role": "assistant", "content": "Hello there."}
+    ]);
+    let path = fixture(
+        root,
+        json!([
+            {"expected_messages": [&first[0]], "reply": {
+                "type": "tool_calls", "calls": &first[1]["calls"]
+            }},
+            {"expected_messages": [&first[0], &first[1], &first[2]], "reply": {
+                "type": "text", "chunks": ["Hello", " there."]
+            }}
+        ]),
+    );
+    let output = run(
+        root,
+        &["chat", "-q", "echo hello", "--fixture", &path, "--json"],
+    );
+    let events: Vec<Value> = text(&output)
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("event"))
+        .collect();
+    assert_eq!(
+        &events[..4],
+        &[
+            json!({"type": "tool_started", "id": "c1", "name": "fixture_echo"}),
+            json!({"type": "tool_finished", "id": "c1"}),
+            json!({"type": "text", "delta": "Hello"}),
+            json!({"type": "text", "delta": " there."}),
+        ]
+    );
+    assert_eq!(events.len(), 5);
+    assert_eq!(events[4]["type"], "committed");
+    assert_eq!(events[4]["response"], "Hello there.");
+    let session = events[4]["session_id"].as_str().expect("session ID");
+
+    let output = run(root, &["transcript", session]);
+    assert_eq!(serde_json::from_str::<Value>(text(&output)).unwrap(), first);
+
+    let mut continued = first.as_array().unwrap().clone();
+    continued.push(json!({"role": "user", "content": "continue"}));
+    let second_path = fixture(
+        root,
+        json!([{
+            "expected_messages": continued,
+            "reply": {"type": "text", "chunks": ["Continued."]}
+        }]),
+    );
+    let output = run(
+        root,
+        &[
+            "chat",
+            "-q",
+            "continue",
+            "--resume",
+            session,
+            "--fixture",
+            &second_path,
+        ],
+    );
+    assert_eq!(text(&output), "Continued.\n");
+
+    continued.push(json!({"role": "assistant", "content": "Continued."}));
+    let output = run(root, &["transcript", session]);
+    assert_eq!(
+        serde_json::from_str::<Value>(text(&output)).unwrap(),
+        json!(continued)
+    );
+}
+
+#[test]
+fn failed_resumed_turn_preserves_the_previous_transcript() {
+    let directory = TempDir::new().expect("temporary profile");
+    let root = directory.path();
+    let path = fixture(
+        root,
+        json!([{"reply": {"type": "text", "chunks": ["saved"]}}]),
+    );
+    let output = run(root, &["chat", "-q", "first", "--fixture", &path, "--json"]);
+    let first: Value = serde_json::from_str(text(&output).lines().last().unwrap()).unwrap();
+    let session = first["session_id"].as_str().unwrap();
+    let before = run(root, &["transcript", session]);
+
+    let path = fixture(root, json!([]));
+    let failed = run(
+        root,
+        &[
+            "chat",
+            "-q",
+            "second",
+            "--resume",
+            session,
+            "--fixture",
+            &path,
+        ],
+    );
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("model fixture ran out"));
+    let after = run(root, &["transcript", session]);
+    assert_eq!(text(&before), text(&after));
+}
