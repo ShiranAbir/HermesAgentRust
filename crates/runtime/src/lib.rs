@@ -6,7 +6,7 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use hermes_contracts::{Message, ModelReply, SessionId, ToolCall, TurnEvent};
+use hermes_contracts::{EffectDisposition, Message, ModelReply, SessionId, ToolCall, TurnEvent};
 use tokio::sync::mpsc;
 use tokio::time::Sleep;
 use tokio_util::sync::CancellationToken;
@@ -40,11 +40,18 @@ impl TextOutput<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum ToolEffect {
+    /// Invocation can be safely repeated when no result was saved.
+    ReplaySafe,
+    /// Invocation may modify external state and requires a durable checkpoint.
+    External,
+}
+
 #[async_trait]
-/// Fixture-only dispatch. Implementations must be deterministic and have no external effects.
-/// Real tools need a durable execution checkpoint and a separate dispatcher.
-pub trait FixtureTool: Sync {
-    fn validate(&self, call: &ToolCall) -> Result<(), AdapterError>;
+pub trait ToolDispatcher: Sync {
+    /// Validate without running the tool and classify the effect before dispatch.
+    fn validate(&self, call: &ToolCall) -> Result<ToolEffect, AdapterError>;
     async fn invoke(&self, call: &ToolCall) -> Result<String, AdapterError>;
 }
 
@@ -54,6 +61,11 @@ pub trait Session: Sync {
     fn id(&self) -> &SessionId;
     async fn load(&self) -> Result<Vec<Message>, AdapterError>;
     async fn append(&mut self, messages: &[Message]) -> Result<(), AdapterError>;
+    async fn started_tool(&self) -> Result<Option<String>, AdapterError>;
+    /// Commit the start of an external invocation. Reject any existing start.
+    async fn start_tool(&mut self, call_id: &str) -> Result<(), AdapterError>;
+    /// Save the result and clear its matching start in a single transaction.
+    async fn finish_tool(&mut self, result: &Message) -> Result<(), AdapterError>;
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -109,7 +121,7 @@ pub struct CommittedTurn {
 pub async fn run_turn(
     session: &mut impl Session,
     model: &mut impl Model,
-    tools: &impl FixtureTool,
+    tools: &impl ToolDispatcher,
     input: TurnInput,
     events: mpsc::Sender<TurnEvent>,
     cancel: CancellationToken,
@@ -127,7 +139,7 @@ pub async fn run_turn(
         .iter()
         .rposition(|message| matches!(message, Message::User { .. }));
     let turn_tail = last_user.map_or(&[][..], |index| &transcript[index + 1..]);
-    let pending = pending_tools(turn_tail)?;
+    let mut pending = pending_tools(turn_tail)?;
     let mut call_ids = HashSet::new();
     match input {
         TurnInput::New(content) => {
@@ -150,9 +162,27 @@ pub async fn run_turn(
                     call_ids.extend(calls.iter().map(|call| call.id.clone()));
                 }
             }
-            for call in &pending {
-                tools.validate(call).map_err(adapter("tool"))?;
+            if let Some(started) = session
+                .started_tool()
+                .await
+                .map_err(adapter("load tool checkpoint"))?
+            {
+                if pending.first().is_none_or(|call| call.id != started) {
+                    return Err(TurnError::InvalidToolHistory);
+                }
+                let result = Message::Tool {
+                    tool_call_id: started,
+                    content: "[Orphan recovery: this tool may have executed before Hermes stopped; its effect is UNKNOWN. Inspect current state before retrying.]".into(),
+                    effect_disposition: Some(EffectDisposition::Unknown),
+                };
+                session
+                    .finish_tool(&result)
+                    .await
+                    .map_err(adapter("save recovered tool result"))?;
+                transcript.push(result);
+                pending.remove(0);
             }
+            let pending = validate_tools(pending, tools)?;
             execute_tools(
                 pending,
                 tools,
@@ -219,12 +249,10 @@ pub async fn run_turn(
                 {
                     return Err(TurnError::InvalidCall);
                 }
-                for call in &calls {
-                    tools.validate(call).map_err(adapter("tool"))?;
-                }
                 let intent = Message::AssistantToolCalls {
                     calls: calls.clone(),
                 };
+                let calls = validate_tools(calls, tools)?;
                 session
                     .append(std::slice::from_ref(&intent))
                     .await
@@ -271,41 +299,64 @@ fn pending_tools(tail: &[Message]) -> Result<Vec<ToolCall>, TurnError> {
     Ok(calls[results.len()..].to_vec())
 }
 
-async fn execute_tools(
+fn validate_tools(
     calls: Vec<ToolCall>,
-    tools: &impl FixtureTool,
+    tools: &impl ToolDispatcher,
+) -> Result<Vec<(ToolCall, ToolEffect)>, TurnError> {
+    calls
+        .into_iter()
+        .map(|call| {
+            let effect = tools.validate(&call).map_err(adapter("tool"))?;
+            Ok((call, effect))
+        })
+        .collect()
+}
+
+async fn execute_tools(
+    calls: Vec<(ToolCall, ToolEffect)>,
+    tools: &impl ToolDispatcher,
     session: &mut impl Session,
     transcript: &mut Vec<Message>,
     events: &mpsc::Sender<TurnEvent>,
     cancel: &CancellationToken,
     mut deadline: Pin<&mut Sleep>,
 ) -> Result<(), TurnError> {
-    for call in calls {
-        let invoke = async {
-            emit(
-                events,
-                TurnEvent::ToolStarted {
-                    id: call.id.clone(),
-                    name: call.name.clone(),
-                },
-            )
-            .await?;
-            tools.invoke(&call).await.map_err(adapter("tool"))
-        };
+    for (call, effect) in calls {
+        let started = emit(
+            events,
+            TurnEvent::ToolStarted {
+                id: call.id.clone(),
+                name: call.name.clone(),
+            },
+        );
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(TurnError::Cancelled),
+            () = &mut deadline => return Err(TurnError::Deadline),
+            result = started => result?,
+        }
+        if matches!(effect, ToolEffect::External) {
+            session
+                .start_tool(&call.id)
+                .await
+                .map_err(adapter("save tool checkpoint"))?;
+        }
         let content = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(TurnError::Cancelled),
             () = &mut deadline => return Err(TurnError::Deadline),
-            result = invoke => result?,
+            result = tools.invoke(&call) => result.map_err(adapter("tool"))?,
         };
         let result = Message::Tool {
             tool_call_id: call.id.clone(),
             content,
+            effect_disposition: None,
         };
-        session
-            .append(std::slice::from_ref(&result))
-            .await
-            .map_err(adapter("save tool result"))?;
+        match effect {
+            ToolEffect::ReplaySafe => session.append(std::slice::from_ref(&result)).await,
+            ToolEffect::External => session.finish_tool(&result).await,
+        }
+        .map_err(adapter("save tool result"))?;
         transcript.push(result);
         let finished = emit(events, TurnEvent::ToolFinished { id: call.id });
         tokio::select! {

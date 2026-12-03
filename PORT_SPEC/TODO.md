@@ -36,7 +36,10 @@ Track the port against Nous Research Hermes Agent at
     without appending it twice.
   - [x] Persist fixture tool intent and each result at the upstream boundaries.
   - [x] Retry interrupted fixture batches while retaining completed results.
-  - [ ] Recover interrupted tool batches and reconcile ambiguous effects.
+  - [x] Recover interrupted external invocations with an unknown-effect result
+    and continue the batch without replaying the started call.
+  - [ ] Verify effect reconciliation for production tools that can inspect or
+    deduplicate operations in their backends.
 - [ ] **Production tool dispatch.** Port schemas, toolsets, capability checks,
   approval flows, and execution lifecycles. Validate denied actions, filesystem
   and profile scope, timeouts, and child cleanup.

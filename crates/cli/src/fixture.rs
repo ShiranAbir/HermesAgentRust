@@ -6,7 +6,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use hermes_contracts::{Message, ModelReply, ToolCall};
-use hermes_runtime::{AdapterError, FixtureTool, Model};
+use hermes_runtime::{AdapterError, Model, ToolDispatcher, ToolEffect};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -51,9 +51,9 @@ impl Model for FixtureModel {
 pub struct FixtureTools(pub bool);
 
 #[async_trait]
-impl FixtureTool for FixtureTools {
-    fn validate(&self, call: &ToolCall) -> Result<(), AdapterError> {
-        self.echo_text(call).map(|_| ())
+impl ToolDispatcher for FixtureTools {
+    fn validate(&self, call: &ToolCall) -> Result<ToolEffect, AdapterError> {
+        self.echo_text(call).map(|_| ToolEffect::ReplaySafe)
     }
 
     async fn invoke(&self, call: &ToolCall) -> Result<String, AdapterError> {

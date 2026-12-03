@@ -100,6 +100,7 @@ impl Completions {
                     Message::Tool {
                         tool_call_id,
                         content,
+                        ..
                     } if self.fixture_tools => {
                         json!({"role": "tool", "tool_call_id": tool_call_id, "content": content})
                     }

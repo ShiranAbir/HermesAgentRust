@@ -58,6 +58,12 @@ pub struct ToolCall {
     pub arguments: Value,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectDisposition {
+    Unknown,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "role", rename_all = "snake_case")]
 pub enum Message {
@@ -73,6 +79,8 @@ pub enum Message {
     Tool {
         tool_call_id: String,
         content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effect_disposition: Option<EffectDisposition>,
     },
 }
 
