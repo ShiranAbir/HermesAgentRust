@@ -1,4 +1,4 @@
-"""Compare workspace text pagination against pinned Python Hermes."""
+"""Compare workspace reads and filename searches against pinned Python Hermes."""
 
 import argparse
 import json
@@ -13,10 +13,11 @@ from compare_scripted_turn import UPSTREAM, check_equal
 PYTHON_READ = """
 import json
 import sys
-from tools.file_tools import read_file_tool
+from tools.file_tools import read_file_tool, search_tool
 calls = json.loads(sys.argv[1])
 print(json.dumps([
-    json.loads(read_file_tool(**call, task_id=f'file-parity-{index}'))
+    json.loads((search_tool if 'target' in call else read_file_tool)(
+        **call, task_id=f'file-parity-{index}'))
     for index, call in enumerate(calls)
 ]))
 """
@@ -40,6 +41,11 @@ def compare(upstream, binary, root):
     capped.mkdir()
     for index in range(503):
         (capped / f"f{index:03}").touch()
+    search = project / "search"
+    (search / "subtree").mkdir(parents=True)
+    (search / "other.txt").touch()
+    (search / "top.rs").touch()
+    (search / "subtree" / "nested.rs").touch()
     cases = [
         {"path": "notes.txt", "offset": 1, "limit": 2},
         {"path": "notes.txt", "offset": 2, "limit": 9},
@@ -52,9 +58,15 @@ def compare(upstream, binary, root):
         {"path": "listing"},
         {"path": "capped"},
         {"path": "."},
+        {"path": "search", "target": "files", "pattern": "*.rs"},
+        {"path": "search", "target": "files", "pattern": "subtree"},
+        {"path": "search", "target": "files", "pattern": "*.missing"},
+        {"path": "search/top.rs", "target": "files", "pattern": "*.rs"},
+        {"path": "search/top.rs", "target": "files", "pattern": "*.missing"},
+        {"path": "search/top.rs", "target": "files", "pattern": "*.rs", "offset": 1},
     ]
     calls = [
-        {"id": str(index), "name": "read_file", "arguments": case}
+        {"id": str(index), "name": "search_files" if "target" in case else "read_file", "arguments": case}
         for index, case in enumerate(cases)
     ]
     fixture = root / "replies.json"
@@ -77,6 +89,9 @@ def compare(upstream, binary, root):
     expected = json.loads(run(sys.executable, "-c", PYTHON_READ, json.dumps(reference), cwd=upstream, env=env))
     check_equal("result count", len(actual), len(expected))
     for case, result, baseline in zip(cases, actual, expected):
+        if "files" in baseline:
+            baseline["files"] = sorted(str(Path(path).relative_to(project)) for path in baseline["files"])
+            result["files"] = sorted(result["files"])
         check_equal(case, result, baseline)
     return len(cases)
 
@@ -91,7 +106,7 @@ def main():
     check_equal("upstream HEAD", run("git", "-C", upstream, "rev-parse", "HEAD"), UPSTREAM)
     with TemporaryDirectory(prefix="hermes-read-file-parity-") as directory:
         count = compare(upstream, binary, Path(directory).resolve())
-    print(f"{count} file and directory read cases agree with pinned Python Hermes.")
+    print(f"{count} workspace read and filename search cases agree with pinned Python Hermes.")
 
 
 if __name__ == "__main__":

@@ -270,3 +270,22 @@ overlap, and directory symlinks on Unix. Symlink rows show target text without
 following it. Programmatic directory output, extraction, full content redaction,
 missing-file suggestions, read deduplication, large files, and remote backends
 remain open.
+
+## Workspace filename search
+
+The file toolset exposes `search_files` with `target: files`. It discovers
+regular files and directories by basename glob through the same workspace
+capability as `read_file`. The traversal skips protected names and symlinks,
+reports a lower bound when another match exists beyond the requested page, and
+stops after the current filesystem operation when the turn is cancelled.
+The page limit is 1,000 results.
+
+`tests/compare_read_file.py` compares six additional cases with
+`tools/file_tools.py::search_tool` at the pinned revision. Those cases cover
+nested matches, a matched directory, no matches, explicit file roots taking
+precedence over the glob, and an offset beyond the file's only result. The comparison normalizes absolute paths to workspace
+relative paths and ignores discovery ordering within a complete page. Rust
+tests cover continuation pages, cancellation, and excluded subtrees.
+
+Ripgrep ignore rules, exact modification-time ordering, multi-root arguments,
+permission diagnostics, repeated-search tracking, and content search remain open.
