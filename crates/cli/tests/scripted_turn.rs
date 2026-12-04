@@ -31,6 +31,46 @@ fn fixture(root: &Path, value: Value) -> String {
 }
 
 #[test]
+fn selected_profile_budget_and_cli_override_control_model_calls() {
+    let directory = TempDir::new().expect("temporary profile");
+    let root = directory.path();
+    std::fs::create_dir_all(root.join("state")).unwrap();
+    std::fs::write(root.join("state/config.yaml"), "agent: {max_turns: 1}\n").unwrap();
+    let config = fixture(
+        root,
+        json!([
+            {"reply":{"type":"tool_calls","calls":[
+                {"id":"c1","name":"fixture_echo","arguments":{"text":"hello"}}
+            ]}},
+            {"reply":{"type":"text","chunks":["done"]}}
+        ]),
+    );
+    let limited = run(root, &["chat", "-q", "hello", "--fixture", &config]);
+    assert!(
+        !limited.status.success(),
+        "profile limit must stop after one model call"
+    );
+    let overridden = run(
+        root,
+        &[
+            "chat",
+            "-q",
+            "hello",
+            "--fixture",
+            &config,
+            "--max-turns",
+            "2",
+        ],
+    );
+    assert!(
+        overridden.status.success(),
+        "CLI override must permit the second model call: {}",
+        String::from_utf8_lossy(&overridden.stderr)
+    );
+    assert!(String::from_utf8_lossy(&overridden.stdout).contains("done"));
+}
+
+#[test]
 fn native_file_tool_reads_only_workspace_files() {
     let directory = TempDir::new().expect("temporary workspace");
     let root = directory.path();

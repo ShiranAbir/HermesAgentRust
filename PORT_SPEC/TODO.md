@@ -103,6 +103,7 @@ Track the port against Nous Research Hermes Agent at
 - [ ] **Agent behavior.** Port prompts, context assembly and compaction, memory,
   budgets, delegation, and recovery. Compare replay, ordering, and persisted
   results at public entry points.
+  - [x] Configure the chat model-call budget through the selected profile or CLI.
 - [ ] **Gateway, scheduling, and protocols.** Port session ownership, messaging
   adapters, gateway APIs, stdio and WebSocket JSON-RPC, ACP, cron, and PTY
   transport. Verify auth, framing, delivery, duplicate suppression, and restart.

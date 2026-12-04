@@ -9,6 +9,8 @@ pub struct ModelConfig {
     pub model: Option<String>,
     pub base_url: Option<String>,
     pub api_mode: Option<String>,
+    /// Selected-profile turn budget, where `usize::MAX` represents unlimited.
+    pub max_turns: Option<usize>,
 }
 
 impl ModelConfig {
@@ -17,6 +19,11 @@ impl ModelConfig {
             return Ok(Self::default());
         };
         let model = field(&root, "model");
+        let agent = field(&root, "agent");
+        let max_turns = agent
+            .and_then(|agent| field(agent, "max_turns"))
+            .or_else(|| field(&root, "max_turns"))
+            .map(turn_limit);
         let model_setting = |key| model.and_then(|model| field(model, key)).and_then(text);
         let model_name = model.and_then(|model| {
             text(model).or_else(|| {
@@ -36,7 +43,52 @@ impl ModelConfig {
             model: model_name,
             base_url,
             api_mode: model_setting("api_mode"),
+            max_turns,
         })
+    }
+}
+
+fn turn_limit(node: &Yaml<'_>) -> usize {
+    match scalar(node) {
+        Some(Scalar::Integer(value)) => integer_limit(value as i128),
+        Some(Scalar::FloatingPoint(value)) => float_limit(value.into_inner()),
+        Some(Scalar::String(value)) => string_limit(&value),
+        // Python rejects booleans and unknown types, then uses its unlimited default.
+        _ => usize::MAX,
+    }
+}
+
+fn integer_limit(value: i128) -> usize {
+    if value <= 0 {
+        usize::MAX
+    } else {
+        usize::try_from(value).unwrap_or(usize::MAX)
+    }
+}
+
+fn float_limit(value: f64) -> usize {
+    if !value.is_finite() || value <= 0.0 {
+        return usize::MAX;
+    }
+    let truncated = value.trunc();
+    if truncated == 0.0 {
+        usize::MAX
+    } else {
+        truncated as usize
+    }
+}
+
+fn string_limit(value: &str) -> usize {
+    let value = value.trim();
+    if matches!(
+        value.to_ascii_lowercase().as_str(),
+        "none" | "null" | "unlimited" | "infinite" | "infinity" | "inf" | "∞" | "-1" | "0"
+    ) {
+        return usize::MAX;
+    }
+    match value.parse::<i128>() {
+        Ok(number) => integer_limit(number),
+        Err(_) => value.parse::<f64>().map(float_limit).unwrap_or(usize::MAX),
     }
 }
 
@@ -62,5 +114,54 @@ mod tests {
         let legacy = ModelConfig::parse("model: legacy\nbase_url: https://root.example").unwrap();
         assert_eq!(legacy.model.as_deref(), Some("legacy"));
         assert_eq!(legacy.base_url.as_deref(), Some("https://root.example"));
+    }
+
+    #[test]
+    fn resolves_nested_and_legacy_turn_limits_like_pinned_python() {
+        assert_eq!(
+            ModelConfig::parse("agent: {max_turns: 8}\nmax_turns: 3")
+                .unwrap()
+                .max_turns,
+            Some(8)
+        );
+        assert_eq!(
+            ModelConfig::parse("max_turns: 3.9").unwrap().max_turns,
+            Some(3)
+        );
+        assert_eq!(
+            ModelConfig::parse("max_turns: '2.9'").unwrap().max_turns,
+            Some(2)
+        );
+        assert_eq!(
+            ModelConfig::parse("max_turns: 'unlimited'")
+                .unwrap()
+                .max_turns,
+            Some(usize::MAX)
+        );
+        assert_eq!(
+            ModelConfig::parse("max_turns: -1").unwrap().max_turns,
+            Some(usize::MAX)
+        );
+        assert_eq!(
+            ModelConfig::parse("max_turns: 'not a number'")
+                .unwrap()
+                .max_turns,
+            Some(usize::MAX)
+        );
+        assert_eq!(
+            ModelConfig::parse("max_turns: true").unwrap().max_turns,
+            Some(usize::MAX)
+        );
+        assert_eq!(
+            ModelConfig::parse("max_turns: '0.5'").unwrap().max_turns,
+            Some(usize::MAX)
+        );
+        assert_eq!(
+            ModelConfig::parse("agent: {max_turns: null}\nmax_turns: 9")
+                .unwrap()
+                .max_turns,
+            Some(usize::MAX)
+        );
+        assert_eq!(ModelConfig::parse("model: test").unwrap().max_turns, None);
     }
 }
