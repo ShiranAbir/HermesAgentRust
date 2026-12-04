@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use eventsource_stream::{Event, EventStreamError, Eventsource};
 use futures_util::{Stream, StreamExt, stream};
-use hermes_contracts::{Message, ModelReply, ToolCall};
+use hermes_contracts::{Message, ModelReply, TokenUsage, ToolCall};
 use hermes_runtime::{AdapterError, Model, TextOutput};
 use reqwest::{Client, Url};
 use serde::Deserialize;
@@ -142,7 +142,7 @@ impl Completions {
                 calls,
                 content: message.content,
             };
-            report_buffered_usage(output, usage.as_ref(), UsageMode::Chat).await?;
+            report_normalized_usage(output, usage.as_ref(), UsageMode::Chat).await?;
             return Ok(reply);
         }
         if !calls.is_empty() || !reason.is_none_or(|reason| reason.eq_ignore_ascii_case("stop")) {
@@ -156,7 +156,7 @@ impl Completions {
         let reply = ModelReply::Text {
             chunks: vec![content],
         };
-        report_buffered_usage(output, usage.as_ref(), UsageMode::Chat).await?;
+        report_normalized_usage(output, usage.as_ref(), UsageMode::Chat).await?;
         Ok(reply)
     }
 }
@@ -218,7 +218,7 @@ pub(super) enum UsageMode {
     Responses,
 }
 
-pub(super) async fn report_buffered_usage(
+pub(super) async fn report_normalized_usage(
     output: &mut TextOutput<'_>,
     usage: Option<&Value>,
     mode: UsageMode,
@@ -226,26 +226,10 @@ pub(super) async fn report_buffered_usage(
     let Some(usage) = usage.filter(|usage| usage.is_object()) else {
         return Ok(());
     };
-    let (raw_input, output_tokens) = match mode {
+    let (raw_input, output_tokens, cache_read_tokens, cache_write_tokens) = match mode {
         UsageMode::Chat => (
             first_nonzero(usage, &[&["prompt_tokens"], &["input_tokens"]]),
             first_nonzero(usage, &[&["completion_tokens"], &["output_tokens"]]),
-        ),
-        UsageMode::Anthropic => (
-            first_nonzero(usage, &[&["input_tokens"]]),
-            first_nonzero(usage, &[&["output_tokens"]]),
-        ),
-        UsageMode::Responses => (
-            first_nonzero(usage, &[&["input_tokens"]]),
-            first_nonzero(usage, &[&["output_tokens"]]),
-        ),
-    };
-    // Chat Completions and Responses report prompt/input totals including cached
-    // tokens. Python's normalize_usage exposes uncached input; Anthropic already
-    // reports uncached input directly.
-    let input_tokens = match mode {
-        UsageMode::Anthropic => raw_input,
-        UsageMode::Chat => raw_input.saturating_sub(
             first_nonzero(
                 usage,
                 &[
@@ -254,8 +238,8 @@ pub(super) async fn report_buffered_usage(
                     &["prompt_cache_hit_tokens"],
                     &["cached_tokens"],
                 ],
-            )
-            .saturating_add(first_nonzero(
+            ),
+            first_nonzero(
                 usage,
                 &[
                     &["prompt_tokens_details", "cache_write_tokens"],
@@ -263,22 +247,43 @@ pub(super) async fn report_buffered_usage(
                     &["cache_creation_input_tokens"],
                     &["cache_write_tokens"],
                 ],
-            )),
+            ),
         ),
-        UsageMode::Responses => raw_input.saturating_sub(
-            first_nonzero(usage, &[&["input_tokens_details", "cached_tokens"]]).saturating_add(
-                first_nonzero(
-                    usage,
-                    &[
-                        &["input_tokens_details", "cache_write_tokens"],
-                        &["input_tokens_details", "cache_creation_tokens"],
-                    ],
-                ),
+        UsageMode::Anthropic => (
+            first_nonzero(usage, &[&["input_tokens"]]),
+            first_nonzero(usage, &[&["output_tokens"]]),
+            first_nonzero(usage, &[&["cache_read_input_tokens"]]),
+            first_nonzero(usage, &[&["cache_creation_input_tokens"]]),
+        ),
+        UsageMode::Responses => (
+            first_nonzero(usage, &[&["input_tokens"]]),
+            first_nonzero(usage, &[&["output_tokens"]]),
+            first_nonzero(usage, &[&["input_tokens_details", "cached_tokens"]]),
+            first_nonzero(
+                usage,
+                &[
+                    &["input_tokens_details", "cache_write_tokens"],
+                    &["input_tokens_details", "cache_creation_tokens"],
+                ],
             ),
         ),
     };
+    // Chat Completions and Responses report prompt/input totals including cached
+    // tokens. Python's normalize_usage exposes uncached input; Anthropic already
+    // reports uncached input directly.
+    let input_tokens = match mode {
+        UsageMode::Anthropic => raw_input,
+        UsageMode::Chat | UsageMode::Responses => {
+            raw_input.saturating_sub(cache_read_tokens.saturating_add(cache_write_tokens))
+        }
+    };
     output
-        .report_usage(input_tokens, output_tokens)
+        .report_usage(TokenUsage {
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+        })
         .await
         .map_err(io::Error::other)?;
     Ok(())
@@ -505,7 +510,7 @@ async fn read_stream(
             );
         }
     };
-    report_buffered_usage(output, usage.as_ref(), UsageMode::Chat).await?;
+    report_normalized_usage(output, usage.as_ref(), UsageMode::Chat).await?;
     Ok(reply)
 }
 

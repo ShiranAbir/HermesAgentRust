@@ -87,6 +87,14 @@ pub enum Message {
     },
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct TokenUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ModelReply {
@@ -107,8 +115,8 @@ pub enum TurnEvent {
         delta: String,
     },
     Usage {
-        input_tokens: u64,
-        output_tokens: u64,
+        #[serde(flatten)]
+        counts: TokenUsage,
     },
     ToolStarted {
         id: String,

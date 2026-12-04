@@ -8,7 +8,7 @@ use reqwest::{Client, Url};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{UsageMode, model_endpoint, read_response, report_buffered_usage, response_events};
+use super::{UsageMode, model_endpoint, read_response, report_normalized_usage, response_events};
 
 pub struct Responses {
     client: Client,
@@ -150,7 +150,7 @@ impl Responses {
                 calls,
                 content: nonempty_text(text_parts),
             };
-            report_buffered_usage(output, usage.as_ref(), UsageMode::Responses).await?;
+            report_normalized_usage(output, usage.as_ref(), UsageMode::Responses).await?;
             return Ok(reply);
         }
         if !calls.is_empty() {
@@ -165,7 +165,7 @@ impl Responses {
         let reply = ModelReply::Text {
             chunks: vec![content],
         };
-        report_buffered_usage(output, usage.as_ref(), UsageMode::Responses).await?;
+        report_normalized_usage(output, usage.as_ref(), UsageMode::Responses).await?;
         Ok(reply)
     }
 
@@ -384,13 +384,13 @@ impl Responses {
                 calls,
                 content: None,
             };
-            report_buffered_usage(output, usage.as_ref(), UsageMode::Responses).await?;
+            report_normalized_usage(output, usage.as_ref(), UsageMode::Responses).await?;
             return Ok(reply);
         }
         if text.is_empty() && !terminal_text.is_empty() {
             output.push(terminal_text).await?;
         }
-        report_buffered_usage(output, usage.as_ref(), UsageMode::Responses).await?;
+        report_normalized_usage(output, usage.as_ref(), UsageMode::Responses).await?;
         Ok(ModelReply::Text { chunks: Vec::new() })
     }
 }

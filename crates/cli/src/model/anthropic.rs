@@ -9,7 +9,7 @@ use reqwest::{Client, Url};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{UsageMode, model_endpoint, read_response, report_buffered_usage};
+use super::{UsageMode, model_endpoint, read_response, report_normalized_usage};
 
 mod streaming;
 
@@ -116,7 +116,7 @@ impl Messages {
             .map_err(|_| io::Error::other("invalid model response"))?;
         let usage = reply.usage.clone();
         let result = reply.into_reply(tools_enabled)?;
-        report_buffered_usage(output, usage.as_ref(), UsageMode::Anthropic).await?;
+        report_normalized_usage(output, usage.as_ref(), UsageMode::Anthropic).await?;
         Ok(result)
     }
 }
