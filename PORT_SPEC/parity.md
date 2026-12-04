@@ -234,7 +234,7 @@ remain open.
 ## Workspace file creation
 
 `chat --toolset file --workspace PATH` advertises `write_file` for new UTF-8
-files whose parent directory already exists. The selected profile must
+files. The selected profile must
 authorize single-query writes with `approvals.single_query_mode: approve` or
 `approvals.mode: off`. Scope refusals still apply in either mode. The tool
 validates the target before approval and enters the existing external-effect
@@ -245,13 +245,16 @@ The writer uses an opened parent capability, stages bytes under the reserved
 hard link that fails if the destination already exists. Unix files begin with
 owner-only permissions. A filesystem must support hard links for this writer.
 A crash may leave a staging entry, which remains outside model scope.
+When a parent is missing, the writer creates it one component at a time
+after approval and reopens each directory without following links.
+`dirs_created` indicates the parent path was ensured, as in pinned Python.
+An interrupted write can leave an empty parent directory.
 
 `tests/compare_write_file.py` compares written bytes, byte counts, verification,
 and paths with pinned `write_file_tool`. The fixture CLI checks default denial,
 an operator-approved creation, read-back, protected scope and no-clobber behavior.
-Pinned Python ensures missing parent directories and reports lint results.
-Parent creation, overwrite tracking, linting, interactive approval, and
-tool-specific crash reconciliation remain open.
+The differential covers existing and missing parents. Overwrite tracking,
+linting, interactive approval, and tool-specific crash reconciliation remain open.
 
 ## Toolset scope refusals
 

@@ -69,7 +69,7 @@ impl Workspace {
     }
 
     pub fn read(&self, path: &Path, limit: u64) -> io::Result<WorkspaceRead> {
-        let Some((directories, name)) = self.parent_and_name(path)? else {
+        let Some((directories, name)) = self.parent_and_name(path, None)? else {
             return Ok(WorkspaceRead::Directory {
                 path: self.path.clone(),
                 handle: self.root.try_clone()?,
@@ -91,7 +91,7 @@ impl Workspace {
     }
 
     pub fn search_root(&self, path: &Path) -> io::Result<SearchRoot> {
-        let Some((directory, name)) = self.parent_and_name(path)? else {
+        let Some((directory, name)) = self.parent_and_name(path, None)? else {
             return self.root.try_clone().map(SearchRoot::Directory);
         };
         let metadata = directory.symlink_metadata(name)?;
@@ -114,7 +114,7 @@ impl Workspace {
         cancel: &CancellationToken,
     ) -> io::Result<PathBuf> {
         let (parent, name) = self
-            .parent_and_name(path)?
+            .parent_and_name(path, Some(cancel))?
             .ok_or_else(|| scope_error("expected a workspace file path"))?;
         match parent.symlink_metadata(name) {
             Ok(_) => {
@@ -173,14 +173,38 @@ impl Workspace {
         Ok(self.path.join(path))
     }
 
-    fn parent_and_name<'a>(&self, path: &'a Path) -> io::Result<Option<(Dir, &'a OsStr)>> {
+    fn parent_and_name<'a>(
+        &self,
+        path: &'a Path,
+        create_missing: Option<&CancellationToken>,
+    ) -> io::Result<Option<(Dir, &'a OsStr)>> {
         let mut components = path.components();
         let Some(name) = components.next_back() else {
             return Ok(None);
         };
         let mut directory = self.root.try_clone()?;
         for component in components {
-            directory = directory.open_dir_nofollow(component.as_os_str())?;
+            let name = component.as_os_str();
+            directory = match directory.open_dir_nofollow(name) {
+                Ok(child) => child,
+                Err(error)
+                    if error.kind() == io::ErrorKind::NotFound && create_missing.is_some() =>
+                {
+                    if create_missing.is_some_and(CancellationToken::is_cancelled) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "file write cancelled",
+                        ));
+                    }
+                    match directory.create_dir(name) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                        Err(error) => return Err(error),
+                    }
+                    directory.open_dir_nofollow(name)?
+                }
+                Err(error) => return Err(error),
+            };
         }
         Ok(Some((directory, name.as_os_str())))
     }

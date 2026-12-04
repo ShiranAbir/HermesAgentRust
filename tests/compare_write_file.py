@@ -18,7 +18,8 @@ print(json.dumps(json.loads(write_file_tool(sys.argv[1], sys.argv[2], task_id='c
 """
 
 
-def compare(upstream, binary, root):
+def compare(upstream, binary, root, relative):
+    root.mkdir()
     workspace = root / "workspace"
     workspace.mkdir()
     state = root / "state"
@@ -28,7 +29,7 @@ def compare(upstream, binary, root):
     fixture = root / "replies.json"
     fixture.write_text(json.dumps([
         {"reply": {"type": "tool_calls", "calls": [
-            {"id": "create", "name": "write_file", "arguments": {"path": "created.txt", "content": content}}
+            {"id": "create", "name": "write_file", "arguments": {"path": relative, "content": content}}
         ]}},
         {"reply": {"type": "text", "chunks": ["Done."]}},
     ]), encoding="utf-8")
@@ -43,16 +44,17 @@ def compare(upstream, binary, root):
     python.mkdir()
     env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT") if key in os.environ}
     env.update(HERMES_HOME=str(python), HOME=str(python), USERPROFILE=str(python))
-    expected = json.loads(run(sys.executable, "-c", REFERENCE, reference / "created.txt", content, cwd=upstream, env=env))
-    def comparable(result):
+    expected = json.loads(run(sys.executable, "-c", REFERENCE, reference / relative, content, cwd=upstream, env=env))
+    def comparable(result, base):
         return {
             "bytes_written": result["bytes_written"],
             "verified": result["verified"],
-            "resolved_path": Path(result["resolved_path"]).name,
-            "files_modified": [Path(path).name for path in result["files_modified"]],
+            "dirs_created": result["dirs_created"],
+            "resolved_path": Path(result["resolved_path"]).relative_to(base),
+            "files_modified": [Path(path).relative_to(base) for path in result["files_modified"]],
         }
-    check_equal("write result", comparable(actual), comparable(expected))
-    check_equal("file bytes", (workspace / "created.txt").read_bytes(), (reference / "created.txt").read_bytes())
+    check_equal("write result", comparable(actual, workspace), comparable(expected, reference))
+    check_equal("file bytes", (workspace / relative).read_bytes(), (reference / relative).read_bytes())
 
 
 def main():
@@ -64,8 +66,10 @@ def main():
     binary = args.rust_binary.resolve(strict=True)
     check_equal("upstream HEAD", run("git", "-C", upstream, "rev-parse", "HEAD"), UPSTREAM)
     with TemporaryDirectory(prefix="hermes-write-file-parity-") as directory:
-        compare(upstream, binary, Path(directory).resolve())
-    print("New-file contents, byte count, verification, and paths agree with pinned Python Hermes.")
+        root = Path(directory).resolve()
+        compare(upstream, binary, root / "existing", "created.txt")
+        compare(upstream, binary, root / "missing", "docs/notes/created.txt")
+    print("New-file contents, parent creation, byte count, verification, and paths agree with pinned Python Hermes.")
 
 
 if __name__ == "__main__":

@@ -111,7 +111,7 @@ pub async fn invoke(workspace: Arc<Workspace>, arguments: &Value) -> Result<Stri
         match workspace.create_file(&path, content.as_bytes(), &cancel) {
             Ok(resolved) => json!({
                 "bytes_written": content.len(),
-                "dirs_created": false,
+                "dirs_created": true,
                 "verified": true,
                 "resolved_path": resolved,
                 "files_modified": [resolved],
