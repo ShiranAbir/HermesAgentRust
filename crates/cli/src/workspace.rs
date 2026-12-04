@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read, Seek, Write};
@@ -32,7 +33,7 @@ pub enum WorkspaceRead {
 }
 
 pub enum WorkspaceWrite {
-    Written(PathBuf),
+    Written { path: PathBuf, bytes_written: usize },
     NeedsRead(PathBuf),
     Stale(PathBuf),
 }
@@ -193,7 +194,7 @@ impl Workspace {
             .parent_and_name(path, Some(cancel))?
             .ok_or_else(|| scope_error("expected a workspace file path"))?;
         let resolved = self.path.join(path);
-        let existing = match parent.symlink_metadata(name) {
+        let (existing, bytes) = match parent.symlink_metadata(name) {
             Ok(metadata) => {
                 if !metadata.is_file() || metadata.nlink() != 1 {
                     return Err(scope_error("expected an unlinked regular file"));
@@ -211,11 +212,21 @@ impl Workspace {
                 if snapshot.version().as_ref() != Some(&baseline) {
                     return Ok(WorkspaceWrite::Stale(resolved));
                 }
-                Some((baseline, snapshot.permissions))
+                (
+                    Some((baseline, snapshot.permissions)),
+                    preserve_text_layout(&snapshot.bytes, bytes),
+                )
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (None, Cow::Borrowed(bytes)),
             Err(error) => return Err(error),
         };
+        let bytes = bytes.as_ref();
+        if bytes.len() as u64 > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                "preserving the file layout would exceed the workspace file size limit",
+            ));
+        }
         let builder = DirBuilder::new();
         #[cfg(unix)]
         let builder = {
@@ -304,7 +315,10 @@ impl Workspace {
                 0,
             );
         }
-        Ok(WorkspaceWrite::Written(resolved))
+        Ok(WorkspaceWrite::Written {
+            path: resolved,
+            bytes_written: bytes.len(),
+        })
     }
 
     fn parent_and_name<'a>(
@@ -339,6 +353,42 @@ impl Workspace {
         }
         Ok(Some((directory, name.as_os_str())))
     }
+}
+
+fn preserve_text_layout<'a>(original: &[u8], candidate: &'a [u8]) -> Cow<'a, [u8]> {
+    const UTF8_BOM: &[u8] = b"\xef\xbb\xbf";
+    let add_bom = original.starts_with(UTF8_BOM) && !candidate.starts_with(UTF8_BOM);
+    let preserve_crlf = original[..original.len().min(4096)]
+        .windows(2)
+        .any(|ending| ending == b"\r\n");
+    if !add_bom && !preserve_crlf {
+        return Cow::Borrowed(candidate);
+    }
+    let mut normalized =
+        Vec::with_capacity(candidate.len() + usize::from(add_bom) * UTF8_BOM.len());
+    if add_bom {
+        normalized.extend_from_slice(UTF8_BOM);
+    }
+    if !preserve_crlf {
+        normalized.extend_from_slice(candidate);
+        return Cow::Owned(normalized);
+    }
+    let mut remaining = candidate;
+    while let Some(index) = remaining
+        .iter()
+        .position(|byte| matches!(byte, b'\r' | b'\n'))
+    {
+        normalized.extend_from_slice(&remaining[..index]);
+        normalized.extend_from_slice(b"\r\n");
+        remaining = &remaining[index
+            + if remaining[index..].starts_with(b"\r\n") {
+                2
+            } else {
+                1
+            }..];
+    }
+    normalized.extend_from_slice(remaining);
+    Cow::Owned(normalized)
 }
 
 pub fn read_regular(directory: &Dir, name: &OsStr, limit: u64) -> io::Result<Vec<u8>> {
@@ -561,7 +611,7 @@ mod tests {
         });
         let successes = replaced
             .iter()
-            .filter(|result| matches!(result, Ok(WorkspaceWrite::Written(_))))
+            .filter(|result| matches!(result, Ok(WorkspaceWrite::Written { .. })))
             .count();
         assert_eq!(successes, 1);
         assert!(matches!(

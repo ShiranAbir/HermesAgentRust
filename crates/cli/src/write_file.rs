@@ -186,8 +186,11 @@ pub async fn invoke(workspace: Arc<Workspace>, arguments: &Value) -> Result<Stri
     let _cancel_on_drop = cancel.clone().drop_guard();
     let result = tokio::task::spawn_blocking(move || {
         match workspace.write_file(&path, content.as_bytes(), MAX_FILE_BYTES, &cancel) {
-            Ok(WorkspaceWrite::Written(resolved)) => json!({
-                "bytes_written": content.len(),
+            Ok(WorkspaceWrite::Written {
+                path: resolved,
+                bytes_written,
+            }) => json!({
+                "bytes_written": bytes_written,
                 "dirs_created": true,
                 "verified": true,
                 "resolved_path": resolved,

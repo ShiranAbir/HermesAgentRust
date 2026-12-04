@@ -84,6 +84,7 @@ def compare_overwrites(upstream, binary, root):
         (directory / "paged.txt").write_bytes(b"first\nsecond\n")
         (directory / "secret.txt").write_bytes(
             b"-----BEGIN PRIVATE KEY-----\nsynthetic\n-----END PRIVATE KEY-----\n")
+        (directory / "formatted.txt").write_bytes(b"\xef\xbb\xbffirst\r\nsecond\r\n")
     calls = [
         ("write_file", {"path": "paged.txt", "content": "blind"}),
         ("read_file", {"path": "paged.txt", "limit": 1}),
@@ -93,6 +94,9 @@ def compare_overwrites(upstream, binary, root):
         ("write_file", {"path": "paged.txt", "content": "updated again"}),
         ("read_file", {"path": "secret.txt"}),
         ("write_file", {"path": "secret.txt", "content": "blind"}),
+        ("read_file", {"path": "formatted.txt"}),
+        ("write_file", {"path": "formatted.txt", "content": "first\nsecond\r\nthird\rfourth\n"}),
+        ("write_file", {"path": "formatted.txt", "content": "\ufeffalready marked\r\n"}),
     ]
     actual = run_rust(binary, root, workspace, [
         {"id": str(index), "name": name, "arguments": arguments}
@@ -117,7 +121,7 @@ print(json.dumps(results))
         if name == "write_file":
             for key in ("stale_write_blocked", "verified", "bytes_written"):
                 check_equal(f"overwrite {index} field {key}", actual[index].get(key), expected[index].get(key))
-    for filename in ("paged.txt", "secret.txt"):
+    for filename in ("paged.txt", "secret.txt", "formatted.txt"):
         check_equal(f"final bytes of {filename}", (workspace / filename).read_bytes(),
                     (reference / filename).read_bytes())
 
@@ -160,7 +164,7 @@ def main():
         ]:
             compare(upstream, binary, root / case, "docs/created.txt", content)
         compare_overwrites(upstream, binary, root / "overwrites")
-    print("Thirteen workspace creation cases and five overwrite decisions agree with pinned Python Hermes.")
+    print("Thirteen workspace creation cases and seven overwrite decisions agree with pinned Python Hermes.")
 
 
 if __name__ == "__main__":
