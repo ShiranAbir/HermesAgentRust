@@ -67,6 +67,7 @@ Track the port against Nous Research Hermes Agent at
     - [x] Return surrounding lines for workspace regex matches.
     - [x] Create new workspace text files through the approval and effect checkpoint.
     - [x] Create missing workspace parent directories after approval.
+    - [x] Reject invalid JSON, YAML, and TOML before workspace writes.
     - [ ] Port document reads, redaction and read tracking, writes,
       search, and backend-specific file behavior.
 - [ ] **Profiles, configuration, and migration.** Port config precedence,

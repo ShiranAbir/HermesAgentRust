@@ -149,7 +149,8 @@ fn native_write_file_requires_policy_and_creates_without_replacing() {
                 {"id":"protected","name":"write_file","arguments":{"path":"AGENTS.md","content":"do not create"}},
                 {"id":"escape","name":"write_file","arguments":{"path":"../elsewhere.txt","content":"outside"}},
                 {"id":"read-back","name":"read_file","arguments":{"path":"docs/nested/notes.txt"}},
-                {"id":"linked-parent","name":"write_file","arguments":{"path":"linked/outside/notes.txt","content":"outside"}}
+                {"id":"linked-parent","name":"write_file","arguments":{"path":"linked/outside/notes.txt","content":"outside"}},
+                {"id":"invalid-json","name":"write_file","arguments":{"path":"invalid/config.json","content":"{\"value\": NaN}"}}
             ]}},
             {"reply":{"type":"text","chunks":["done"]}}
         ]),
@@ -203,6 +204,8 @@ fn native_write_file_requires_policy_and_creates_without_replacing() {
     );
     assert!(!project.join("AGENTS.md").exists());
     assert!(!root.join("elsewhere.txt").exists());
+    assert_eq!(accepted[8]["effect_disposition"], "none");
+    assert!(!project.join("invalid").exists());
     #[cfg(unix)]
     {
         let linked: Value = serde_json::from_str(accepted[7]["content"].as_str().unwrap()).unwrap();
