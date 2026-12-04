@@ -264,6 +264,12 @@ the Rust fixture test confirms invalid content cannot create its parent director
 Rust uses its own syntax refusal wording, and existing-file lint comparison
 remains open.
 
+Before approval, the writer also refuses the read-file unchanged status and
+content dominated by consecutively numbered display lines. The write
+differential compares both refusals and verifies that ordinary pipe-delimited
+data is written unchanged. Rust recognizes ASCII display line numbers that fit
+in a 64-bit integer, which covers the numbering its reader emits.
+
 ## Toolset scope refusals
 
 A tool outside the active selection produces a durable, paired no-effect
