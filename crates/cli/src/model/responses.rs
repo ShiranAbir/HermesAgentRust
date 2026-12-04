@@ -8,7 +8,7 @@ use reqwest::{Client, Url};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{model_endpoint, read_response, response_events};
+use super::{UsageMode, model_endpoint, read_response, report_buffered_usage, response_events};
 
 pub struct Responses {
     client: Client,
@@ -64,7 +64,7 @@ impl Responses {
     pub async fn complete(
         &self,
         history: &[Message],
-        _output: &mut TextOutput<'_>,
+        output: &mut TextOutput<'_>,
     ) -> Result<ModelReply, AdapterError> {
         let tools_enabled = !self.tools.is_empty();
         let input = responses_input(history, tools_enabled)?;
@@ -86,7 +86,7 @@ impl Responses {
             );
         }
         if self.stream {
-            return self.read_stream(response, _output, tools_enabled).await;
+            return self.read_stream(response, output, tools_enabled).await;
         }
         let bytes = read_response(response).await?;
         let response: ApiResponse = serde_json::from_slice(&bytes)
@@ -100,6 +100,7 @@ impl Responses {
                 io::Error::other("Responses API did not return a completed response").into(),
             );
         }
+        let usage = response.usage.clone();
         let mut text_parts = Vec::new();
         let mut calls = Vec::new();
         for item in response.output {
@@ -145,10 +146,12 @@ impl Responses {
             }
         }
         if !calls.is_empty() && tools_enabled {
-            return Ok(ModelReply::ToolCalls {
+            let reply = ModelReply::ToolCalls {
                 calls,
                 content: nonempty_text(text_parts),
-            });
+            };
+            report_buffered_usage(output, usage.as_ref(), UsageMode::Responses).await?;
+            return Ok(reply);
         }
         if !calls.is_empty() {
             return Err(io::Error::other(
@@ -159,9 +162,11 @@ impl Responses {
         let content = nonempty_text(text_parts)
             .or_else(|| response.output_text.filter(|s| !s.trim().is_empty()))
             .ok_or_else(|| io::Error::other("Responses API returned no text"))?;
-        Ok(ModelReply::Text {
+        let reply = ModelReply::Text {
             chunks: vec![content],
-        })
+        };
+        report_buffered_usage(output, usage.as_ref(), UsageMode::Responses).await?;
+        Ok(reply)
     }
 
     async fn read_stream(
@@ -458,6 +463,7 @@ fn parse_tool_call(id: String, name: String, arguments: &str) -> io::Result<Tool
 #[derive(Deserialize)]
 struct ApiResponse {
     status: Option<String>,
+    usage: Option<Value>,
     #[serde(default)]
     output: Vec<OutputItem>,
     output_text: Option<String>,

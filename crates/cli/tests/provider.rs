@@ -66,6 +66,178 @@ fn truncated_anthropic_tool_stream_cannot_dispatch_a_call() {
 }
 
 #[test]
+fn buffered_provider_usage_is_emitted_once_in_normalized_json_events() {
+    use serde_json::{Value, json};
+
+    for (mode, path, credential_name, credential, usage, expected_input) in [
+        (
+            "chat_completions",
+            "/v1/chat/completions",
+            "HERMES_CHAT_COMPLETIONS_API_KEY",
+            "test-chat-key",
+            json!({"prompt_tokens":100,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":20}}),
+            80,
+        ),
+        (
+            "anthropic_messages",
+            "/v1/messages",
+            "HERMES_ANTHROPIC_MESSAGES_API_KEY",
+            "test-anthropic-key",
+            json!({"input_tokens":80,"output_tokens":5,"cache_read_input_tokens":20}),
+            80,
+        ),
+        (
+            "codex_responses",
+            "/v1/responses",
+            "HERMES_RESPONSES_API_KEY",
+            "test-responses-key",
+            json!({"input_tokens":100,"output_tokens":5,"input_tokens_details":{"cached_tokens":20}}),
+            80,
+        ),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let path = path.to_owned();
+        let mode_owned = mode.to_owned();
+        let expected_credential = credential.to_owned();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let (headers, request) = read_request(&socket);
+            assert_eq!(headers[0].split_whitespace().nth(1).unwrap(), path);
+            assert!(
+                headers
+                    .iter()
+                    .any(|header| header.contains(&expected_credential))
+            );
+            match mode_owned.as_str() {
+                "chat_completions" => assert_eq!(request["stream"], false),
+                "anthropic_messages" => assert_eq!(request["max_tokens"], 128000),
+                "codex_responses" => assert_eq!(request["store"], false),
+                _ => unreachable!(),
+            }
+            let body = match mode_owned.as_str() {
+                "chat_completions" => json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"Hello"}}],"usage":usage}),
+                "anthropic_messages" => json!({"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Hello"}],"usage":usage}),
+                "codex_responses" => json!({"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Hello"}]}],"usage":usage}),
+                _ => unreachable!(),
+            }.to_string();
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let output = Command::new(env!("CARGO_BIN_EXE_hermes"))
+            .env(credential_name, credential)
+            .arg("--state-dir")
+            .arg(home.path())
+            .args([
+                "chat",
+                "-q",
+                "Hi",
+                "--model",
+                "test",
+                "--base-url",
+                &base,
+                "--api-mode",
+                mode,
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        server.join().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let events: Vec<Value> = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let usage_events: Vec<_> = events
+            .iter()
+            .filter(|event| event["type"] == "usage")
+            .collect();
+        assert_eq!(usage_events.len(), 1, "mode={mode}");
+        assert_eq!(
+            usage_events[0]["input_tokens"], expected_input,
+            "mode={mode}"
+        );
+        assert_eq!(usage_events[0]["output_tokens"], 5, "mode={mode}");
+        assert!(
+            events
+                .iter()
+                .any(|event| event["type"] == "committed" && event["response"] == "Hello")
+        );
+    }
+}
+
+#[test]
+fn buffered_usage_does_not_change_plain_cli_output() {
+    use serde_json::json;
+
+    let home = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let _ = read_request(&socket);
+        let body = json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"Hello"}}],"usage":{"prompt_tokens":10,"completion_tokens":2}}).to_string();
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    });
+    let output = Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .env("HERMES_CHAT_COMPLETIONS_API_KEY", "test-only-key")
+        .arg("--state-dir")
+        .arg(home.path())
+        .args([
+            "chat",
+            "-q",
+            "Hi",
+            "--model",
+            "test",
+            "--base-url",
+            &base,
+            "--api-mode",
+            "chat_completions",
+        ])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), "Hello\n");
+}
+
+#[test]
+fn pinned_python_usage_normalizer_matches_buffered_rust_events() {
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/provider_usage_differential.py");
+    let upstream =
+        std::env::var_os("HERMES_UPSTREAM").unwrap_or_else(|| "/workspace/hermes-upstream".into());
+    let output = Command::new("python3")
+        .arg(script)
+        .arg(env!("CARGO_BIN_EXE_hermes"))
+        .arg("--upstream")
+        .arg(upstream)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn anthropic_messages_replays_parallel_tool_results_in_one_user_message() {
     use serde_json::json;
 

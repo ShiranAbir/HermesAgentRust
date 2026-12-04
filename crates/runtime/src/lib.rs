@@ -40,6 +40,22 @@ impl TextOutput<'_> {
         }
         Ok(())
     }
+
+    /// Report provider supplied token counts for one completed buffered response.
+    pub async fn report_usage(
+        &mut self,
+        input_tokens: u64,
+        output_tokens: u64,
+    ) -> Result<(), TurnError> {
+        emit(
+            self.events,
+            TurnEvent::Usage {
+                input_tokens,
+                output_tokens,
+            },
+        )
+        .await
+    }
 }
 
 #[derive(Clone, Copy)]

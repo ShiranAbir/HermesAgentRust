@@ -106,6 +106,10 @@ pub enum TurnEvent {
     Text {
         delta: String,
     },
+    Usage {
+        input_tokens: u64,
+        output_tokens: u64,
+    },
     ToolStarted {
         id: String,
         name: String,

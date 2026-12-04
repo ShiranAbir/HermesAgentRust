@@ -118,6 +118,7 @@ impl Completions {
         let body = read_response(response).await?;
         let completion: Completion = serde_json::from_slice(&body)
             .map_err(|_| io::Error::other("invalid model response"))?;
+        let usage = completion.usage.clone();
         let choice = completion
             .choices
             .into_iter()
@@ -137,10 +138,12 @@ impl Completions {
                 .into_iter()
                 .map(WireCall::into_call)
                 .collect::<Result<_, _>>()?;
-            return Ok(ModelReply::ToolCalls {
+            let reply = ModelReply::ToolCalls {
                 calls,
                 content: message.content,
-            });
+            };
+            report_buffered_usage(output, usage.as_ref(), UsageMode::Chat).await?;
+            return Ok(reply);
         }
         if !calls.is_empty() || !reason.is_none_or(|reason| reason.eq_ignore_ascii_case("stop")) {
             return Err(
@@ -150,9 +153,11 @@ impl Completions {
         let content = message
             .content
             .ok_or_else(|| io::Error::other("model returned no text"))?;
-        Ok(ModelReply::Text {
+        let reply = ModelReply::Text {
             chunks: vec![content],
-        })
+        };
+        report_buffered_usage(output, usage.as_ref(), UsageMode::Chat).await?;
+        Ok(reply)
     }
 }
 
@@ -202,6 +207,145 @@ async fn read_response(mut response: reqwest::Response) -> Result<Vec<u8>, Adapt
 #[derive(Deserialize)]
 struct Completion {
     choices: Vec<Choice>,
+    #[serde(default)]
+    usage: Option<Value>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum UsageMode {
+    Chat,
+    Anthropic,
+    Responses,
+}
+
+pub(super) async fn report_buffered_usage(
+    output: &mut TextOutput<'_>,
+    usage: Option<&Value>,
+    mode: UsageMode,
+) -> Result<(), AdapterError> {
+    let Some(usage) = usage.filter(|usage| usage.is_object()) else {
+        return Ok(());
+    };
+    let (raw_input, output_tokens) = match mode {
+        UsageMode::Chat => (
+            first_nonzero(usage, &[&["prompt_tokens"], &["input_tokens"]]),
+            first_nonzero(usage, &[&["completion_tokens"], &["output_tokens"]]),
+        ),
+        UsageMode::Anthropic => (
+            first_nonzero(usage, &[&["input_tokens"]]),
+            first_nonzero(usage, &[&["output_tokens"]]),
+        ),
+        UsageMode::Responses => (
+            first_nonzero(usage, &[&["input_tokens"]]),
+            first_nonzero(usage, &[&["output_tokens"]]),
+        ),
+    };
+    // Chat Completions and Responses report prompt/input totals including cached
+    // tokens. Python's normalize_usage exposes uncached input; Anthropic already
+    // reports uncached input directly.
+    let input_tokens = match mode {
+        UsageMode::Anthropic => raw_input,
+        UsageMode::Chat => raw_input.saturating_sub(
+            first_nonzero(
+                usage,
+                &[
+                    &["prompt_tokens_details", "cached_tokens"],
+                    &["cache_read_input_tokens"],
+                    &["prompt_cache_hit_tokens"],
+                    &["cached_tokens"],
+                ],
+            )
+            .saturating_add(first_nonzero(
+                usage,
+                &[
+                    &["prompt_tokens_details", "cache_write_tokens"],
+                    &["prompt_tokens_details", "cache_creation_input_tokens"],
+                    &["cache_creation_input_tokens"],
+                    &["cache_write_tokens"],
+                ],
+            )),
+        ),
+        UsageMode::Responses => raw_input.saturating_sub(
+            first_nonzero(usage, &[&["input_tokens_details", "cached_tokens"]]).saturating_add(
+                first_nonzero(
+                    usage,
+                    &[
+                        &["input_tokens_details", "cache_write_tokens"],
+                        &["input_tokens_details", "cache_creation_tokens"],
+                    ],
+                ),
+            ),
+        ),
+    };
+    output
+        .report_usage(input_tokens, output_tokens)
+        .await
+        .map_err(io::Error::other)?;
+    Ok(())
+}
+
+fn first_nonzero(value: &Value, paths: &[&[&str]]) -> u64 {
+    paths
+        .iter()
+        .filter_map(|path| path.iter().try_fold(value, |value, key| value.get(*key)))
+        .map(usage_count)
+        .find(|count| *count != 0)
+        .unwrap_or(0)
+}
+
+// Match Python int()-style provider counters while retaining bounded Rust event
+// fields: numeric strings parse as integers, positive floats truncate, invalid
+// and negative values become zero, and values above u64::MAX saturate.
+fn usage_count(value: &Value) -> u64 {
+    match value {
+        Value::Number(number) => {
+            if let Some(count) = number.as_u64() {
+                count
+            } else if let Some(count) = number.as_i64() {
+                count.max(0) as u64
+            } else if let Some(count) = number.as_f64() {
+                if !count.is_finite() || count <= 0.0 {
+                    0
+                } else if count >= u64::MAX as f64 {
+                    u64::MAX
+                } else {
+                    count.trunc() as u64
+                }
+            } else {
+                0
+            }
+        }
+        Value::String(value) => {
+            let value = value.trim();
+            let (negative, digits) = if let Some(rest) = value.strip_prefix('-') {
+                (true, rest)
+            } else if let Some(rest) = value.strip_prefix('+') {
+                (false, rest)
+            } else {
+                (false, value)
+            };
+            let bytes = digits.as_bytes();
+            let valid_digits = !bytes.is_empty()
+                && bytes.iter().enumerate().all(|(index, byte)| {
+                    byte.is_ascii_digit()
+                        || (*byte == b'_'
+                            && index > 0
+                            && index + 1 < bytes.len()
+                            && bytes[index - 1].is_ascii_digit()
+                            && bytes[index + 1].is_ascii_digit())
+                });
+            if !valid_digits || negative {
+                0
+            } else {
+                digits
+                    .replace('_', "")
+                    .parse::<u128>()
+                    .unwrap_or(u128::MAX)
+                    .min(u64::MAX as u128) as u64
+            }
+        }
+        _ => 0,
+    }
 }
 
 #[derive(Deserialize)]

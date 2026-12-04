@@ -9,7 +9,7 @@ use reqwest::{Client, Url};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{model_endpoint, read_response};
+use super::{UsageMode, model_endpoint, read_response, report_buffered_usage};
 
 mod streaming;
 
@@ -114,7 +114,10 @@ impl Messages {
         let bytes = read_response(response).await?;
         let reply: Reply = serde_json::from_slice(&bytes)
             .map_err(|_| io::Error::other("invalid model response"))?;
-        Ok(reply.into_reply(tools_enabled)?)
+        let usage = reply.usage.clone();
+        let result = reply.into_reply(tools_enabled)?;
+        report_buffered_usage(output, usage.as_ref(), UsageMode::Anthropic).await?;
+        Ok(result)
     }
 }
 
@@ -199,6 +202,8 @@ struct Reply {
     role: String,
     stop_reason: String,
     content: Vec<Block>,
+    #[serde(default)]
+    usage: Option<Value>,
 }
 
 #[derive(Deserialize)]
