@@ -7,6 +7,65 @@ use std::thread;
 use std::time::Duration;
 
 #[test]
+fn truncated_anthropic_tool_stream_cannot_dispatch_a_call() {
+    use serde_json::json;
+
+    let home = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let (_, request) = read_request(&socket);
+        assert_eq!(request["stream"], true);
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        for frame in [
+            json!({"type":"message_start","message":{"role":"assistant"}}),
+            json!({"type":"content_block_start","index":0,"content_block":{
+                "type":"tool_use","id":"toolu_incomplete","name":"fixture_echo","input":{}
+            }}),
+            json!({"type":"content_block_delta","index":0,"delta":{
+                "type":"input_json_delta","partial_json":"{\"text\":\"unexpected\"}"
+            }}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
+        ] {
+            write!(socket, "data: {frame}\n\n").unwrap();
+        }
+    });
+    let output = Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .env_remove("ANTHROPIC_API_KEY")
+        .arg("--state-dir")
+        .arg(home.path())
+        .args([
+            "chat",
+            "-q",
+            "Hi",
+            "--model",
+            "test",
+            "--base-url",
+            &base,
+            "--api-mode",
+            "anthropic_messages",
+            "--fixture-tools",
+            "--stream",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("ended before message_stop"));
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
 fn anthropic_messages_replays_parallel_tool_results_in_one_user_message() {
     use serde_json::json;
 

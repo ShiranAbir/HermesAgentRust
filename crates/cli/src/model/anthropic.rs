@@ -3,7 +3,7 @@ use std::io;
 
 use anyhow::{Context, Result, ensure};
 use hermes_contracts::{Message, ModelReply, ToolCall};
-use hermes_runtime::AdapterError;
+use hermes_runtime::{AdapterError, TextOutput};
 use reqwest::header::HeaderValue;
 use reqwest::{Client, Url};
 use serde::Deserialize;
@@ -11,22 +11,21 @@ use serde_json::{Value, json};
 
 use super::{model_endpoint, read_response};
 
+mod streaming;
+
 pub struct Messages {
     client: Client,
     endpoint: Url,
     model: String,
     key: Option<HeaderValue>,
     tools: Vec<Value>,
+    stream: bool,
 }
 
 impl Messages {
     pub fn new(base_url: &str, model: String, stream: bool, tools: Vec<Value>) -> Result<Self> {
         let (client, mut endpoint) = model_endpoint(base_url)?;
         ensure!(!model.trim().is_empty(), "model name is empty");
-        ensure!(
-            !stream,
-            "Anthropic Messages currently supports buffered replies"
-        );
         let includes_version = endpoint.path().trim_end_matches('/').ends_with("/v1");
         let mut path = endpoint
             .path_segments_mut()
@@ -64,10 +63,15 @@ impl Messages {
             model,
             key,
             tools,
+            stream,
         })
     }
 
-    pub async fn complete(&self, history: &[Message]) -> Result<ModelReply, AdapterError> {
+    pub async fn complete(
+        &self,
+        history: &[Message],
+        output: &mut TextOutput<'_>,
+    ) -> Result<ModelReply, AdapterError> {
         let tools_enabled = !self.tools.is_empty();
         let mut body = json!({
             "model": self.model,
@@ -77,6 +81,9 @@ impl Messages {
         if tools_enabled {
             body["tools"] = json!(self.tools);
             body["tool_choice"] = json!({"type": "auto"});
+        }
+        if self.stream {
+            body["stream"] = json!(true);
         }
         let mut request = self
             .client
@@ -91,6 +98,9 @@ impl Messages {
             return Err(
                 io::Error::other(format!("model HTTP status {}", response.status())).into(),
             );
+        }
+        if self.stream {
+            return streaming::complete(response, output, tools_enabled).await;
         }
         let bytes = read_response(response).await?;
         let reply: Reply = serde_json::from_slice(&bytes)
