@@ -507,7 +507,8 @@ fn write_event(event: TurnEvent, json: bool) -> Result<()> {
             }
             TurnEvent::ToolStarted { .. }
             | TurnEvent::ToolFinished { .. }
-            | TurnEvent::ToolBlocked { .. } => {}
+            | TurnEvent::ToolBlocked { .. }
+            | TurnEvent::Usage { .. } => {}
         }
     }
     stdout.flush()?;
