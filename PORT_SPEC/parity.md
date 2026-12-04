@@ -113,6 +113,19 @@ hard links on Unix. This scope assumes the Rust profile tree is owned by the
 launching account. Concurrent hostile filesystem replacement and Windows hard
 link detection remain open.
 
+## Profile model settings
+
+The CLI can fill missing flags from the selected profile's model ID, base URL,
+and API mode. It accepts the pinned model ID and endpoint aliases. When both
+model and base URL are provided explicitly, the CLI uses those values and its
+explicit or default API mode. The existing fixture path stays independent of
+provider settings.
+
+The Anthropic differential can launch through these settings with
+`--from-profile` and compares the resulting request to the pinned adapter.
+Implicit provider discovery, provider-defined endpoint defaults, managed
+configuration, environment interpolation, and model inference remain open.
+
 ## OpenAI-compatible text turns
 
 `hermes --state-dir PATH chat -q QUERY --model MODEL --base-url URL` sends a

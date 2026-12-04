@@ -21,6 +21,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use fixture::FixtureModel;
 use hermes_config::approval::ApprovalPolicy;
+use hermes_config::model::ModelConfig;
 use hermes_contracts::{SessionId, TurnEvent};
 use hermes_runtime::{Session, TurnInput, TurnLimits, run_turn};
 use hermes_sqlite::{SqliteApprovalGrants, SqliteSession};
@@ -53,17 +54,17 @@ enum Action {
         retry: bool,
         #[arg(short, long)]
         resume: Option<SessionId>,
-        #[arg(long, conflicts_with_all = ["model", "base_url"], required_unless_present = "model")]
+        #[arg(long, conflicts_with_all = ["model", "base_url", "api_mode", "stream", "fixture_tools"])]
         fixture: Option<PathBuf>,
-        #[arg(long, requires = "base_url")]
+        #[arg(long)]
         model: Option<String>,
-        #[arg(long, requires = "model")]
+        #[arg(long)]
         base_url: Option<String>,
-        #[arg(long, value_enum, requires = "model")]
+        #[arg(long, value_enum)]
         api_mode: Option<ApiMode>,
-        #[arg(long, requires = "model")]
+        #[arg(long)]
         stream: bool,
-        #[arg(long, requires = "model")]
+        #[arg(long)]
         fixture_tools: bool,
         /// Enable a native toolset.
         #[arg(long = "toolset", value_enum)]
@@ -94,6 +95,22 @@ enum ApiMode {
     ChatCompletions,
     #[value(name = "anthropic_messages")]
     AnthropicMessages,
+}
+
+impl ApiMode {
+    fn configured(value: Option<&str>) -> Result<Self> {
+        match value.map(str::to_ascii_lowercase).as_deref() {
+            None
+            | Some(
+                "chat_completions" | "openai" | "openai_chat" | "openai-chat" | "chat-completions"
+                | "chatcompletions",
+            ) => Ok(Self::ChatCompletions),
+            Some("anthropic_messages" | "anthropic" | "anthropic-messages" | "messages") => {
+                Ok(Self::AnthropicMessages)
+            }
+            _ => anyhow::bail!("unsupported profile model.api_mode"),
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -156,10 +173,24 @@ async fn main() -> Result<()> {
             let mut model = match fixture {
                 Some(path) => ChatModel::Fixture(FixtureModel::open(&path)?),
                 None => {
-                    let base_url = base_url.context("missing --base-url")?;
-                    let model = model.context("missing --model")?;
+                    let config = if model.is_some() && base_url.is_some() {
+                        ModelConfig::default()
+                    } else {
+                        ModelConfig::parse(&profiles::read_config(&root)?)
+                            .context("read selected profile model settings")?
+                    };
+                    let base_url = base_url
+                        .or(config.base_url)
+                        .context("set --base-url or model.base_url in the selected profile")?;
+                    let model = model
+                        .or(config.model)
+                        .context("set --model or model.default in the selected profile")?;
+                    let api_mode = match api_mode {
+                        Some(explicit) => explicit,
+                        None => ApiMode::configured(config.api_mode.as_deref())?,
+                    };
                     let definitions = tools.definitions()?;
-                    match api_mode.unwrap_or(ApiMode::ChatCompletions) {
+                    match api_mode {
                         ApiMode::ChatCompletions => ChatModel::Completions(Completions::new(
                             &base_url,
                             model,
