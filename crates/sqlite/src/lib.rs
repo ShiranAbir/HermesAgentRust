@@ -26,6 +26,22 @@ pub struct SqliteSession {
 /// Read the pinned Python Hermes SQLite session format without opening it for writes.
 /// Accept ordered text messages and fully completed adjacent tool-call batches.
 pub fn read_python_session(source: &Path, id: &SessionId) -> Result<Vec<Message>, AdapterError> {
+    let mut sessions = read_python_sessions(source, std::slice::from_ref(id))?;
+    Ok(sessions.remove(0).1)
+}
+
+/// Read explicitly selected Python sessions through one coherent SQLite snapshot.
+pub fn read_python_sessions(
+    source: &Path,
+    ids: &[SessionId],
+) -> Result<Vec<(SessionId, Vec<Message>)>, AdapterError> {
+    if ids.is_empty() {
+        return Err(io::Error::other("at least one Python session ID is required").into());
+    }
+    let mut selected = std::collections::HashSet::with_capacity(ids.len());
+    if ids.iter().any(|id| !selected.insert(id.as_str())) {
+        return Err(io::Error::other("duplicate Python session ID selected").into());
+    }
     let source = resolved_snapshot_path(source)?;
     let metadata = fs::symlink_metadata(&source)?;
     if !metadata.is_file() {
@@ -93,14 +109,6 @@ pub fn read_python_session(source: &Path, id: &SessionId) -> Result<Vec<Message>
             io::Error::other("unsupported Python snapshot schema: sessions.id is missing").into(),
         );
     }
-    let session_exists: bool = transaction.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)",
-        [id.as_str()],
-        |row| row.get(0),
-    )?;
-    if !session_exists {
-        return Err(io::Error::new(io::ErrorKind::NotFound, "Python session was not found").into());
-    }
     let tool_call_id = if columns.contains("tool_call_id") {
         "tool_call_id"
     } else {
@@ -125,9 +133,34 @@ pub fn read_python_session(source: &Path, id: &SessionId) -> Result<Vec<Message>
         "SELECT id, role, content, {tool_call_id}, {tool_calls}, {tool_name}, {effect_disposition} \
          FROM messages WHERE session_id = ?1 ORDER BY id"
     );
-    let mut statement = transaction.prepare(&sql).map_err(|error| {
+    let mut session_exists =
+        transaction.prepare("SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)")?;
+    for id in ids {
+        let exists: bool = session_exists.query_row([id.as_str()], |row| row.get(0))?;
+        if !exists {
+            return Err(
+                io::Error::new(io::ErrorKind::NotFound, "Python session was not found").into(),
+            );
+        }
+    }
+    drop(session_exists);
+    let mut message_rows = transaction.prepare(&sql).map_err(|error| {
         io::Error::other(format!("unsupported Python snapshot schema: {error}"))
     })?;
+    let mut imported = Vec::with_capacity(ids.len());
+    for id in ids {
+        let messages = read_python_session_messages(&mut message_rows, id)?;
+        imported.push((id.clone(), messages));
+    }
+    drop(message_rows);
+    transaction.commit()?;
+    Ok(imported)
+}
+
+fn read_python_session_messages(
+    statement: &mut rusqlite::Statement<'_>,
+    id: &SessionId,
+) -> Result<Vec<Message>, AdapterError> {
     let rows = statement.query_map([id.as_str()], |row| {
         Ok((
             row.get::<_, i64>(0)?,
@@ -252,7 +285,8 @@ pub fn read_python_session(source: &Path, id: &SessionId) -> Result<Vec<Message>
     }
     if let Some(outstanding) = pending {
         return Err(io::Error::other(format!(
-            "pending Python tool-call batch: missing results for {} call(s)",
+            "pending Python tool-call batch in {:?}: missing results for {} call(s)",
+            id.as_str(),
             outstanding.len()
         ))
         .into());
@@ -260,9 +294,68 @@ pub fn read_python_session(source: &Path, id: &SessionId) -> Result<Vec<Message>
     if messages.is_empty() {
         return Err(io::Error::other("Python session has no messages to import").into());
     }
-    drop(statement);
-    transaction.commit()?;
     Ok(messages)
+}
+
+/// Import several explicitly selected sessions atomically into one profile.
+pub fn import_python_sessions(
+    source: &Path,
+    root: &Path,
+    ids: &[SessionId],
+) -> Result<Vec<(SessionId, usize)>, AdapterError> {
+    // Complete all source reads and validation before touching the destination profile.
+    let sessions = read_python_sessions(source, ids)?;
+    let (root, lock_dir) = prepare_profile_layout(root)?;
+
+    // Acquire every selected session lease in one consistent order before the
+    // SQLite write transaction. This excludes concurrent single-session opens.
+    let mut lock_keys = ids
+        .iter()
+        .map(|id| (session_lock_name(id.as_str()), id.as_str().to_owned()))
+        .collect::<Vec<_>>();
+    lock_keys.sort_by(|left, right| left.0.cmp(&right.0));
+    if lock_keys.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err(io::Error::other("selected sessions have colliding lock keys").into());
+    }
+    let mut locks = Vec::with_capacity(lock_keys.len());
+    for (lock_name, _session_id) in lock_keys {
+        locks.push(acquire_lock_file(&lock_dir.join(lock_name))?);
+    }
+
+    let db_path = root.join("sessions.sqlite3");
+    let mut connection = connect(&db_path)?;
+    let transaction = connection.transaction()?;
+    initialize_session_schema(&transaction)?;
+    for (id, _) in &sessions {
+        let exists: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE session_id = ?1) \
+             OR EXISTS(SELECT 1 FROM started_tools WHERE session_id = ?1)",
+            [id.as_str()],
+            |row| row.get(0),
+        )?;
+        if exists {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("session ID already exists: {}", id.as_str()),
+            )
+            .into());
+        }
+    }
+    {
+        let mut insert =
+            transaction.prepare("INSERT INTO messages(session_id, payload) VALUES (?1, ?2)")?;
+        for (id, messages) in &sessions {
+            for message in messages {
+                insert.execute(params![id.as_str(), serde_json::to_string(message)?])?;
+            }
+        }
+    }
+    transaction.commit()?;
+    drop(locks);
+    Ok(sessions
+        .into_iter()
+        .map(|(id, messages)| (id, messages.len()))
+        .collect())
 }
 
 fn python_optional_text(
@@ -479,60 +572,65 @@ fn decode_python_text_content(content: String, row_id: i64) -> io::Result<String
     }
 }
 
+const SESSION_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS messages (
+    sequence INTEGER PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS messages_by_session
+    ON messages(session_id, sequence);
+CREATE TABLE IF NOT EXISTS started_tools (
+    session_id TEXT PRIMARY KEY NOT NULL,
+    call_id TEXT NOT NULL
+);";
+
+fn initialize_session_schema(connection: &Connection) -> rusqlite::Result<()> {
+    connection.execute_batch(SESSION_SCHEMA)
+}
+
+fn prepare_profile_layout(root: &Path) -> io::Result<(PathBuf, PathBuf)> {
+    fs::create_dir_all(root)?;
+    let root = root.canonicalize()?;
+    let lock_dir = root.join("locks");
+    match fs::create_dir(&lock_dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    if lock_dir.canonicalize()? != lock_dir || !lock_dir.is_dir() {
+        return Err(io::Error::other("invalid session lock directory"));
+    }
+    Ok((root, lock_dir))
+}
+
+fn acquire_lock_file(lock_path: &Path) -> io::Result<File> {
+    check_local_file(lock_path)?;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(std::fs::TryLockError::WouldBlock) => Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "session is in use",
+        )),
+        Err(std::fs::TryLockError::Error(error)) => Err(error),
+    }
+}
+
 impl SqliteSession {
     pub async fn open(root: PathBuf, id: SessionId, resume: bool) -> Result<Self, AdapterError> {
         tokio::task::spawn_blocking(move || {
-            fs::create_dir_all(&root)?;
-            let root = root.canonicalize()?;
-            let lock_dir = root.join("locks");
-            match fs::create_dir(&lock_dir) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error.into()),
-            }
-            if lock_dir.canonicalize()? != lock_dir || !lock_dir.is_dir() {
-                return Err(io::Error::other("invalid session lock directory").into());
-            }
+            let (root, lock_dir) = prepare_profile_layout(&root)?;
             let db_path = root.join("sessions.sqlite3");
-            let spelling = id.as_str();
-            // Keep existing UUID locks compatible with the original fixture build.
-            let lock_name =
-                if uuid::Uuid::parse_str(spelling).is_ok_and(|id| id.to_string() == spelling) {
-                    spelling.to_owned()
-                } else {
-                    hex::encode(Sha256::digest(spelling))
-                };
+            let lock_name = session_lock_name(id.as_str());
             let lock_path = lock_dir.join(lock_name);
-            check_local_file(&lock_path)?;
-            let lock = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(lock_path)?;
-            match lock.try_lock() {
-                Ok(()) => {}
-                Err(std::fs::TryLockError::WouldBlock) => {
-                    return Err(
-                        io::Error::new(io::ErrorKind::WouldBlock, "session is in use").into(),
-                    );
-                }
-                Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
-            }
+            let lock = acquire_lock_file(&lock_path)?;
             let connection = connect(&db_path)?;
-            connection.execute_batch(
-                "CREATE TABLE IF NOT EXISTS messages (
-                    sequence INTEGER PRIMARY KEY,
-                    session_id TEXT NOT NULL,
-                    payload TEXT NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS messages_by_session
-                    ON messages(session_id, sequence);
-                CREATE TABLE IF NOT EXISTS started_tools (
-                    session_id TEXT PRIMARY KEY NOT NULL,
-                    call_id TEXT NOT NULL
-                );",
-            )?;
+            initialize_session_schema(&connection)?;
             let exists: bool = connection.query_row(
                 "SELECT EXISTS(SELECT 1 FROM messages WHERE session_id = ?1)",
                 [id.as_str()],
@@ -558,6 +656,15 @@ impl SqliteSession {
             })
         })
         .await?
+    }
+}
+
+fn session_lock_name(spelling: &str) -> String {
+    // Keep existing UUID locks compatible with the original fixture build.
+    if uuid::Uuid::parse_str(spelling).is_ok_and(|id| id.to_string() == spelling) {
+        spelling.to_owned()
+    } else {
+        hex::encode(Sha256::digest(spelling))
     }
 }
 
