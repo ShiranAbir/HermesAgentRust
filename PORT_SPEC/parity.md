@@ -278,13 +278,19 @@ baseline before staging and again under a workspace-parent lock immediately
 before rename. Concurrent Rust writers use the same lock. External programs
 can still change the path between the final check and the rename. On Unix,
 replacement preserves ordinary permission bits. Windows replacement uses the
-destination's readonly setting. Preservation of BOM, line endings, and
-additional filesystem attributes remains open.
+destination's readonly setting. Additional filesystem attributes remain open.
 
 The differential exercises blind and partial refusal, completion through paging,
 consecutive writes, and refusal of a redacted read. A Rust test changes the
 file bytes while holding size and modification time constant and confirms the
 overwrite is blocked before staging. Rust returns its own refusal wording.
+
+Replacement preserves the existing UTF-8 BOM and converts mixed candidate
+line endings to CRLF when the first 4096 bytes of the destination contain CRLF.
+The reported byte count includes the retained layout. The differential checks
+normalization and a candidate that supplies its own BOM. Python can sample
+4096 characters for some linted formats, so boundary detection can differ for
+files with multibyte text around the sample limit.
 
 ## Toolset scope refusals
 
