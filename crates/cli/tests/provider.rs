@@ -146,6 +146,226 @@ fn anthropic_messages_replays_parallel_tool_results_in_one_user_message() {
 }
 
 #[test]
+fn codex_responses_preserves_preamble_and_replays_function_output() {
+    use serde_json::json;
+
+    let home = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        for turn in 0..2 {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let (headers, request) = read_request(&socket);
+            assert_eq!(headers[0], "POST /v1/responses HTTP/1.1");
+            assert!(
+                headers
+                    .iter()
+                    .any(|header| header == "authorization: Bearer test-only-key")
+            );
+            assert_eq!(request["store"], false);
+            assert_eq!(request["tools"][0]["type"], "function");
+            assert_eq!(request["tools"][0]["name"], "fixture_echo");
+            if turn == 0 {
+                assert_eq!(
+                    request["input"],
+                    json!([{"type":"message","role":"user","content":"Hi"}])
+                );
+                assert_eq!(request["tools"][0]["strict"], false);
+                let body = json!({"status":"completed","output":[
+                    {"type":"message","role":"assistant","content":[{"type":"output_text","text":"Checking first."}]},
+                    {"type":"function_call","status":"completed","call_id":"call_first","name":"fixture_echo","arguments":r#"{"text":"Echo result"}"#}
+                ]}).to_string();
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            } else {
+                assert_eq!(
+                    request["input"][0],
+                    json!({"type":"message","role":"user","content":"Hi"})
+                );
+                assert_eq!(
+                    request["input"][1],
+                    json!({"type":"message","role":"assistant","content":"Checking first."})
+                );
+                assert_eq!(
+                    request["input"][2],
+                    json!({"type":"function_call","call_id":"call_first","name":"fixture_echo","arguments":r#"{"text":"Echo result"}"#})
+                );
+                assert_eq!(
+                    request["input"][3],
+                    json!({"type":"function_call_output","call_id":"call_first","output":"Echo result"})
+                );
+                let body = r#"{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done."}]}]}"#;
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        }
+    });
+    let output = Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .env("OPENAI_API_KEY", "ambient-key-must-not-win")
+        .env("HERMES_RESPONSES_API_KEY", "test-only-key")
+        .arg("--state-dir")
+        .arg(home.path())
+        .args([
+            "chat",
+            "-q",
+            "Hi",
+            "--model",
+            "test",
+            "--base-url",
+            &base,
+            "--api-mode",
+            "codex_responses",
+            "--fixture-tools",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    server.join().unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let committed: serde_json::Value =
+        serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+    assert_eq!(committed["response"], "Done.");
+}
+
+#[test]
+fn compatible_responses_endpoint_ignores_ambient_openai_key() {
+    let home = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let (headers, request) = read_request(&socket);
+        assert_eq!(headers[0], "POST /v1/responses HTTP/1.1");
+        assert!(
+            headers
+                .iter()
+                .all(|header| !header.to_ascii_lowercase().starts_with("authorization:"))
+        );
+        assert_eq!(request["input"][0]["content"], "Hi");
+        let body = r#"{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Hello"}]}]}"#;
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    });
+    let output = Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .env("OPENAI_API_KEY", "ambient-key-must-not-leak")
+        .env_remove("HERMES_RESPONSES_API_KEY")
+        .arg("--state-dir")
+        .arg(home.path())
+        .args([
+            "chat",
+            "-q",
+            "Hi",
+            "--model",
+            "test",
+            "--base-url",
+            &base,
+            "--api-mode",
+            "codex_responses",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"Hello\n");
+    server.join().unwrap();
+}
+
+#[test]
+fn incomplete_responses_with_complete_function_call_do_not_dispatch() {
+    use serde_json::json;
+
+    let home = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let (_, request) = read_request(&socket);
+        assert_eq!(request["store"], false);
+        let body = json!({"status":"incomplete","output":[
+            {"type":"function_call","status":"completed","call_id":"call_incomplete","name":"fixture_echo","arguments":r#"{"text":"must not run"}"#}
+        ]}).to_string();
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    });
+    let output = Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .env_remove("OPENAI_API_KEY")
+        .env("HERMES_RESPONSES_API_KEY", "test-only-key")
+        .arg("--state-dir")
+        .arg(home.path())
+        .args([
+            "chat",
+            "-q",
+            "Hi",
+            "--model",
+            "test",
+            "--base-url",
+            &base,
+            "--api-mode",
+            "codex_responses",
+            "--fixture-tools",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("completed response"));
+    assert!(output.stdout.is_empty());
+    server.join().unwrap();
+}
+
+#[test]
+fn failed_responses_do_not_echo_provider_error_body() {
+    let home = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let _ = read_request(&socket);
+        let body =
+            r#"{"status":"failed","error":{"message":"provider-secret-detail"},"output":[]}"#;
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    });
+    let output = Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .env("HERMES_RESPONSES_API_KEY", "test-only-key")
+        .arg("--state-dir")
+        .arg(home.path())
+        .args([
+            "chat",
+            "-q",
+            "Hi",
+            "--model",
+            "test",
+            "--base-url",
+            &base,
+            "--api-mode",
+            "codex_responses",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("completed response"), "{stderr}");
+    assert!(!stderr.contains("provider-secret-detail"), "{stderr}");
+    server.join().unwrap();
+}
+
+#[test]
 fn custom_provider_ignores_ambient_openai_key() {
     let home = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

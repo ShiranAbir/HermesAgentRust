@@ -25,7 +25,7 @@ use hermes_config::model::ModelConfig;
 use hermes_contracts::{SessionId, TurnEvent};
 use hermes_runtime::{Session, TurnInput, TurnLimits, run_turn};
 use hermes_sqlite::{SqliteApprovalGrants, SqliteSession};
-use model::{ChatModel, Completions, Messages};
+use model::{ChatModel, Completions, Messages, Responses};
 use profiles::Profiles;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -95,6 +95,8 @@ enum ApiMode {
     ChatCompletions,
     #[value(name = "anthropic_messages")]
     AnthropicMessages,
+    #[value(name = "codex_responses")]
+    CodexResponses,
 }
 
 impl ApiMode {
@@ -108,6 +110,7 @@ impl ApiMode {
             Some("anthropic_messages" | "anthropic" | "anthropic-messages" | "messages") => {
                 Ok(Self::AnthropicMessages)
             }
+            Some("codex_responses" | "responses") => Ok(Self::CodexResponses),
             _ => anyhow::bail!("unsupported profile model.api_mode"),
         }
     }
@@ -198,6 +201,12 @@ async fn main() -> Result<()> {
                             definitions,
                         )?),
                         ApiMode::AnthropicMessages => ChatModel::Messages(Messages::new(
+                            &base_url,
+                            model,
+                            stream,
+                            definitions,
+                        )?),
+                        ApiMode::CodexResponses => ChatModel::Responses(Responses::new(
                             &base_url,
                             model,
                             stream,

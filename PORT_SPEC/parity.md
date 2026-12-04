@@ -14,6 +14,7 @@ for every verified row.
 | Named profile selection and state isolation | `hermes_cli/main.py`, `hermes_cli/profiles.py` | Five differential selection cases, separate SQLite histories, linked-state denial | Fixture CLI evidence in [PR #3](https://github.com/tomer362/HermesAgentRust/pull/3) |
 | Config, profiles, authentication, import, session lifecycle | `hermes_cli/`, `hermes_state.py`, `persistence/` | Precedence, profile isolation, ID preservation, rollback, restart | Planned |
 | OpenAI-compatible text turns | `agent/chat_completion_nonstream.py`, `agent/turn_response_intake.py` | Loopback HTTP request and resume compared to Python | Scoped adapter |
+| Buffered generic Responses turns | `agent/transports/codex.py`, `agent/codex_responses_adapter.py` at `403e21026342e4fb5856fee10926213e10b9e678` | `provider::codex_responses_preserves_preamble_and_replays_function_output`; `tests/compare_codex_responses.py` compares input conversion, tool schemas, normalization, and replay against the pinned transport | Implemented in scratch; buffered generic route only |
 | Providers, routing, context, memory, delegation | `agent/`, `providers/`, `plugins/` | Request and event replay, retry limits, cancellation, context and budget boundaries | Planned |
 | Tools, approvals, execution backends | `tools/`, `approval/`, `terminal_backends/` | Catalog and result contracts, admission, capability scope, process cleanup | Planned |
 | Gateway, adapters, service APIs, ACP, scheduling | `gateway/`, `tui_gateway/`, `acp_adapter/`, `cron/` | Identity, auth, framing, replay, duplicate delivery, job claims, restart | Planned |
@@ -125,6 +126,36 @@ The Anthropic differential can launch through these settings with
 `--from-profile` and compares the resulting request to the pinned adapter.
 Implicit provider discovery, provider-defined endpoint defaults, managed
 configuration, environment interpolation, and model inference remain open.
+
+## Buffered generic OpenAI Responses
+
+`--api-mode codex_responses` sends buffered requests to `<base_url>/responses`
+with `store: false`, converted function schemas, and the generic Responses input
+items. `HERMES_RESPONSES_API_KEY` supplies bearer authentication to compatible
+endpoints. Ambient `OPENAI_API_KEY` is sent only to HTTPS hosts in OpenAI's
+official API host family. Text output, assistant
+text preceding a function-call batch, and ordered `function_call_output` replay
+are supported. This is a generic Responses endpoint slice; it does not implement
+Codex OAuth or Codex-specific connection/session headers.
+
+`provider::codex_responses_preserves_preamble_and_replays_function_output`
+checks the request path, tool schema, preamble, function call, replayed result,
+and final response against a loopback server. Additional integration cases
+verify key isolation, reject an incomplete response containing a complete
+function call, and keep provider error bodies out of surfaced errors. Buffered
+tool dispatch requires `status: completed`, completed function-call status when
+present, and valid JSON arguments. The pinned differential compares
+input conversion, schema conversion, normalization, and tool replay:
+
+```sh
+/path/to/hermes-upstream/.venv/bin/python tests/compare_codex_responses.py \
+  --upstream /path/to/hermes-upstream --rust-binary /path/to/hermes
+```
+
+Streaming, OAuth, reasoning controls and encrypted reasoning replay, request
+instruction assembly, endpoint-specific field quirks, usage, automatic routing,
+retries and fallback remain open. The Responses path rejects `--stream` instead
+of silently issuing a buffered request.
 
 ## OpenAI-compatible text turns
 
