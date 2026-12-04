@@ -1,7 +1,8 @@
 use std::io;
 
-use saphyr::{Scalar, ScalarStyle, Yaml, YamlLoader};
-use saphyr_parser::Parser;
+use saphyr::{Scalar, Yaml};
+
+use crate::yaml::{document_for, field, scalar};
 use serde::Serialize;
 
 const DEFAULT_TIMEOUT: u64 = 300;
@@ -36,22 +37,8 @@ pub struct ApprovalPolicy {
 
 impl ApprovalPolicy {
     pub fn parse(document: &str) -> io::Result<Self> {
-        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid profile YAML");
-        let mut loader = YamlLoader::<Yaml<'_>>::default();
-        // Python's YAML 1.1 loader distinguishes plain yes/off from quoted strings.
-        loader.early_parse(false);
-        Parser::new_from_str(document)
-            .load(&mut loader, true)
-            .map_err(|_| invalid())?;
-        if loader.error().is_some() {
-            return Err(invalid());
-        }
-        let documents = loader.into_documents();
-        let section = match documents.as_slice() {
-            [] => None,
-            [root] => field(root, "approvals"),
-            _ => return Err(invalid()),
-        };
+        let document = document_for(document)?;
+        let section = document.as_ref().and_then(|root| field(root, "approvals"));
         let mode = match section {
             Some(section) if !section.is_mapping() => match scalar(section) {
                 Some(Scalar::Null) => ApprovalMode::Smart,
@@ -83,26 +70,6 @@ impl ApprovalPolicy {
             unattended_mode: unattended(setting("unattended_mode")),
         })
     }
-}
-
-fn field<'doc, 'input>(node: &'doc Yaml<'input>, name: &str) -> Option<&'doc Yaml<'input>> {
-    node.as_mapping()?.iter().find_map(|(key, value)| {
-        matches!(scalar(key), Some(Scalar::String(key)) if key == name).then_some(value)
-    })
-}
-
-fn scalar<'a>(node: &'a Yaml<'_>) -> Option<Scalar<'a>> {
-    let Yaml::Representation(text, style, tag) = node else {
-        return None;
-    };
-    if *style == ScalarStyle::Plain && tag.is_none() {
-        match text.as_ref() {
-            "yes" | "Yes" | "YES" | "on" | "On" | "ON" => return Some(Scalar::Boolean(true)),
-            "no" | "No" | "NO" | "off" | "Off" | "OFF" => return Some(Scalar::Boolean(false)),
-            _ => {}
-        }
-    }
-    Scalar::parse_from_cow_and_metadata(text.as_ref().into(), *style, tag.as_ref())
 }
 
 fn unattended(value: Option<&Yaml<'_>>) -> UnattendedMode {

@@ -82,6 +82,7 @@ Track the port against Nous Research Hermes Agent at
   credential resolution, profile lifecycle, and snapshot import into a separate
   Rust store. Verify preserved IDs and relationships, rollback, stale state,
   and cutover with cron and outbound delivery initially inactive.
+  - [x] Resolve the CLI model and endpoint from selected-profile settings and explicit flags.
 - [ ] **Model providers and routing.** Inventory every bundled provider and
   port authentication, adapters, streaming, mixed text and tools, retry and
   fallback, limits, usage, and error behavior. Compare request and event traces.

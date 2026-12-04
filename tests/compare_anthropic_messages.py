@@ -33,6 +33,12 @@ import sys
 from types import SimpleNamespace
 from agent.transports.anthropic import AnthropicTransport
 model, tool_reply, text_reply = json.loads(sys.argv[1])
+if len(sys.argv) > 2:
+    from hermes_cli.config_model_section import _normalize_root_model_keys
+    from hermes_cli.runtime_provider import _parse_api_mode
+    config = _normalize_root_model_keys(json.loads(sys.argv[2]))["model"]
+    assert config["default"] == model
+    assert _parse_api_mode(config["api_mode"]) == "anthropic_messages"
 transport = AnthropicTransport()
 tools = [{"type": "function", "function": {
     "name": "fixture_echo", "description": "Return the supplied text unchanged.",
@@ -79,7 +85,7 @@ def stream_frames(reply):
     yield {"type": "message_stop"}
 
 
-def compare(upstream, binary, root, stream):
+def compare(upstream, binary, root, stream, from_profile):
     requests = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -108,16 +114,25 @@ def compare(upstream, binary, root, stream):
         thread = Thread(target=server.serve_forever)
         thread.start()
         try:
+            base_url = f"http://127.0.0.1:{server.server_port}/v1/"
+            state = root / "rust"
+            config = {"model": {"name": {"model": MODEL}, "api_base": base_url, "api_mode": "anthropic"}}
+            if from_profile:
+                state.mkdir()
+                (state / "config.yaml").write_text(json.dumps(config), encoding="utf-8")
+                selection = []
+            else:
+                selection = ["--model", MODEL, "--base-url", base_url, "--api-mode", "anthropic_messages"]
             env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT") if key in os.environ}
             env["ANTHROPIC_API_KEY"] = "test-only-key"
-            output = run(binary, "--state-dir", root / "rust", "chat", "-q", "Hi",
-                         "--model", MODEL, "--base-url", f"http://127.0.0.1:{server.server_port}/v1/",
-                         "--api-mode", "anthropic_messages", "--fixture-tools", "--json",
+            output = run(binary, "--state-dir", state, "chat", "-q", "Hi",
+                         *selection, "--fixture-tools", "--json",
                          *(["--stream"] if stream else []), env=env)
         finally:
             server.shutdown()
             thread.join()
     expected = json.loads(run(sys.executable, "-c", REFERENCE, json.dumps([MODEL, TOOL_REPLY, TEXT_REPLY]),
+                              *([json.dumps(config)] if from_profile else []),
                               cwd=upstream, env=reference_env(root)))
     if stream:
         for request in expected["requests"]:
@@ -131,12 +146,13 @@ def main():
     parser.add_argument("--upstream", required=True, type=Path)
     parser.add_argument("--rust-binary", required=True, type=Path)
     parser.add_argument("--stream", action="store_true")
+    parser.add_argument("--from-profile", action="store_true")
     args = parser.parse_args()
     upstream = args.upstream.resolve(strict=True)
     binary = args.rust_binary.resolve(strict=True)
     check_equal("upstream HEAD", run("git", "-C", upstream, "rev-parse", "HEAD"), UPSTREAM)
     with TemporaryDirectory(prefix="hermes-anthropic-parity-") as directory:
-        compare(upstream, binary, Path(directory).resolve(), args.stream)
+        compare(upstream, binary, Path(directory).resolve(), args.stream, args.from_profile)
     mode = "Streamed" if args.stream else "Buffered"
     print(f"{mode} Anthropic request, tool replay, and reply agree with pinned Python Hermes.")
 
