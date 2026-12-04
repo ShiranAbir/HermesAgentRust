@@ -602,3 +602,23 @@ through its iteration accounting, which can include control-flow iterations
 that do not map one-to-one to provider calls. On exhaustion Rust stops before
 the next model request and leaves already persisted user input, assistant tool
 intent, and tool results in session history.
+
+## Native gateway HTTP
+
+`hermes gateway` serves unauthenticated `GET /health` and `/v1/health`, plus
+Bearer-authenticated `GET /v1/models`. It requires a non-placeholder
+`API_SERVER_KEY` of at least 16 characters before binding, defaults to
+`127.0.0.1:8642`, and reads `API_SERVER_HOST`, `API_SERVER_PORT`,
+`API_SERVER_MODEL_NAME`, and the selected profile. The advertised model follows
+the pinned precedence: `API_SERVER_MODEL_NAME`, selected named profile, then
+`hermes-agent`. Ctrl+C requests Axum graceful shutdown.
+
+Gateway turn endpoints (`/v1/chat/completions`, `/v1/responses`, runs and
+sessions), `/p/<profile>/` multiplexing, configured platform/model routes, and
+the managed service lifecycle (restart, status, ownership, and cleanup) remain
+open. This initial listener serves health and model discovery only.
+
+The Anthropic differential can launch through these settings with
+`--from-profile` and compares the resulting request to the pinned adapter.
+Implicit provider discovery, provider-defined endpoint defaults, managed
+configuration, environment interpolation, and model inference remain open.
