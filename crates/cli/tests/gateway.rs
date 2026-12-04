@@ -211,49 +211,61 @@ async fn gateway_chat_completions_uses_profile_provider_and_commits_session() {
     let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let provider_addr = provider.local_addr().unwrap();
     let provider_task = tokio::spawn(async move {
-        let (mut stream, _) = provider.accept().await.unwrap();
-        let mut bytes = Vec::new();
-        let mut chunk = [0_u8; 4096];
-        let header_end;
-        loop {
-            let count = stream.read(&mut chunk).await.unwrap();
-            assert!(count > 0);
-            bytes.extend_from_slice(&chunk[..count]);
-            if let Some(index) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
-                header_end = index + 4;
-                break;
+        for (expected, answer) in [
+            (
+                json!([{"role":"user","content":"Say hello"}]),
+                "Hello from provider",
+            ),
+            (
+                json!([
+                    {"role":"user","content":"Say hello"},
+                    {"role":"assistant","content":"Hello from provider"},
+                    {"role":"user","content":"Follow up"}
+                ]),
+                "Follow-up answer",
+            ),
+        ] {
+            let (mut stream, _) = provider.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            let header_end;
+            loop {
+                let count = stream.read(&mut chunk).await.unwrap();
+                assert!(count > 0);
+                bytes.extend_from_slice(&chunk[..count]);
+                if let Some(index) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                    header_end = index + 4;
+                    break;
+                }
             }
+            let headers = String::from_utf8_lossy(&bytes[..header_end]).to_ascii_lowercase();
+            assert!(headers.starts_with("post /v1/chat/completions "));
+            assert!(headers.contains("authorization: bearer provider-secret"));
+            let length = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length: "))
+                .unwrap()
+                .trim()
+                .parse::<usize>()
+                .unwrap();
+            while bytes.len() < header_end + length {
+                let count = stream.read(&mut chunk).await.unwrap();
+                assert!(count > 0);
+                bytes.extend_from_slice(&chunk[..count]);
+            }
+            let request: Value =
+                serde_json::from_slice(&bytes[header_end..header_end + length]).unwrap();
+            assert_eq!(request["model"], "profile-model");
+            assert_eq!(request["messages"], expected);
+            assert_eq!(request["stream"], false);
+            assert!(request.get("tools").is_none());
+            let body = serde_json::json!({"choices":[{"message":{"role":"assistant","content":answer},"finish_reason":"stop"}]}).to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
         }
-        let headers = String::from_utf8_lossy(&bytes[..header_end]).to_ascii_lowercase();
-        assert!(headers.starts_with("post /v1/chat/completions "));
-        assert!(headers.contains("authorization: bearer provider-secret"));
-        let length = headers
-            .lines()
-            .find_map(|line| line.strip_prefix("content-length: "))
-            .unwrap()
-            .trim()
-            .parse::<usize>()
-            .unwrap();
-        while bytes.len() < header_end + length {
-            let count = stream.read(&mut chunk).await.unwrap();
-            assert!(count > 0);
-            bytes.extend_from_slice(&chunk[..count]);
-        }
-        let request: Value =
-            serde_json::from_slice(&bytes[header_end..header_end + length]).unwrap();
-        assert_eq!(request["model"], "profile-model");
-        assert_eq!(
-            request["messages"],
-            json!([{"role":"user","content":"Say hello"}])
-        );
-        assert_eq!(request["stream"], false);
-        assert!(request.get("tools").is_none());
-        let body = r#"{"choices":[{"message":{"role":"assistant","content":"Hello from provider"},"finish_reason":"stop"}]}"#;
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        stream.write_all(response.as_bytes()).await.unwrap();
     });
 
     let state = tempdir().unwrap();
@@ -291,12 +303,37 @@ async fn gateway_chat_completions_uses_profile_provider_and_commits_session() {
     let url = format!("{base}/v1/chat/completions");
     let unauthorized = client
         .post(&url)
+        .header("X-Hermes-Session-Id", "missing-session")
         .json(&json!({"messages":[{"role":"user","content":"Say hello"}]}))
         .send()
         .await
         .unwrap();
     assert_eq!(unauthorized.status(), reqwest::StatusCode::UNAUTHORIZED);
     assert!(!profile.join("sessions.sqlite3").exists());
+    let invalid_id = client
+        .post(&url)
+        .bearer_auth(KEY)
+        .header("X-Hermes-Session-Id", "../escape")
+        .json(&json!({"messages":[{"role":"user","content":"Say hello"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid_id.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert!(!profile.join("sessions.sqlite3").exists());
+    let unknown_id = client
+        .post(&url)
+        .bearer_auth(KEY)
+        .header("X-Hermes-Session-Id", "missing-session")
+        .json(&json!({"messages":[{"role":"user","content":"Say hello"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown_id.status(), reqwest::StatusCode::NOT_FOUND);
+    let empty_db = rusqlite::Connection::open(profile.join("sessions.sqlite3")).unwrap();
+    let empty_count: i64 = empty_db
+        .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(empty_count, 0);
     let streaming = client
         .post(&url)
         .bearer_auth(KEY)
@@ -313,7 +350,10 @@ async fn gateway_chat_completions_uses_profile_provider_and_commits_session() {
         streaming.json::<Value>().await.unwrap()["error"]["type"],
         "invalid_request_error"
     );
-    assert!(!profile.join("sessions.sqlite3").exists());
+    let after_stream_count: i64 = empty_db
+        .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(after_stream_count, 0);
     let response = client
         .post(&url)
         .bearer_auth(KEY)
@@ -325,6 +365,13 @@ async fn gateway_chat_completions_uses_profile_provider_and_commits_session() {
         .await
         .unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let session_id = response
+        .headers()
+        .get("X-Hermes-Session-Id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
     let body: Value = response.json().await.unwrap();
     assert_eq!(body["object"], "chat.completion");
     assert_eq!(body["model"], "attacker-selected-model");
@@ -332,12 +379,35 @@ async fn gateway_chat_completions_uses_profile_provider_and_commits_session() {
         body["choices"][0]["message"]["content"],
         "Hello from provider"
     );
+    let continued = client
+        .post(&url)
+        .bearer_auth(KEY)
+        .header("X-Hermes-Session-Id", &session_id)
+        .json(&json!({"messages":[{"role":"user","content":"Follow up"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(continued.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        continued
+            .headers()
+            .get("X-Hermes-Session-Id")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        session_id
+    );
+    let continued_body: Value = continued.json().await.unwrap();
+    assert_eq!(
+        continued_body["choices"][0]["message"]["content"],
+        "Follow-up answer"
+    );
     provider_task.await.unwrap();
     let database = rusqlite::Connection::open(profile.join("sessions.sqlite3")).unwrap();
     let messages = database
-        .prepare("SELECT payload FROM messages ORDER BY sequence")
+        .prepare("SELECT payload FROM messages WHERE session_id = ?1 ORDER BY sequence")
         .unwrap()
-        .query_map([], |row| row.get::<_, String>(0))
+        .query_map([&session_id], |row| row.get::<_, String>(0))
         .unwrap()
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
@@ -345,9 +415,11 @@ async fn gateway_chat_completions_uses_profile_provider_and_commits_session() {
         .iter()
         .map(|value| serde_json::from_str(value).unwrap())
         .collect();
-    assert_eq!(messages.len(), 2);
+    assert_eq!(messages.len(), 4);
     assert_eq!(messages[0]["content"], "Say hello");
     assert_eq!(messages[1]["content"], "Hello from provider");
+    assert_eq!(messages[2]["content"], "Follow up");
+    assert_eq!(messages[3]["content"], "Follow-up answer");
 }
 
 #[test]

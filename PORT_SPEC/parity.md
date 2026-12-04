@@ -623,14 +623,22 @@ cannot change the provider URL or enable tools and that streaming requests
 receive 400. The pinned Python handler comparison checks the authenticated
 response envelope and normalizes generated IDs and timestamps.
 
+Authenticated callers can continue a stored conversation within the selected
+profile through `X-Hermes-Session-Id`. The gateway validates the header,
+acquires the SQLite session lease, replays stored history, and echoes the
+session ID in the response. Unknown IDs return 404 before the provider call.
+The loopback test checks history replay and that invalid and unknown IDs
+produce no model request. The comparison checks response headers and a
+second turn against the pinned Python handler.
+
 ```sh
 /path/to/hermes-upstream/.venv/bin/python tests/compare_gateway_chat.py \
   --upstream /path/to/hermes-upstream --rust-binary /path/to/hermes
 ```
 
-Session continuation, streaming, tool execution, multi-message requests,
-`/v1/responses`, runs and sessions, profile multiplexing, and managed service
-lifecycle remain open.
+Implicit session ID derivation, streaming, tool execution, multi-message
+requests, `/v1/responses`, runs and sessions, profile multiplexing, and
+managed service lifecycle remain open.
 
 The Anthropic differential can launch through these settings with
 `--from-profile` and compares the resulting request to the pinned adapter.
