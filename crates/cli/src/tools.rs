@@ -176,6 +176,11 @@ impl ToolDispatcher for Tools {
     }
 
     async fn invoke(&self, call: &ToolCall, history: &[Message]) -> Result<String, AdapterError> {
+        if !matches!(call.name.as_str(), "read_file" | "search_files")
+            && let Some(Tool::ReadFile(workspace)) = self.selected("read_file")
+        {
+            workspace.reset_read_hits();
+        }
         match self.selected(&call.name) {
             Some(Tool::FixtureEcho) => echo_text(call).map(str::to_owned),
             Some(Tool::TodoList) => Ok(todo::invoke(&call.arguments, history)),

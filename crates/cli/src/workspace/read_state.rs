@@ -8,7 +8,18 @@ const MAX_PATHS: usize = 1_000;
 const MAX_RANGES: usize = 128;
 
 #[derive(Default)]
-pub(super) struct ReadState(VecDeque<(PathBuf, Coverage)>);
+pub(super) struct ReadState {
+    coverage: VecDeque<(PathBuf, Coverage)>,
+    pages: VecDeque<SeenPage>,
+}
+
+struct SeenPage {
+    path: PathBuf,
+    offset: i64,
+    limit: usize,
+    version: FileVersion,
+    hits: usize,
+}
 
 struct Coverage {
     version: FileVersion,
@@ -25,10 +36,10 @@ impl ReadState {
         total: usize,
     ) {
         let prior = self
-            .0
+            .coverage
             .iter()
             .position(|(candidate, _)| candidate == path)
-            .and_then(|index| self.0.remove(index));
+            .and_then(|index| self.coverage.remove(index));
         let (path, mut coverage) = match prior {
             Some((path, coverage)) if coverage.version == version => (path, coverage),
             _ => (
@@ -61,15 +72,63 @@ impl ReadState {
                 coverage.ranges = merged;
             }
         }
-        if self.0.len() == MAX_PATHS {
-            self.0.pop_front();
+        if self.coverage.len() == MAX_PATHS {
+            self.coverage.pop_front();
         }
-        self.0.push_back((path, coverage));
+        self.coverage.push_back((path, coverage));
     }
 
     pub(super) fn baseline(&self, path: &Path) -> Option<&FileVersion> {
-        self.0.iter().find_map(|(candidate, coverage)| {
+        self.coverage.iter().find_map(|(candidate, coverage)| {
             (path == candidate && coverage.complete).then_some(&coverage.version)
         })
+    }
+
+    pub(super) fn repeat(
+        &mut self,
+        path: &Path,
+        offset: i64,
+        limit: usize,
+        version: &FileVersion,
+    ) -> Option<usize> {
+        let prior = self.pages.iter_mut().find(|page| {
+            page.path == path
+                && page.offset == offset
+                && page.limit == limit
+                && &page.version == version
+        })?;
+        prior.hits = prior.hits.saturating_add(1);
+        Some(prior.hits)
+    }
+
+    pub(super) fn remember_page(
+        &mut self,
+        path: &Path,
+        offset: i64,
+        limit: usize,
+        version: FileVersion,
+    ) {
+        if let Some(index) = self
+            .pages
+            .iter()
+            .position(|page| page.path == path && page.offset == offset && page.limit == limit)
+        {
+            self.pages.remove(index);
+        } else if self.pages.len() == MAX_PATHS {
+            self.pages.pop_front();
+        }
+        self.pages.push_back(SeenPage {
+            path: path.to_owned(),
+            offset,
+            limit,
+            version,
+            hits: 0,
+        });
+    }
+
+    pub(super) fn reset_repeat_hits(&mut self) {
+        for page in &mut self.pages {
+            page.hits = 0;
+        }
     }
 }

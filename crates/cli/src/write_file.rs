@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::profiles;
-use crate::read_file::MAX_FILE_BYTES;
+use crate::read_file::{MAX_FILE_BYTES, UNCHANGED_MESSAGE};
 use crate::workspace::{Workspace, WorkspaceWrite};
 
 pub fn preflight(arguments: &Value) -> io::Result<()> {
@@ -25,13 +25,10 @@ pub fn preflight(arguments: &Value) -> io::Result<()> {
 }
 
 fn is_read_display(content: &str) -> bool {
-    const UNCHANGED: &str = concat!(
-        "File unchanged since last read. The content from ",
-        "the earlier read_file result in this conversation is ",
-        "still current — refer to that instead of re-reading."
-    );
     let content = content.trim();
-    if content.contains(UNCHANGED) && content.chars().count() <= 2 * UNCHANGED.chars().count() {
+    if content.contains(UNCHANGED_MESSAGE)
+        && content.chars().count() <= 2 * UNCHANGED_MESSAGE.chars().count()
+    {
         return true;
     }
 

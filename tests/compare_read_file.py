@@ -11,13 +11,15 @@ from compare_profile_selection import run
 from compare_scripted_turn import UPSTREAM, check_equal
 
 PYTHON_READ = """
+import concurrent.futures.thread
 import json
+from pathlib import Path
 import sys
 from tools.file_tools import read_file_tool, search_tool
 calls = json.loads(sys.argv[1])
 print(json.dumps([
     json.loads((search_tool if 'target' in call else read_file_tool)(
-        **call, task_id=f'file-parity-{index}'))
+        **call, task_id='dedup' if Path(call["path"]).name == "dedup.txt" else f'file-parity-{index}'))
     for index, call in enumerate(calls)
 ]))
 """
@@ -28,6 +30,7 @@ def compare(upstream, binary, root):
     project.mkdir()
     (project / "notes.txt").write_bytes("\ufeffalpha\r\n\r\nδ\nlast".encode())
     (project / "empty.txt").touch()
+    (project / "dedup.txt").write_bytes(b"first\nsecond\n")
     (project / "wide.txt").write_bytes(("x" * 2000 + "\n").encode() * 70)
     (project / "long.txt").write_bytes(("x" * 2600 + "\nsecond\n").encode())
     (project / "headers.txt").write_text(
@@ -110,6 +113,7 @@ def compare(upstream, binary, root):
         {"path": "search/matches.txt", "target": "content", "pattern": "match"},
         {"path": "search/matches.txt", "target": "content", "pattern": "indented|fourth", "context": 1},
         {"path": "search/matches.txt", "target": "content", "pattern": "indented|fourth", "context": 1, "offset": 1, "limit": 2},
+        *[{"path": "dedup.txt"} for _ in range(3)],
     ]
     calls = [
         {"id": str(index), "name": "search_files" if "target" in case else "read_file", "arguments": case}
@@ -135,6 +139,8 @@ def compare(upstream, binary, root):
     expected = json.loads(run(sys.executable, "-c", PYTHON_READ, json.dumps(reference), cwd=upstream, env=env))
     check_equal("result count", len(actual), len(expected))
     for case, result, baseline in zip(cases, actual, expected):
+        if baseline.get("dedup") or baseline.get("already_read"):
+            baseline["path"] = str(Path(baseline["path"]).relative_to(project))
         if case.get("target") == "content":
             baseline.pop("complete", None)
         for match in baseline.get("matches", []):

@@ -67,13 +67,13 @@ impl FileStamp {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-struct FileVersion {
+pub(crate) struct FileVersion {
     stamp: FileStamp,
     digest: [u8; 32],
 }
 
 impl FileSnapshot {
-    fn version(&self) -> Option<FileVersion> {
+    pub(crate) fn version(&self) -> Option<FileVersion> {
         let stamp = self.stamp.as_ref()?;
         Some(FileVersion {
             stamp: *stamp,
@@ -154,14 +154,34 @@ impl Workspace {
     pub fn record_read(
         &self,
         path: &Path,
-        snapshot: &FileSnapshot,
+        version: FileVersion,
         range: Range<usize>,
         total_lines: usize,
     ) {
-        if let Some(version) = snapshot.version()
-            && let Ok(mut reads) = self.reads.lock()
-        {
+        if let Ok(mut reads) = self.reads.lock() {
             reads.record(path, version, range, total_lines);
+        }
+    }
+
+    pub fn repeated_read(
+        &self,
+        path: &Path,
+        offset: i64,
+        limit: usize,
+        version: &FileVersion,
+    ) -> Option<usize> {
+        self.reads.lock().ok()?.repeat(path, offset, limit, version)
+    }
+
+    pub fn remember_read(&self, path: &Path, offset: i64, limit: usize, version: FileVersion) {
+        if let Ok(mut reads) = self.reads.lock() {
+            reads.remember_page(path, offset, limit, version);
+        }
+    }
+
+    pub fn reset_read_hits(&self) {
+        if let Ok(mut reads) = self.reads.lock() {
+            reads.reset_repeat_hits();
         }
     }
 
@@ -564,7 +584,7 @@ mod tests {
         let WorkspaceRead::File(snapshot) = workspace.read(target, 128).unwrap() else {
             panic!("expected a regular file");
         };
-        workspace.record_read(target, &snapshot, 0..1, 1);
+        workspace.record_read(target, snapshot.version().unwrap(), 0..1, 1);
 
         let modified = fs::metadata(&path).unwrap().modified().unwrap();
         fs::write(&path, "edited").unwrap();
@@ -602,7 +622,7 @@ mod tests {
                     let WorkspaceRead::File(snapshot) = workspace.read(target, 128).unwrap() else {
                         panic!("expected a regular file");
                     };
-                    workspace.record_read(target, &snapshot, 0..1, 1);
+                    workspace.record_read(target, snapshot.version().unwrap(), 0..1, 1);
                     synchronize.wait();
                     workspace.write_file(target, content, 128, &CancellationToken::new())
                 })

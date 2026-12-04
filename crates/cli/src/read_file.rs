@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use hermes_runtime::AdapterError;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::directory;
 use crate::redact::{KeyLine, PRIVATE_KEY_MARKER, PrivateKeyBlocks};
@@ -15,6 +15,11 @@ pub(crate) const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_LINES: usize = 2_000;
 const MAX_LINE_CHARS: usize = 2_000;
 const MAX_OUTPUT_CHARS: usize = 100_000;
+pub(crate) const UNCHANGED_MESSAGE: &str = concat!(
+    "File unchanged since last read. The content from ",
+    "the earlier read_file result in this conversation is ",
+    "still current — refer to that instead of re-reading."
+);
 
 #[derive(Default, Serialize)]
 struct Page {
@@ -49,6 +54,7 @@ pub fn path(arguments: &Value) -> std::io::Result<PathBuf> {
 
 pub async fn invoke(workspace: Arc<Workspace>, arguments: &Value) -> Result<String, AdapterError> {
     let path = path(arguments)?;
+    let raw_path = arguments["path"].as_str().unwrap_or_default().to_owned();
     let offset = arguments.get("offset").and_then(Value::as_i64).unwrap_or(1);
     let limit = arguments
         .get("limit")
@@ -58,10 +64,36 @@ pub async fn invoke(workspace: Arc<Workspace>, arguments: &Value) -> Result<Stri
     tokio::task::spawn_blocking(move || {
         let failure = match workspace.read(&path, MAX_FILE_BYTES) {
             Ok(WorkspaceRead::File(snapshot)) => {
+                let version = snapshot.version();
+                if let Some(version) = &version
+                    && let Some(hits) = workspace.repeated_read(&path, offset, limit, version)
+                {
+                    let result = if hits == 1 {
+                        json!({
+                            "status": "unchanged",
+                            "message": UNCHANGED_MESSAGE,
+                            "path": raw_path,
+                            "dedup": true,
+                            "content_returned": false,
+                        })
+                    } else {
+                        let calls = hits.saturating_add(1);
+                        json!({
+                            "error": format!("BLOCKED: You have called read_file on this exact region {calls} times and the file has NOT changed. STOP calling read_file for this path — the content from your earlier read_file result in this conversation is still current. Proceed with your task using the information you already have."),
+                            "path": raw_path,
+                            "already_read": calls,
+                            "guardrail_refusal": true,
+                        })
+                    };
+                    return Ok(result.to_string());
+                }
                 let page = render(&snapshot.bytes, offset, limit);
                 let output = serde_json::to_string(&page)?;
-                if let Some(coverage) = page.coverage {
-                    workspace.record_read(&path, &snapshot, coverage, page.total_lines);
+                if let Some(version) = version && page.error.is_none() {
+                    if let Some(coverage) = page.coverage {
+                        workspace.record_read(&path, version.clone(), coverage, page.total_lines);
+                    }
+                    workspace.remember_read(&path, offset, limit, version);
                 }
                 return Ok(output);
             }

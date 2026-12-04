@@ -305,6 +305,13 @@ scope, tool search, and hosted policy remain open.
 
 ## Workspace text reads
 
+Repeated reads of the same workspace path and requested page use a bounded
+process-local cache. A byte-version match returns the pinned unchanged payload
+once, followed by the repeated-read refusal. An intervening non-file tool
+resets the refusal counter. A changed file is read normally. The differential
+compares all three results with one pinned Python task. Compaction hooks and
+deduplication across equivalent page arguments remain open.
+
 `chat --toolset file --workspace PATH` exposes a native `read_file` tool for
 UTF-8 regular files up to 16 MiB and directory listings. The host opens a directory capability for the
 selected workspace and resolves relative components under that handle without
