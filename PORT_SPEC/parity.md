@@ -136,6 +136,20 @@ cargo build --locked -p hermes-cli
   --upstream /path/to/hermes-upstream --rust-binary target/debug/hermes
 ```
 
+## Buffered Anthropic Messages
+
+`chat --api-mode anthropic_messages --model MODEL --base-url URL` sends
+buffered Messages requests and accepts the `ANTHROPIC_API_KEY` environment
+variable. Explicit mode selection leaves prior Chat Completions invocations
+working. The client uses the pinned model output-token table, native tool
+schemas, and ordered tool-result blocks in the following user message.
+
+`tests/compare_anthropic_messages.py` compares two loopback requests, a
+parallel tool batch, and a multi-block text response against the pinned
+`AnthropicTransport`. The Rust fixture checks the request path and headers.
+Automatic endpoint selection, streaming, OAuth, thinking and mixed replies,
+live service validation, and usage reporting remain open.
+
 ## Native todo toolset
 
 Use `chat --toolset todo` to expose the pinned upstream's `todo_list` schema.

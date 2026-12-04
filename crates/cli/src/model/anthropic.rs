@@ -1,0 +1,256 @@
+use std::env;
+use std::io;
+
+use anyhow::{Context, Result, ensure};
+use hermes_contracts::{Message, ModelReply, ToolCall};
+use hermes_runtime::AdapterError;
+use reqwest::header::HeaderValue;
+use reqwest::{Client, Url};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::{model_endpoint, read_response};
+
+pub struct Messages {
+    client: Client,
+    endpoint: Url,
+    model: String,
+    key: Option<HeaderValue>,
+    tools: Vec<Value>,
+}
+
+impl Messages {
+    pub fn new(base_url: &str, model: String, stream: bool, tools: Vec<Value>) -> Result<Self> {
+        let (client, mut endpoint) = model_endpoint(base_url)?;
+        ensure!(!model.trim().is_empty(), "model name is empty");
+        ensure!(
+            !stream,
+            "Anthropic Messages currently supports buffered replies"
+        );
+        let includes_version = endpoint.path().trim_end_matches('/').ends_with("/v1");
+        let mut path = endpoint
+            .path_segments_mut()
+            .map_err(|()| anyhow::anyhow!("invalid model base path"))?;
+        path.pop_if_empty();
+        if !includes_version {
+            path.push("v1");
+        }
+        path.push("messages");
+        drop(path);
+        let key = env::var("ANTHROPIC_API_KEY")
+            .ok()
+            .filter(|key| !key.is_empty())
+            .map(|key| {
+                let mut header =
+                    HeaderValue::from_str(&key).context("invalid Anthropic API key")?;
+                header.set_sensitive(true);
+                Ok::<_, anyhow::Error>(header)
+            })
+            .transpose()?;
+        let tools = tools
+            .into_iter()
+            .map(|tool| {
+                let function = &tool["function"];
+                json!({
+                    "name": function["name"],
+                    "description": function["description"],
+                    "input_schema": function["parameters"],
+                })
+            })
+            .collect();
+        Ok(Self {
+            client,
+            endpoint,
+            model,
+            key,
+            tools,
+        })
+    }
+
+    pub async fn complete(&self, history: &[Message]) -> Result<ModelReply, AdapterError> {
+        let tools_enabled = !self.tools.is_empty();
+        let mut body = json!({
+            "model": self.model,
+            "messages": messages(history, tools_enabled)?,
+            "max_tokens": output_limit(&self.model),
+        });
+        if tools_enabled {
+            body["tools"] = json!(self.tools);
+            body["tool_choice"] = json!({"type": "auto"});
+        }
+        let mut request = self
+            .client
+            .post(self.endpoint.clone())
+            .header("anthropic-version", "2023-06-01")
+            .json(&body);
+        if let Some(key) = &self.key {
+            request = request.header("x-api-key", key);
+        }
+        let response = request.send().await.map_err(reqwest::Error::without_url)?;
+        if !response.status().is_success() {
+            return Err(
+                io::Error::other(format!("model HTTP status {}", response.status())).into(),
+            );
+        }
+        let bytes = read_response(response).await?;
+        let reply: Reply = serde_json::from_slice(&bytes)
+            .map_err(|_| io::Error::other("invalid model response"))?;
+        Ok(reply.into_reply(tools_enabled)?)
+    }
+}
+
+fn messages(history: &[Message], tools_enabled: bool) -> io::Result<Vec<Value>> {
+    let mut messages: Vec<Value> = Vec::new();
+    for message in history {
+        let (role, content) = match message {
+            Message::User { content } => ("user", json!(nonblank(content, "(empty message)"))),
+            Message::Assistant { content } => (
+                "assistant",
+                json!([text_block(nonblank(content, "(empty message)"))]),
+            ),
+            Message::AssistantToolCalls { calls } if tools_enabled => (
+                "assistant",
+                Value::Array(calls.iter().map(|call| json!({
+                    "type": "tool_use", "id": call.id, "name": call.name, "input": call.arguments,
+                })).collect()),
+            ),
+            Message::Tool { tool_call_id, content, .. } if tools_enabled => (
+                "user",
+                json!([{
+                    "type": "tool_result",
+                    "tool_use_id": tool_call_id,
+                    "content": if content.is_empty() { "(no output)" } else { content },
+                }]),
+            ),
+            _ => return Err(io::Error::other("enable a toolset to replay a tool session")),
+        };
+        if let Some(previous) = messages.last_mut()
+            && previous["role"] == role
+        {
+            let first = std::mem::take(&mut previous["content"]);
+            let mut blocks = content_blocks(first);
+            blocks.extend(content_blocks(content));
+            previous["content"] = Value::Array(blocks);
+        } else {
+            messages.push(json!({"role": role, "content": content}));
+        }
+    }
+    Ok(messages)
+}
+
+fn nonblank<'a>(value: &'a str, placeholder: &'a str) -> &'a str {
+    if value.trim().is_empty() {
+        placeholder
+    } else {
+        value
+    }
+}
+
+fn content_blocks(content: Value) -> Vec<Value> {
+    match content {
+        Value::Array(blocks) => blocks,
+        text => vec![text_block(text)],
+    }
+}
+
+fn text_block(text: impl Into<Value>) -> Value {
+    json!({"type": "text", "text": text.into()})
+}
+
+#[derive(Deserialize)]
+struct Reply {
+    role: String,
+    stop_reason: String,
+    content: Vec<Block>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Block {
+    Text {
+        text: String,
+    },
+    ToolUse {
+        id: String,
+        name: String,
+        input: Value,
+    },
+    #[serde(other)]
+    Unsupported,
+}
+
+impl Reply {
+    fn into_reply(self, tools_enabled: bool) -> io::Result<ModelReply> {
+        if self.role != "assistant" {
+            return Err(io::Error::other("invalid assistant message"));
+        }
+        let mut chunks = Vec::new();
+        let mut calls = Vec::new();
+        for block in self.content {
+            match block {
+                Block::Text { text } => chunks.push(text),
+                Block::ToolUse { id, name, input }
+                    if !id.trim().is_empty() && !name.trim().is_empty() && input.is_object() =>
+                {
+                    calls.push(ToolCall {
+                        id,
+                        name,
+                        arguments: input,
+                    });
+                }
+                _ => {
+                    return Err(io::Error::other(
+                        "model returned an unsupported content block",
+                    ));
+                }
+            }
+        }
+        match self.stop_reason.as_str() {
+            "tool_use"
+                if tools_enabled
+                    && !calls.is_empty()
+                    && chunks.iter().all(|text| text.trim().is_empty()) =>
+            {
+                Ok(ModelReply::ToolCalls { calls })
+            }
+            "end_turn" | "stop_sequence" if calls.is_empty() && !chunks.is_empty() => {
+                Ok(ModelReply::Text {
+                    chunks: vec![chunks.join("\n")],
+                })
+            }
+            _ => Err(io::Error::other(
+                "model did not return a completed supported reply",
+            )),
+        }
+    }
+}
+
+fn output_limit(model: &str) -> u32 {
+    const MODEL_LIMITS: &[(&str, u32)] = &[
+        ("claude-fable", 128_000),
+        ("claude-sonnet-5", 128_000),
+        ("claude-opus-4-8", 128_000),
+        ("claude-opus-4-7", 128_000),
+        ("claude-opus-4-6", 128_000),
+        ("claude-sonnet-4-6", 64_000),
+        ("claude-opus-4-5", 64_000),
+        ("claude-sonnet-4-5", 64_000),
+        ("claude-haiku-4-5", 64_000),
+        ("claude-opus-4", 32_000),
+        ("claude-sonnet-4", 64_000),
+        ("claude-3-7-sonnet", 128_000),
+        ("claude-3-5-sonnet", 8_192),
+        ("claude-3-5-haiku", 8_192),
+        ("claude-3-opus", 4_096),
+        ("claude-3-sonnet", 4_096),
+        ("claude-3-haiku", 4_096),
+        ("minimax", 131_072),
+        ("qwen3", 65_536),
+    ];
+    let model = model.to_ascii_lowercase().replace('.', "-");
+    MODEL_LIMITS
+        .iter()
+        .filter(|(name, _)| model.contains(name))
+        .max_by_key(|(name, _)| name.len())
+        .map_or(128_000, |(_, limit)| *limit)
+}

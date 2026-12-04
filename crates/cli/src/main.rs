@@ -18,13 +18,13 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use fixture::FixtureModel;
 use hermes_config::approval::ApprovalPolicy;
 use hermes_contracts::{SessionId, TurnEvent};
 use hermes_runtime::{Session, TurnInput, TurnLimits, run_turn};
 use hermes_sqlite::{SqliteApprovalGrants, SqliteSession};
-use model::{ChatModel, Completions};
+use model::{ChatModel, Completions, Messages};
 use profiles::Profiles;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -59,6 +59,8 @@ enum Action {
         model: Option<String>,
         #[arg(long, requires = "model")]
         base_url: Option<String>,
+        #[arg(long, value_enum, requires = "model")]
+        api_mode: Option<ApiMode>,
         #[arg(long, requires = "model")]
         stream: bool,
         #[arg(long, requires = "model")]
@@ -84,6 +86,14 @@ enum Action {
         #[command(subcommand)]
         action: ProfileAction,
     },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ApiMode {
+    #[value(name = "chat_completions")]
+    ChatCompletions,
+    #[value(name = "anthropic_messages")]
+    AnthropicMessages,
 }
 
 #[derive(Subcommand)]
@@ -121,6 +131,7 @@ async fn main() -> Result<()> {
             fixture,
             model,
             base_url,
+            api_mode,
             stream,
             fixture_tools,
             toolsets,
@@ -144,12 +155,25 @@ async fn main() -> Result<()> {
             );
             let mut model = match fixture {
                 Some(path) => ChatModel::Fixture(FixtureModel::open(&path)?),
-                None => ChatModel::Completions(Completions::new(
-                    &base_url.context("missing --base-url")?,
-                    model.context("missing --model")?,
-                    stream,
-                    tools.definitions()?,
-                )?),
+                None => {
+                    let base_url = base_url.context("missing --base-url")?;
+                    let model = model.context("missing --model")?;
+                    let definitions = tools.definitions()?;
+                    match api_mode.unwrap_or(ApiMode::ChatCompletions) {
+                        ApiMode::ChatCompletions => ChatModel::Completions(Completions::new(
+                            &base_url,
+                            model,
+                            stream,
+                            definitions,
+                        )?),
+                        ApiMode::AnthropicMessages => ChatModel::Messages(Messages::new(
+                            &base_url,
+                            model,
+                            stream,
+                            definitions,
+                        )?),
+                    }
+                }
             };
             let input = query.map_or(TurnInput::Retry, TurnInput::New);
             let is_resume = resume.is_some();
