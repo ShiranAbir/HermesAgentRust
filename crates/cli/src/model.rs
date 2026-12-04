@@ -16,8 +16,10 @@ use serde_json::{Value, json};
 use crate::fixture::FixtureModel;
 
 mod anthropic;
+mod responses;
 
 pub use anthropic::Messages;
+pub use responses::Responses;
 
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -25,6 +27,7 @@ pub enum ChatModel {
     Fixture(FixtureModel),
     Completions(Completions),
     Messages(Messages),
+    Responses(Responses),
 }
 
 pub struct Completions {
@@ -227,6 +230,7 @@ impl Model for ChatModel {
             Self::Fixture(model) => model.reply(messages, output).await,
             Self::Completions(model) => model.complete(messages, output).await,
             Self::Messages(model) => model.complete(messages, output).await,
+            Self::Responses(model) => model.complete(messages, output).await,
         }
     }
 }
