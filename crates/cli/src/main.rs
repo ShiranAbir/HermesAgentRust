@@ -24,7 +24,9 @@ use hermes_config::approval::ApprovalPolicy;
 use hermes_config::model::ModelConfig;
 use hermes_contracts::{SessionId, TurnEvent};
 use hermes_runtime::{Session, TurnInput, TurnLimits, run_turn};
-use hermes_sqlite::{SqliteApprovalGrants, SqliteSession, read_python_session};
+use hermes_sqlite::{
+    SqliteApprovalGrants, SqliteSession, import_python_sessions, read_python_session,
+};
 use model::{ChatModel, Completions, Messages, Responses};
 use profiles::Profiles;
 use reqwest::Url;
@@ -87,6 +89,13 @@ enum Action {
         source: PathBuf,
         #[arg(long)]
         session: SessionId,
+    },
+    /// Import several explicitly selected conversations atomically from a Python SQLite snapshot.
+    ImportSessions {
+        #[arg(long)]
+        source: PathBuf,
+        #[arg(long = "session", required = true)]
+        sessions: Vec<SessionId>,
     },
     /// Inspect approval settings or revoke permanent approvals for a Rust profile.
     Approvals {
@@ -370,6 +379,26 @@ async fn main() -> Result<()> {
                     "success": true,
                     "session_id": session,
                     "messages_imported": count,
+                }),
+            )?;
+            writeln!(stdout)?;
+        }
+        Action::ImportSessions { source, sessions } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            let imported = tokio::task::spawn_blocking(move || {
+                import_python_sessions(&source, &root, &sessions)
+            })
+            .await?
+            .map_err(anyhow::Error::from_boxed)
+            .context("import Python sessions atomically")?;
+            let mut stdout = io::stdout().lock();
+            serde_json::to_writer(
+                &mut stdout,
+                &serde_json::json!({
+                    "success": true,
+                    "sessions_imported": imported.into_iter().map(|(id, count)| {
+                        serde_json::json!({"session_id": id, "messages_imported": count})
+                    }).collect::<Vec<_>>(),
                 }),
             )?;
             writeln!(stdout)?;

@@ -11,6 +11,7 @@ import warnings
 
 UPSTREAM = "403e21026342e4fb5856fee10926213e10b9e678"
 SESSION = "20260103_040506_ab12cd"
+SECONDARY_SESSION = "20260104_040506_cd34ef"
 
 
 def run(binary, state, profile, *arguments):
@@ -51,6 +52,9 @@ def create_python_snapshot(snapshot, live_db, upstream):
             database.append_message(
                 SESSION, "tool", "lookup result", tool_call_id="call-a", tool_name="lookup"
             )
+            database.create_session(SECONDARY_SESSION, "cli")
+            database.append_message(SECONDARY_SESSION, "user", "second conversation")
+            database.append_message(SECONDARY_SESSION, "assistant", "second answer")
             database.create_session("unsupported-session", "cli")
             database.append_message("unsupported-session", "tool", "tool output")
             database.create_session("pending-session", "cli")
@@ -97,6 +101,10 @@ def create_python_snapshot(snapshot, live_db, upstream):
                     })
                 else:
                     raise AssertionError(f"unexpected reference role: {role!r}")
+            expected_secondary = [
+                {"role": row["role"], "content": row["content"]}
+                for row in database.get_messages(SECONDARY_SESSION)
+            ]
 
     # Make the operator input a standalone SQLite backup, not a live Hermes store.
     source_connection = sqlite3.connect(live_db)
@@ -120,7 +128,7 @@ def create_python_snapshot(snapshot, live_db, upstream):
     connection.close()
     if [role for role, _content in rows] != [row["role"] for row in reference_rows]:
         raise AssertionError("Python API and pinned SQLite message order disagree")
-    return expected
+    return expected, expected_secondary
 
 
 def input_directory_state(path):
@@ -151,7 +159,7 @@ def main():
     input_dir = workspace / "operator-snapshot"
     input_dir.mkdir()
     source = input_dir / "python-state.sqlite3"
-    expected = create_python_snapshot(source, live_db, upstream)
+    expected, expected_secondary = create_python_snapshot(source, live_db, upstream)
     original_source_state = input_directory_state(source)
     if original_source_state[0] != [source.name]:
         raise AssertionError("Python backup is not a standalone SQLite snapshot")
@@ -245,6 +253,77 @@ def main():
     if after_retry.returncode != 0 or json.loads(after_retry.stdout) != expected_after_retry:
         raise AssertionError("retry replayed tools or changed the imported batch")
 
+    rollback_profile = run(binary, state, "default", "profile", "create", "rollback-check")
+    if rollback_profile.returncode != 0:
+        raise AssertionError(f"rollback profile creation failed: {rollback_profile.stderr}")
+    rollback_db = state / "profiles" / "rollback-check" / "sessions.sqlite3"
+    connection = sqlite3.connect(rollback_db)
+    connection.executescript(
+        """
+        CREATE TABLE messages (
+            sequence INTEGER PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            payload TEXT NOT NULL
+        );
+        CREATE TABLE started_tools (
+            session_id TEXT PRIMARY KEY NOT NULL,
+            call_id TEXT NOT NULL
+        );
+        CREATE TRIGGER reject_second BEFORE INSERT ON messages
+        WHEN NEW.session_id = '20260104_040506_cd34ef'
+        BEGIN SELECT RAISE(ABORT, 'injected batch failure'); END;
+        """
+    )
+    connection.close()
+    failed_batch = run(
+        binary, state, "rollback-check", "import-sessions", "--source", source,
+        "--session", SESSION, "--session", SECONDARY_SESSION,
+    )
+    if failed_batch.returncode == 0 or "injected batch failure" not in failed_batch.stderr:
+        raise AssertionError("mid-batch failure was not reported")
+    connection = sqlite3.connect(rollback_db)
+    partial_batch = connection.execute(
+        "SELECT COUNT(*) FROM messages WHERE session_id IN (?, ?)",
+        (SESSION, SECONDARY_SESSION),
+    ).fetchone()[0]
+    connection.close()
+    if partial_batch != 0:
+        raise AssertionError("failed multi-session transaction left a partial import")
+
+    batch_profile = run(binary, state, "default", "profile", "create", "batch-check")
+    if batch_profile.returncode != 0:
+        raise AssertionError(f"batch profile creation failed: {batch_profile.stderr}")
+    batch_import = run(
+        binary, state, "batch-check", "import-sessions", "--source", source,
+        "--session", SESSION, "--session", SECONDARY_SESSION,
+    )
+    if batch_import.returncode != 0:
+        raise AssertionError(f"multi-session import failed: {batch_import.stderr}")
+    batch_result = json.loads(batch_import.stdout)
+    expected_batch_result = {
+        "success": True,
+        "sessions_imported": [
+            {"session_id": SESSION, "messages_imported": len(expected)},
+            {"session_id": SECONDARY_SESSION, "messages_imported": len(expected_secondary)},
+        ],
+    }
+    if batch_result != expected_batch_result:
+        raise AssertionError(f"unexpected multi-session import result: {batch_result!r}")
+    for session_id, transcript_expected in [
+        (SESSION, expected), (SECONDARY_SESSION, expected_secondary)
+    ]:
+        transcript = run(binary, state, "batch-check", "transcript", session_id)
+        if transcript.returncode != 0 or json.loads(transcript.stdout) != transcript_expected:
+            raise AssertionError(f"multi-session transcript mismatch for {session_id}")
+    # The first profile has not received the secondary session imported into batch-check.
+    imported_db = sqlite3.connect(state / "profiles" / "imported" / "sessions.sqlite3")
+    isolated_count = imported_db.execute(
+        "SELECT COUNT(*) FROM messages WHERE session_id = ?", (SECONDARY_SESSION,)
+    ).fetchone()[0]
+    imported_db.close()
+    if isolated_count != 0:
+        raise AssertionError("multi-session import crossed profile boundaries")
+
     unsupported = run(
         binary, state, "imported", "import-session", "--source", source,
         "--session", "unsupported-session",
@@ -283,7 +362,7 @@ def main():
         raise AssertionError("structured multimodal content was not clearly refused")
     if input_directory_state(source) != original_source_state:
         raise AssertionError("source snapshot directory entries or bytes changed during import")
-    print("Text and completed tool-batch import matches pinned Python SessionDB; IDs, arguments, preamble, result order, no-replay resume, forced rollback, duplicate and sidecar refusal, malformed/pending/orphan rejection, and unchanged source entries/bytes passed.")
+    print("Single and multi-session text/tool-batch imports match pinned Python SessionDB; exact IDs, arguments, preamble, result order, no-replay resume, atomic rollback, profile isolation, duplicate and sidecar refusal, malformed/pending/orphan rejection, and unchanged source entries/bytes passed.")
 
 
 if __name__ == "__main__":

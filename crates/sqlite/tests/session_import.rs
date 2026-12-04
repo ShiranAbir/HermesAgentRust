@@ -2,7 +2,7 @@ use std::str::FromStr;
 
 use hermes_contracts::{Message, SessionId};
 use hermes_runtime::Session;
-use hermes_sqlite::{SqliteSession, read_python_session};
+use hermes_sqlite::{SqliteSession, import_python_sessions, read_python_session};
 use rusqlite::{Connection, params};
 use tempfile::TempDir;
 
@@ -74,6 +74,22 @@ fn insert_python_row(
                 tool_calls,
                 tool_name
             ],
+        )
+        .unwrap();
+}
+
+fn add_snapshot_session(path: &std::path::Path, session_id: &str, row_id: i64, content: &str) {
+    let connection = Connection::open(path).unwrap();
+    connection
+        .execute(
+            "INSERT INTO sessions(id, started_at) VALUES (?1, 2.0)",
+            [session_id],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO messages(id, session_id, role, content) VALUES (?1, ?2, 'user', ?3)",
+            params![row_id, session_id, content],
         )
         .unwrap();
 }
@@ -322,4 +338,127 @@ fn structured_python_content_is_refused_as_non_text() {
             .to_string()
             .contains("structured content is outside this import slice")
     );
+}
+
+#[tokio::test]
+async fn imports_multiple_sessions_atomically_and_keeps_profiles_independent() {
+    let temp = TempDir::new().unwrap();
+    let source = temp.path().join("python-snapshot.sqlite3");
+    create_snapshot(&source, &[(10, "user", Some("first session"))]);
+    add_snapshot_session(&source, "20260104_040506_cd34ef", 20, "second session");
+    let ids = [
+        SessionId::from_str("20260103_040506_ab12cd").unwrap(),
+        SessionId::from_str("20260104_040506_cd34ef").unwrap(),
+    ];
+
+    for profile in ["profile-a", "profile-b"] {
+        let root = temp.path().join(profile);
+        let imported = import_python_sessions(&source, &root, &ids).unwrap();
+        assert_eq!(imported, vec![(ids[0].clone(), 1), (ids[1].clone(), 1)]);
+        for (id, expected) in ids.iter().zip(["first session", "second session"]) {
+            let session = SqliteSession::open(root.clone(), id.clone(), true)
+                .await
+                .unwrap();
+            assert_eq!(
+                session.load().await.unwrap(),
+                vec![Message::User {
+                    content: expected.to_owned()
+                }]
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn missing_or_duplicate_destination_session_leaves_batch_unimported() {
+    let temp = TempDir::new().unwrap();
+    let source = temp.path().join("python-snapshot.sqlite3");
+    create_snapshot(&source, &[(10, "user", Some("first session"))]);
+    add_snapshot_session(&source, "20260104_040506_cd34ef", 20, "second session");
+    let first = SessionId::from_str("20260103_040506_ab12cd").unwrap();
+    let second = SessionId::from_str("20260104_040506_cd34ef").unwrap();
+    let missing = SessionId::from_str("20260105_040506_ef56ab").unwrap();
+
+    let untouched = temp.path().join("untouched");
+    assert!(import_python_sessions(&source, &untouched, &[first.clone(), missing]).is_err());
+    assert!(!untouched.exists());
+
+    let destination_root = temp.path().join("collision");
+    let mut existing = SqliteSession::open(destination_root.clone(), second.clone(), false)
+        .await
+        .unwrap();
+    existing
+        .append(&[Message::User {
+            content: "keep existing".to_owned(),
+        }])
+        .await
+        .unwrap();
+    drop(existing);
+    let error =
+        import_python_sessions(&source, &destination_root, &[first.clone(), second.clone()])
+            .unwrap_err();
+    assert!(error.to_string().contains("session ID already exists"));
+    let connection = Connection::open(destination_root.join("sessions.sqlite3")).unwrap();
+    let first_count: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE session_id = ?1",
+            [first.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let second_count: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE session_id = ?1",
+            [second.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(first_count, 0);
+    assert_eq!(second_count, 1);
+}
+
+#[test]
+fn failed_batch_insert_rolls_back_every_selected_session() {
+    let temp = TempDir::new().unwrap();
+    let source = temp.path().join("python-snapshot.sqlite3");
+    create_snapshot(&source, &[(10, "user", Some("first session"))]);
+    add_snapshot_session(&source, "20260104_040506_cd34ef", 20, "second session");
+    let first = SessionId::from_str("20260103_040506_ab12cd").unwrap();
+    let second = SessionId::from_str("20260104_040506_cd34ef").unwrap();
+    let destination_root = temp.path().join("rollback");
+    std::fs::create_dir_all(&destination_root).unwrap();
+    let connection = Connection::open(destination_root.join("sessions.sqlite3")).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TABLE messages (
+                sequence INTEGER PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                payload TEXT NOT NULL
+             );
+             CREATE TABLE started_tools (
+                session_id TEXT PRIMARY KEY NOT NULL,
+                call_id TEXT NOT NULL
+             );
+             CREATE TRIGGER reject_second BEFORE INSERT ON messages
+             WHEN NEW.session_id = '20260104_040506_cd34ef'
+             BEGIN SELECT RAISE(ABORT, 'injected batch failure'); END;",
+        )
+        .unwrap();
+    drop(connection);
+
+    let error =
+        import_python_sessions(&source, &destination_root, &[first.clone(), second.clone()])
+            .unwrap_err();
+    assert!(error.to_string().contains("injected batch failure"));
+    let connection = Connection::open(destination_root.join("sessions.sqlite3")).unwrap();
+    for id in [&first, &second] {
+        let count: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE session_id = ?1",
+                [id.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+    }
 }

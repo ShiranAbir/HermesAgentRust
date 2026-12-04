@@ -109,8 +109,14 @@ pinned differential verifies that out-of-order completed results survive
 import and resume without replay. Malformed, orphaned, duplicate, and
 incomplete tool batches are refused before destination writes.
 
+`import-sessions --source SNAPSHOT --session ID --session ID` reads the
+selected sessions through one immutable SQLite transaction. It acquires
+destination leases in a consistent order and commits every session in a
+single transaction. The differential verifies rollback on a mid-batch
+failure, duplicate refusal, exact IDs, and selected-profile isolation.
+
 Timestamps, reasoning, structured content, sidecar-backed databases, session
-metadata, lineage, multiple sessions, and profile migration remain open.
+metadata, lineage, and profile migration remain open.
 
 ## Named profile selection
 
