@@ -44,7 +44,7 @@ def load_pinned_normalizer(upstream: Path):
     return normalize_usage
 
 
-def serve_once(listener: socket.socket, provider: str, usage: dict) -> None:
+def serve_once(listener: socket.socket, provider: str, usage: dict, streaming: bool) -> None:
     conn, _ = listener.accept()
     with conn:
         conn.settimeout(5)
@@ -61,6 +61,38 @@ def serve_once(listener: socket.socket, provider: str, usage: dict) -> None:
                 length = int(line.split(b":", 1)[1])
         while len(body) < length:
             body += conn.recv(4096)
+        if streaming:
+            if provider == "chat_completions":
+                frames = [
+                    {"choices": [{"index": 0, "delta": {"content": "Hello"}, "finish_reason": None}]},
+                    {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+                    {"choices": [], "usage": usage},
+                    "[DONE]",
+                ]
+            elif provider == "anthropic_messages":
+                start_usage = {key: value for key, value in usage.items() if key != "output_tokens"}
+                delta_usage = {"output_tokens": usage.get("output_tokens", 0)}
+                frames = [
+                    {"type": "message_start", "message": {"role": "assistant", "usage": start_usage}},
+                    {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "Hello"}},
+                    {"type": "content_block_stop", "index": 0},
+                    {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": delta_usage},
+                    {"type": "message_stop"},
+                ]
+            else:
+                frames = [
+                    {"type": "response.output_text.delta", "delta": "Hello"},
+                    {"type": "response.completed", "response": {
+                        "status": "completed",
+                        "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Hello"}]}],
+                        "usage": usage,
+                    }},
+                ]
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
+            for frame in frames:
+                payload = "[DONE]" if frame == "[DONE]" else json.dumps(frame)
+                conn.sendall(f"data: {payload}\n\n".encode())
+            return
         if provider == "chat_completions":
             response = {
                 "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "Hello"}}],
@@ -85,7 +117,7 @@ def serve_once(listener: socket.socket, provider: str, usage: dict) -> None:
         )
 
 
-def check_case(binary: Path, normalize_usage, provider: str, usage: dict, api_mode: str | None = None):
+def check_case(binary: Path, normalize_usage, provider: str, usage: dict, api_mode: str | None = None, streaming: bool = False):
     mode = api_mode or provider
     expected = normalize_usage(usage, api_mode=mode)
     listener = socket.socket()
@@ -93,7 +125,7 @@ def check_case(binary: Path, normalize_usage, provider: str, usage: dict, api_mo
     listener.bind(("127.0.0.1", 0))
     listener.listen(1)
     base_url = f"http://127.0.0.1:{listener.getsockname()[1]}/v1"
-    server = threading.Thread(target=serve_once, args=(listener, provider, usage), daemon=True)
+    server = threading.Thread(target=serve_once, args=(listener, provider, usage, streaming), daemon=True)
     server.start()
     with tempfile.TemporaryDirectory(prefix="hermes-usage-diff-") as state_dir:
         credential = {
@@ -107,6 +139,8 @@ def check_case(binary: Path, normalize_usage, provider: str, usage: dict, api_mo
             str(binary), "--state-dir", state_dir, "chat", "-q", "Hi", "--model", "test",
             "--base-url", base_url, "--api-mode", provider, "--json",
         ]
+        if streaming:
+            command.append("--stream")
         result = subprocess.run(command, env=env, text=True, capture_output=True, timeout=20)
     listener.close()
     server.join(timeout=5)
@@ -123,7 +157,7 @@ def check_case(binary: Path, normalize_usage, provider: str, usage: dict, api_mo
     got = {key: actual[key] for key in want}
     if got != want:
         raise AssertionError(f"{provider} {usage!r}: Rust {got!r} != pinned Python {want!r}")
-    print(f"{provider}: {usage!r} -> {got!r}")
+    print(f"{provider} ({'stream' if streaming else 'buffered'}): {usage!r} -> {got!r}")
 
 
 def main() -> None:
@@ -147,6 +181,21 @@ def main() -> None:
     check_case(
         args.rust_binary, normalize_usage, "chat_completions",
         {"prompt_tokens": -3, "completion_tokens": "not-a-number", "prompt_tokens_details": {"cached_tokens": -1}},
+    )
+    check_case(
+        args.rust_binary, normalize_usage, "chat_completions",
+        {"prompt_tokens": "100", "completion_tokens": 5.9, "prompt_tokens_details": {"cached_tokens": "20"}},
+        streaming=True,
+    )
+    check_case(
+        args.rust_binary, normalize_usage, "anthropic_messages",
+        {"input_tokens": "80", "output_tokens": 5.9, "cache_read_input_tokens": "20"},
+        streaming=True,
+    )
+    check_case(
+        args.rust_binary, normalize_usage, "codex_responses",
+        {"input_tokens": "100", "output_tokens": 5.9, "input_tokens_details": {"cached_tokens": "20"}},
+        streaming=True,
     )
 
 
