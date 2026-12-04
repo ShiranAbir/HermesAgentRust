@@ -36,9 +36,18 @@ impl Messages {
         }
         path.push("messages");
         drop(path);
-        let key = env::var("ANTHROPIC_API_KEY")
+        // The standard Anthropic key is an ambient credential. Only send it to the
+        // official API origin; custom Anthropic-compatible endpoints must opt in via
+        // the Hermes-specific key so an arbitrary base URL cannot receive it.
+        let key = env::var("HERMES_ANTHROPIC_MESSAGES_API_KEY")
             .ok()
             .filter(|key| !key.is_empty())
+            .or_else(|| {
+                is_official_api_endpoint(&endpoint)
+                    .then(|| env::var("ANTHROPIC_API_KEY").ok())
+                    .flatten()
+                    .filter(|key| !key.is_empty())
+            })
             .map(|key| {
                 let mut header =
                     HeaderValue::from_str(&key).context("invalid Anthropic API key")?;
@@ -107,6 +116,12 @@ impl Messages {
             .map_err(|_| io::Error::other("invalid model response"))?;
         Ok(reply.into_reply(tools_enabled)?)
     }
+}
+
+fn is_official_api_endpoint(endpoint: &Url) -> bool {
+    endpoint.scheme() == "https"
+        && endpoint.host_str() == Some("api.anthropic.com")
+        && endpoint.port_or_known_default() == Some(443)
 }
 
 fn messages(history: &[Message], tools_enabled: bool) -> io::Result<Vec<Value>> {
@@ -273,4 +288,32 @@ fn output_limit(model: &str) -> u32 {
         .filter(|(name, _)| model.contains(name))
         .max_by_key(|(name, _)| name.len())
         .map_or(128_000, |(_, limit)| *limit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_official_api_endpoint;
+    use reqwest::Url;
+
+    #[test]
+    fn ambient_anthropic_key_is_scoped_to_the_official_https_origin() {
+        for url in [
+            "https://api.anthropic.com",
+            "https://api.anthropic.com:443/v1",
+        ] {
+            assert!(is_official_api_endpoint(&Url::parse(url).unwrap()), "{url}");
+        }
+        for url in [
+            "http://api.anthropic.com",
+            "https://api.anthropic.com:8443",
+            "https://sub.api.anthropic.com",
+            "https://api.anthropic.com.attacker.test",
+            "https://gateway.test/api.anthropic.com",
+        ] {
+            assert!(
+                !is_official_api_endpoint(&Url::parse(url).unwrap()),
+                "{url}"
+            );
+        }
+    }
 }

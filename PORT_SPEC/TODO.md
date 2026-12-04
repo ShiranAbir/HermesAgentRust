@@ -90,6 +90,8 @@ Track the port against Nous Research Hermes Agent at
   - [x] Send buffered Anthropic Messages requests and replay parallel tools.
   - [x] Persist and replay assistant text that accompanies a tool batch.
   - [x] Receive Anthropic text and fragmented tool arguments over SSE.
+  - [x] Scope ambient Anthropic API keys to the official HTTPS API host and
+    use an explicit Hermes key for custom endpoints.
   - [x] Add buffered generic OpenAI Responses requests, assistant text before function calls, and function-output replay.
   - [x] Stream generic OpenAI Responses text and replay completed function calls after a successful terminal event.
   - [ ] Port Codex OAuth, endpoint routing quirks, reasoning and encrypted-item replay, cache and reasoning controls, and full request policy.

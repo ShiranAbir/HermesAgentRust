@@ -115,7 +115,8 @@ fn anthropic_messages_replays_parallel_tool_results_in_one_user_message() {
         }
     });
     let output = Command::new(env!("CARGO_BIN_EXE_hermes"))
-        .env("ANTHROPIC_API_KEY", "test-only-key")
+        .env("HERMES_ANTHROPIC_MESSAGES_API_KEY", "test-only-key")
+        .env_remove("ANTHROPIC_API_KEY")
         .arg("--state-dir")
         .arg(home.path())
         .args([
@@ -666,6 +667,54 @@ fn streamed_codex_responses_never_dispatches_before_success_terminal() {
             "a pending tool call was dispatched"
         );
     }
+}
+
+#[test]
+fn anthropic_messages_withholds_ambient_key_from_custom_endpoint() {
+    let home = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let (headers, request) = read_request(&socket);
+        assert_eq!(headers[0], "POST /v1/messages HTTP/1.1");
+        assert!(
+            headers
+                .iter()
+                .all(|header| { !header.to_ascii_lowercase().starts_with("x-api-key:") })
+        );
+        assert_eq!(request["messages"][0]["content"], "Hi");
+        let body = r#"{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Hello"}]}"#;
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    });
+    let output = Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .env("ANTHROPIC_API_KEY", "ambient-unrelated-test-key")
+        .env_remove("HERMES_ANTHROPIC_MESSAGES_API_KEY")
+        .arg("--state-dir")
+        .arg(home.path())
+        .args([
+            "chat",
+            "-q",
+            "Hi",
+            "--model",
+            "claude-3-5-haiku-20241022",
+            "--base-url",
+            &base,
+            "--api-mode",
+            "anthropic_messages",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"Hello\n");
+    server.join().unwrap();
 }
 
 #[test]
