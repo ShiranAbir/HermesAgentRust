@@ -1,4 +1,5 @@
 use std::env;
+use std::fmt;
 use std::future::Future;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -17,7 +18,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use hermes_config::model::ModelConfig;
 use hermes_runtime::{TurnInput, TurnLimits, run_turn};
-use hermes_sqlite::SqliteSession;
+use hermes_sqlite::{SessionNotFound, SqliteSession};
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
@@ -30,6 +31,17 @@ const VERSION: &str = match option_env!("HERMES_VERSION") {
     Some(version) => version,
     None => "unknown",
 };
+
+#[derive(Debug)]
+struct RequestedSessionNotFound;
+
+impl fmt::Display for RequestedSessionNotFound {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("requested gateway session was not found")
+    }
+}
+
+impl std::error::Error for RequestedSessionNotFound {}
 
 #[derive(Clone)]
 struct GatewayState {
@@ -137,6 +149,12 @@ async fn chat_completions(
     if !authorized(&headers, &state.api_key) {
         return auth_error();
     }
+    let session_id = match session_id_header(&headers) {
+        Ok(session_id) => session_id,
+        Err(message) => {
+            return api_error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
+        }
+    };
     let request = match payload {
         Ok(Json(request)) => request,
         Err(_) => {
@@ -179,19 +197,69 @@ async fn chat_completions(
             "invalid_request_error",
         );
     };
-    match run_gateway_turn(&state.profile_root, content.to_owned()).await {
-        Ok((session_id, answer)) => Json(json!({
+    match run_gateway_turn(&state.profile_root, content.to_owned(), session_id).await {
+        Ok((session_id, answer)) => {
+            let mut response = Json(json!({
             "id": format!("chatcmpl-{session_id}"),
             "object": "chat.completion",
             "created": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
             "model": request.model.as_deref().map(str::trim).filter(|model| !model.is_empty()).unwrap_or(state.model_name.as_ref()),
             "choices": [{"index": 0, "message": {"role": "assistant", "content": answer}, "finish_reason": "stop"}],
-        })).into_response(),
-        Err(_) => api_error(StatusCode::BAD_GATEWAY, "The configured model request failed", "model_error"),
+            })).into_response();
+            if let Ok(value) = HeaderValue::from_str(&session_id) {
+                response.headers_mut().insert("X-Hermes-Session-Id", value);
+            }
+            response
+        }
+        Err(error) if error.is::<RequestedSessionNotFound>() => api_error(
+            StatusCode::NOT_FOUND,
+            "Session was not found",
+            "invalid_request_error",
+        ),
+        Err(_) => api_error(
+            StatusCode::BAD_GATEWAY,
+            "The configured model request failed",
+            "model_error",
+        ),
     }
 }
 
-async fn run_gateway_turn(profile_root: &Path, content: String) -> Result<(String, String)> {
+fn session_id_header(
+    headers: &HeaderMap,
+) -> Result<Option<hermes_contracts::SessionId>, &'static str> {
+    let Some(value) = headers.get("X-Hermes-Session-Id") else {
+        return Ok(None);
+    };
+    let value = value.to_str().map_err(|_| "Invalid session ID")?.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let bytes = value.as_bytes();
+    let drive_prefix = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    if value.chars().count() > 256
+        || bytes.iter().any(|byte| byte.is_ascii_control())
+        || value.contains("..")
+        || value.contains(['/', '\\'])
+        || drive_prefix
+    {
+        return Err(if value.chars().count() > 256 {
+            "Session ID too long"
+        } else {
+            "Invalid session ID"
+        });
+    }
+    value
+        .to_owned()
+        .parse::<hermes_contracts::SessionId>()
+        .map(Some)
+        .map_err(|_| "Invalid session ID")
+}
+
+async fn run_gateway_turn(
+    profile_root: &Path,
+    content: String,
+    requested_session: Option<hermes_contracts::SessionId>,
+) -> Result<(String, String)> {
     let config = ModelConfig::parse(&profiles::read_config(profile_root)?)
         .context("read selected profile model settings")?;
     let base_url = config
@@ -203,6 +271,17 @@ async fn run_gateway_turn(profile_root: &Path, content: String) -> Result<(Strin
     let tools = Tools::new(false, &[], None, profile_root);
     let definitions = tools.definitions()?;
     let mode = ApiMode::resolve(None, config.api_mode.as_deref(), &base_url)?;
+    let is_resume = requested_session.is_some();
+    let id = requested_session.unwrap_or_else(hermes_contracts::SessionId::new_interactive);
+    let mut session = match SqliteSession::open(profile_root.to_path_buf(), id, is_resume).await {
+        Ok(session) => session,
+        Err(error) if is_resume && error.as_ref().downcast_ref::<SessionNotFound>().is_some() => {
+            return Err(anyhow::Error::new(RequestedSessionNotFound));
+        }
+        Err(error) => {
+            return Err(anyhow::Error::from_boxed(error).context("open gateway session"));
+        }
+    };
     let mut model = match mode {
         ApiMode::ChatCompletions => {
             ChatModel::Completions(Completions::new(&base_url, model_name, false, definitions)?)
@@ -214,11 +293,6 @@ async fn run_gateway_turn(profile_root: &Path, content: String) -> Result<(Strin
             ChatModel::Responses(Responses::new(&base_url, model_name, false, definitions)?)
         }
     };
-    let id = hermes_contracts::SessionId::new_interactive();
-    let mut session = SqliteSession::open(profile_root.to_path_buf(), id, false)
-        .await
-        .map_err(anyhow::Error::from_boxed)
-        .context("open gateway session")?;
     let (sender, mut receiver) = mpsc::channel(16);
     let turn = run_turn(
         &mut session,

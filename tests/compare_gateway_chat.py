@@ -1,4 +1,4 @@
-"""Compare the initial Rust chat-completions route with the pinned Python handler."""
+"""Compare initial Rust chat completions and session headers with pinned Python."""
 
 import argparse
 import json
@@ -49,10 +49,14 @@ async def run_agent(self, **kwargs):
 async def run_idempotent(self, request, body, compute, **kwargs):
     return await compute(), None
 
+async def no_session_store(self):
+    return None
+
 adapter._implicit_chat_session = MethodType(implicit, adapter)
 adapter._select_request_route = MethodType(select_route, adapter)
 adapter._run_agent = MethodType(run_agent, adapter)
 adapter._run_idempotent = MethodType(run_idempotent, adapter)
+adapter._ensure_store_async = MethodType(no_session_store, adapter)
 app = web.Application()
 app.router.add_post("/v1/chat/completions", adapter._handle_chat_completions)
 
@@ -64,7 +68,13 @@ async def main():
         authorized = await client.post("/v1/chat/completions", json=body,
                                        headers={"Authorization": f"Bearer {key}"})
         result = [authorized.status, await authorized.json()]
-    print(json.dumps({"unauthorized": denied, "authorized": result}))
+        continued = await client.post("/v1/chat/completions",
+            json={"model": model, "messages": [{"role": "user", "content": "Follow up"}]},
+            headers={"Authorization": f"Bearer {key}", "X-Hermes-Session-Id": "python-session-id"})
+        continued_result = [continued.status, await continued.json(),
+                            continued.headers.get("X-Hermes-Session-Id")]
+    print(json.dumps({"unauthorized": denied, "authorized": result,
+                      "continued": continued_result}))
 
 asyncio.run(main())
 """
@@ -89,22 +99,24 @@ class ProviderHandler(BaseHTTPRequestHandler):
         pass
 
 
-def request(base, token=None):
-    payload = json.dumps({"model": MODEL, "messages": [{"role": "user", "content": PROMPT}]}).encode()
+def request(base, token=None, *, session_id=None, prompt=PROMPT):
+    payload = json.dumps({"model": MODEL, "messages": [{"role": "user", "content": prompt}]}).encode()
     headers = {"Content-Type": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
+    if session_id:
+        headers["X-Hermes-Session-Id"] = session_id
     req = Request(base + "/v1/chat/completions", data=payload, headers=headers)
     try:
         response = urlopen(req, timeout=10)
     except HTTPError as error:
         response = error
     with response:
-        return response.status, json.loads(response.read())
+        return response.status, json.loads(response.read()), response.headers.get("X-Hermes-Session-Id")
 
 
 def normalize(result):
-    status, body = result
+    status, body = result[:2]
     if status != 200:
         return status, body
     choice = body["choices"][0]
@@ -137,10 +149,11 @@ def rust_gateway(binary, root, provider):
         base = line.strip().removeprefix("Gateway API listening at ")
         denied = request(base)
         result = request(base, KEY)
+        continued = request(base, KEY, session_id=result[2], prompt="Follow up")
         process.send_signal(signal.SIGINT)
         if process.wait(timeout=5) != 0:
             raise AssertionError("Rust gateway did not shut down cleanly")
-        return {"unauthorized": denied, "authorized": result}
+        return {"unauthorized": denied, "authorized": result, "continued": continued}
     finally:
         if process.poll() is None:
             process.kill()
@@ -157,18 +170,29 @@ def compare(upstream, binary, root):
             [sys.executable, "-c", REFERENCE, json.dumps([KEY, PROFILE, MODEL, PROMPT])],
             cwd=upstream, env=env, text=True, timeout=30,
         ))
-        expected = {name: (result[0], result[1]) for name, result in expected.items()}
+        expected = {name: (result[0], result[1]) if name != "continued" else
+                    (result[0], result[1], result[2]) for name, result in expected.items()}
         actual = rust_gateway(binary, root, provider)
-        check_equal("unauthorized chat completion", actual["unauthorized"], expected["unauthorized"])
-        check_equal("compatible chat completion response", normalize(actual["authorized"]),
+        check_equal("unauthorized chat completion", actual["unauthorized"][:2], expected["unauthorized"])
+        check_equal("compatible chat completion response", normalize(actual["authorized"][:2]),
                     normalize(expected["authorized"]))
+        check_equal("session header is returned and echoed on continuation",
+                    (actual["authorized"][2] == actual["continued"][2],
+                     expected["continued"][2] == "python-session-id"), (True, True))
+        check_equal("continued chat completion response", normalize(actual["continued"][:2]),
+                    normalize(expected["continued"]))
         calls = ProviderHandler.requests
-        check_equal("provider receives one configured-model request", len(calls), 1)
+        check_equal("provider receives two configured-model requests", len(calls), 2)
         check_equal("configured provider path", calls[0]["path"], "/v1/chat/completions")
         check_equal("configured provider auth", calls[0]["authorization"], "Bearer synthetic-provider-key")
-        check_equal("request body uses profile model and plain user text", calls[0]["body"], {
+        check_equal("first request body uses profile model and plain user text", calls[0]["body"], {
             "model": MODEL, "messages": [{"role": "user", "content": PROMPT}], "stream": False,
         })
+        check_equal("continued request replays durable history", calls[1]["body"]["messages"], [
+            {"role": "user", "content": PROMPT},
+            {"role": "assistant", "content": ANSWER},
+            {"role": "user", "content": "Follow up"},
+        ])
     finally:
         provider.shutdown()
         provider.server_close()
@@ -187,7 +211,7 @@ def main():
     ).strip(), UPSTREAM)
     with TemporaryDirectory(prefix="hermes-gateway-chat-") as directory:
         compare(upstream, binary, Path(directory))
-    print("Authenticated Rust chat-completions response shape agrees with the pinned Python handler.")
+    print("Authenticated chat-completions response and session-header behavior agree with pinned Python.")
 
 
 if __name__ == "__main__":

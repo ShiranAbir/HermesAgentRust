@@ -110,8 +110,9 @@ Track the port against Nous Research Hermes Agent at
   transport. Verify auth, framing, delivery, duplicate suppression, and restart.
   - [x] Serve native gateway health routes and authenticated model listing.
   - [x] Serve authenticated, buffered chat completions for a plain-text user turn.
-  - [ ] Continue stored conversations and port streaming, tool calls, and
-    multi-message requests.
+  - [x] Continue stored conversations through the authenticated session ID header.
+  - [ ] Port streaming, tool calls, multi-message requests, and implicit
+    session IDs.
 - [ ] **Plugins, skills, and integrations.** Port bundled tools and plugins,
   media, execution backends, MCP, skills, and discovery catalogs. Verify
   permission and lifecycle behavior and the opt-in external Python bridge.

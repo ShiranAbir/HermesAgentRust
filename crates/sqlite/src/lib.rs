@@ -17,6 +17,10 @@ use hermes_runtime::{AdapterError, Session};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 
+#[derive(Debug, thiserror::Error)]
+#[error("session was not found")]
+pub struct SessionNotFound;
+
 pub struct SqliteSession {
     id: SessionId,
     db_path: PathBuf,
@@ -637,9 +641,7 @@ impl SqliteSession {
                 |row| row.get(0),
             )?;
             if resume && !exists {
-                return Err(
-                    io::Error::new(io::ErrorKind::NotFound, "session was not found").into(),
-                );
+                return Err(SessionNotFound.into());
             }
             if !resume && exists {
                 return Err(io::Error::new(
