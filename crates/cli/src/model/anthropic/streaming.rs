@@ -4,9 +4,10 @@ use futures_util::StreamExt;
 use hermes_contracts::{ModelReply, ToolCall};
 use hermes_runtime::{AdapterError, TextOutput};
 use serde::Deserialize;
+use serde_json::{Map, Value};
 
 use super::Block;
-use crate::model::response_events;
+use crate::model::{UsageMode, report_buffered_usage, response_events};
 
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -27,6 +28,7 @@ enum Event {
     },
     MessageDelta {
         delta: Stop,
+        usage: Option<Value>,
     },
     MessageStop,
     Error,
@@ -37,6 +39,7 @@ enum Event {
 #[derive(Deserialize)]
 struct Start {
     role: String,
+    usage: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -70,6 +73,7 @@ pub async fn complete(
     let mut pending = None;
     let mut next = 0;
     let mut finish = None;
+    let mut usage = Map::new();
     let mut calls = Vec::new();
     let mut text_blocks = 0;
     while let Some(event) = events.next().await {
@@ -82,6 +86,7 @@ pub async fn complete(
         match event {
             Event::MessageStart { message } if !started && message.role == "assistant" => {
                 started = true;
+                merge_usage(&mut usage, message.usage);
             }
             Event::ContentBlockStart {
                 index,
@@ -150,22 +155,32 @@ pub async fn complete(
                 }
                 next += 1;
             }
-            Event::MessageDelta { delta } if started && pending.is_none() && finish.is_none() => {
+            Event::MessageDelta {
+                delta,
+                usage: delta_usage,
+            } if started && pending.is_none() && finish.is_none() => {
                 finish = delta.stop_reason;
+                merge_usage(&mut usage, delta_usage);
             }
             Event::MessageStop if started && pending.is_none() => {
-                return match finish.as_deref() {
-                    Some("tool_use") if !calls.is_empty() => Ok(ModelReply::ToolCalls {
+                let reply = match finish.as_deref() {
+                    Some("tool_use") if !calls.is_empty() => ModelReply::ToolCalls {
                         calls,
                         content: None,
-                    }),
+                    },
                     Some("end_turn" | "stop_sequence") if calls.is_empty() && text_blocks > 0 => {
-                        Ok(ModelReply::Text { chunks: Vec::new() })
+                        ModelReply::Text { chunks: Vec::new() }
                     }
-                    _ => Err(
-                        io::Error::other("model did not return a completed supported reply").into(),
-                    ),
+                    _ => {
+                        return Err(io::Error::other(
+                            "model did not return a completed supported reply",
+                        )
+                        .into());
+                    }
                 };
+                let usage = (!usage.is_empty()).then_some(Value::Object(usage));
+                report_buffered_usage(output, usage.as_ref(), UsageMode::Anthropic).await?;
+                return Ok(reply);
             }
             Event::Error => return Err(io::Error::other("model returned a stream error").into()),
             Event::Other => {}
@@ -173,4 +188,10 @@ pub async fn complete(
         }
     }
     Err(io::Error::other("Anthropic stream ended before message_stop").into())
+}
+
+fn merge_usage(target: &mut Map<String, Value>, source: Option<Value>) {
+    if let Some(source) = source.and_then(|value| value.as_object().cloned()) {
+        target.extend(source);
+    }
 }

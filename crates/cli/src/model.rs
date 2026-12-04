@@ -381,7 +381,9 @@ impl Model for ChatModel {
 
 #[derive(Deserialize)]
 struct StreamFrame {
+    #[serde(default)]
     choices: Vec<StreamChoice>,
+    usage: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -430,6 +432,7 @@ async fn read_stream(
     let mut events = Box::pin(response_events(response));
     let mut finish = None;
     let mut calls = BTreeMap::<usize, PartialCall>::new();
+    let mut usage = None;
     while let Some(event) = events.next().await {
         let event = event?;
         if event.event == "error" {
@@ -440,6 +443,9 @@ async fn read_stream(
         }
         let frame: StreamFrame = serde_json::from_str(&event.data)
             .map_err(|_| io::Error::other("invalid model stream frame"))?;
+        if let Some(frame_usage) = frame.usage {
+            usage = Some(frame_usage);
+        }
         for choice in frame.choices.into_iter().filter(|choice| choice.index == 0) {
             let delta = choice.delta;
             if finish.is_some()
@@ -479,22 +485,28 @@ async fn read_stream(
             finish = choice.finish_reason;
         }
     }
-    match finish.as_deref() {
+    let reply = match finish.as_deref() {
         Some(reason) if reason.eq_ignore_ascii_case("stop") && calls.is_empty() => {
-            Ok(ModelReply::Text { chunks: Vec::new() })
+            ModelReply::Text { chunks: Vec::new() }
         }
         Some(reason) if reason.eq_ignore_ascii_case("tool_calls") && !calls.is_empty() => {
             let calls = calls
                 .into_values()
                 .map(|call| parse_call(call.id, call.name, &call.arguments))
                 .collect::<Result<_, _>>()?;
-            Ok(ModelReply::ToolCalls {
+            ModelReply::ToolCalls {
                 calls,
                 content: None,
-            })
+            }
         }
-        _ => Err(io::Error::other("model stream ended without a completed supported reply").into()),
-    }
+        _ => {
+            return Err(
+                io::Error::other("model stream ended without a completed supported reply").into(),
+            );
+        }
+    };
+    report_buffered_usage(output, usage.as_ref(), UsageMode::Chat).await?;
+    Ok(reply)
 }
 
 #[derive(Deserialize)]

@@ -181,6 +181,7 @@ impl Responses {
         let mut completed_items = BTreeMap::<usize, OutputItem>::new();
         let mut pending_calls = BTreeMap::<usize, PendingCall>::new();
         let mut next_index = 0;
+        let mut usage = None;
         while let Some(event) = events.next().await {
             let event = event?;
             if event.event.eq_ignore_ascii_case("error") {
@@ -288,6 +289,7 @@ impl Responses {
                         .into());
                     }
                     terminal = true;
+                    usage = frame.pointer("/response/usage").cloned();
                     if let Some(items) = frame
                         .pointer("/response/output")
                         .and_then(Value::as_array)
@@ -378,14 +380,17 @@ impl Responses {
                 )
                 .into());
             }
-            return Ok(ModelReply::ToolCalls {
+            let reply = ModelReply::ToolCalls {
                 calls,
                 content: None,
-            });
+            };
+            report_buffered_usage(output, usage.as_ref(), UsageMode::Responses).await?;
+            return Ok(reply);
         }
         if text.is_empty() && !terminal_text.is_empty() {
             output.push(terminal_text).await?;
         }
+        report_buffered_usage(output, usage.as_ref(), UsageMode::Responses).await?;
         Ok(ModelReply::Text { chunks: Vec::new() })
     }
 }

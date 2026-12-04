@@ -26,7 +26,7 @@ fn truncated_anthropic_tool_stream_cannot_dispatch_a_call() {
         )
         .unwrap();
         for frame in [
-            json!({"type":"message_start","message":{"role":"assistant"}}),
+            json!({"type":"message_start","message":{"role":"assistant","usage":{"input_tokens":20,"cache_read_input_tokens":4}}}),
             json!({"type":"content_block_start","index":0,"content_block":{
                 "type":"tool_use","id":"toolu_incomplete","name":"fixture_echo","input":{}
             }}),
@@ -34,7 +34,7 @@ fn truncated_anthropic_tool_stream_cannot_dispatch_a_call() {
                 "type":"input_json_delta","partial_json":"{\"text\":\"unexpected\"}"
             }}),
             json!({"type":"content_block_stop","index":0}),
-            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":2}}),
         ] {
             write!(socket, "data: {frame}\n\n").unwrap();
         }
@@ -63,6 +63,134 @@ fn truncated_anthropic_tool_stream_cannot_dispatch_a_call() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("ended before message_stop"));
     assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn successful_streams_report_usage_once_after_provider_completion() {
+    use serde_json::{Value, json};
+
+    for (mode, path, credential_name, credential, frames, expected_input) in [
+        (
+            "chat_completions",
+            "/v1/chat/completions",
+            "HERMES_CHAT_COMPLETIONS_API_KEY",
+            "stream-chat-key",
+            vec![
+                json!({"choices":[{"index":0,"delta":{"content":"Hello"},"finish_reason":null}]}),
+                json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                json!({"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":9,"prompt_tokens_details":{"cached_tokens":20}}}),
+                json!("[DONE]"),
+            ],
+            80,
+        ),
+        (
+            "anthropic_messages",
+            "/v1/messages",
+            "HERMES_ANTHROPIC_MESSAGES_API_KEY",
+            "stream-anthropic-key",
+            vec![
+                json!({"type":"message_start","message":{"role":"assistant","usage":{"input_tokens":80,"cache_read_input_tokens":20}}}),
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"Hello"}}),
+                json!({"type":"content_block_stop","index":0}),
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":9}}),
+                json!({"type":"message_stop"}),
+            ],
+            80,
+        ),
+        (
+            "codex_responses",
+            "/v1/responses",
+            "HERMES_RESPONSES_API_KEY",
+            "stream-responses-key",
+            vec![
+                json!({"type":"response.output_text.delta","delta":"Hello"}),
+                json!({"type":"response.completed","response":{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Hello"}]}],"usage":{"input_tokens":100,"output_tokens":9,"input_tokens_details":{"cached_tokens":20}}}}),
+            ],
+            80,
+        ),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let path = path.to_owned();
+        let expected_credential = credential.to_owned();
+        let frames = frames.clone();
+        let mode_owned = mode.to_owned();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let (headers, request) = read_request(&socket);
+            assert_eq!(headers[0].split_whitespace().nth(1).unwrap(), path);
+            assert!(
+                headers
+                    .iter()
+                    .any(|header| header.contains(&expected_credential))
+            );
+            assert_eq!(request["stream"], true);
+            assert!(request.get("stream_options").is_none());
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            for frame in frames {
+                if mode_owned == "anthropic_messages" {
+                    write!(socket, "data: {frame}\n\n").unwrap();
+                } else if frame == json!("[DONE]") {
+                    write!(socket, "data: [DONE]\n\n").unwrap();
+                } else {
+                    write!(socket, "data: {frame}\n\n").unwrap();
+                }
+            }
+        });
+        let output = Command::new(env!("CARGO_BIN_EXE_hermes"))
+            .env(credential_name, credential)
+            .arg("--state-dir")
+            .arg(home.path())
+            .args([
+                "chat",
+                "-q",
+                "Hi",
+                "--model",
+                "test",
+                "--base-url",
+                &base,
+                "--api-mode",
+                mode,
+                "--stream",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        server.join().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let events: Vec<Value> = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let usage_events: Vec<_> = events
+            .iter()
+            .filter(|event| event["type"] == "usage")
+            .collect();
+        assert_eq!(usage_events.len(), 1, "mode={mode}");
+        assert_eq!(
+            usage_events[0]["input_tokens"], expected_input,
+            "mode={mode}"
+        );
+        assert_eq!(usage_events[0]["output_tokens"], 9, "mode={mode}");
+        assert!(
+            events
+                .iter()
+                .any(|event| event["type"] == "committed" && event["response"] == "Hello")
+        );
+    }
 }
 
 #[test]

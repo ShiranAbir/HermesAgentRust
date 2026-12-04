@@ -245,7 +245,7 @@ ordered tool-result blocks in the following user message.
 parallel tool batch, and a multi-block text response against the pinned
 `AnthropicTransport`. The Rust fixture checks the request path and headers.
 Automatic endpoint selection, OAuth, and thinking,
-live service validation, and streamed usage remain open.
+and live service validation remain open.
 
 OpenAI-compatible buffered and streamed replies and buffered Anthropic
 replies preserve assistant text alongside the tool batch. SQLite stores
@@ -645,7 +645,7 @@ The Anthropic differential can launch through these settings with
 Implicit provider discovery, provider-defined endpoint defaults, managed
 configuration, environment interpolation, and model inference remain open.
 
-## Buffered provider token usage
+## Provider token usage
 
 Completed buffered Chat Completions, Anthropic Messages, and OpenAI Responses
 calls emit a JSON `usage` runtime event with uncached `input_tokens` and
@@ -654,11 +654,17 @@ counts from the supplied input count. Anthropic supplies the uncached input
 count directly. These events leave plain CLI output and stored transcripts
 unchanged.
 
+Successful streams also emit normalized usage when their providers supply it.
+Chat Completions can report usage in a frame with no choices. Anthropic
+merges the message-start counters with the top-level `message_delta.usage`
+counters and waits for `message_stop`. Responses reads usage from the
+successful terminal response. Failed streams emit no usage event.
+
 The adapters compare counter normalization with the pinned Python
 `agent.usage_pricing.normalize_usage`, including integer strings, fractional
 counters, missing or invalid counters, and cached input. Rust caps counters
-at `u64::MAX`. Streamed usage, cache count reporting, pricing, and persistent
-accounting remain open.
+at `u64::MAX`. Cache count reporting, pricing, and persistent accounting
+remain open. The script exercises buffered and streamed replies.
 
 ```sh
 /path/to/hermes-upstream/.venv/bin/python tests/provider_usage_differential.py \

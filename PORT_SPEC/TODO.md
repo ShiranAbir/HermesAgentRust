@@ -102,7 +102,8 @@ Track the port against Nous Research Hermes Agent at
   - [ ] Port Codex OAuth, endpoint routing quirks, reasoning and encrypted-item replay, cache and reasoning controls, and full request policy.
   - [x] Infer supported native API modes from the selected provider URL.
   - [x] Emit normalized token usage for completed buffered provider replies.
-  - [ ] Report streamed usage, cache details, pricing, and durable accounting.
+  - [x] Emit normalized token usage for successful provider streams.
+  - [ ] Report cache details, pricing, and durable usage accounting.
 - [ ] **Agent behavior.** Port prompts, context assembly and compaction, memory,
   budgets, delegation, and recovery. Compare replay, ordering, and persisted
   results at public entry points.
