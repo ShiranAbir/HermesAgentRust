@@ -339,7 +339,26 @@ fn pending_tools(tail: &[Message]) -> Result<Vec<ToolCall>, TurnError> {
         return Ok(Vec::new());
     };
     let results = &tail[index + 1..];
-    if results.len() > calls.len() || results.iter().zip(calls).any(|(result, call)| {
+    let mut call_ids = HashSet::with_capacity(calls.len());
+    if calls.iter().any(|call| !call_ids.insert(call.id.as_str())) || results.len() > calls.len() {
+        return Err(TurnError::InvalidToolHistory);
+    }
+    if results.len() == calls.len() {
+        let mut result_ids = HashSet::with_capacity(results.len());
+        for result in results {
+            let Message::Tool { tool_call_id, .. } = result else {
+                return Err(TurnError::InvalidToolHistory);
+            };
+            if !result_ids.insert(tool_call_id.as_str()) {
+                return Err(TurnError::InvalidToolHistory);
+            }
+        }
+        if result_ids != call_ids {
+            return Err(TurnError::InvalidToolHistory);
+        }
+        return Ok(Vec::new());
+    }
+    if results.iter().zip(calls).any(|(result, call)| {
         !matches!(result, Message::Tool { tool_call_id, .. } if tool_call_id == &call.id)
     }) {
         return Err(TurnError::InvalidToolHistory);
@@ -458,4 +477,74 @@ async fn execute_tools(
 
 async fn emit(events: &mpsc::Sender<TurnEvent>, event: TurnEvent) -> Result<(), TurnError> {
     events.send(event).await.map_err(|_| TurnError::Cancelled)
+}
+
+#[cfg(test)]
+mod pending_tool_history_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn call(id: &str) -> ToolCall {
+        ToolCall {
+            id: id.to_owned(),
+            name: "lookup".to_owned(),
+            arguments: json!({"query": id}),
+        }
+    }
+
+    fn result(id: &str) -> Message {
+        Message::Tool {
+            tool_call_id: id.to_owned(),
+            content: format!("result for {id}"),
+            effect_disposition: None,
+        }
+    }
+
+    fn history(calls: Vec<ToolCall>, results: Vec<Message>) -> Vec<Message> {
+        let mut messages = vec![Message::AssistantToolCalls {
+            calls,
+            content: Some("checking".to_owned()),
+        }];
+        messages.extend(results);
+        messages
+    }
+
+    #[test]
+    fn completed_batches_accept_any_result_order_and_do_not_remain_pending() {
+        let tail = history(vec![call("a"), call("b")], vec![result("b"), result("a")]);
+        assert!(pending_tools(&tail).unwrap().is_empty());
+    }
+
+    #[test]
+    fn pending_batches_require_the_ordered_result_prefix() {
+        let tail = history(vec![call("a"), call("b")], vec![result("a")]);
+        assert_eq!(pending_tools(&tail).unwrap(), vec![call("b")]);
+
+        let reordered = history(vec![call("a"), call("b")], vec![result("b")]);
+        assert!(matches!(
+            pending_tools(&reordered),
+            Err(TurnError::InvalidToolHistory)
+        ));
+    }
+
+    #[test]
+    fn completed_batches_require_exact_unique_call_and_result_ids() {
+        let missing = history(vec![call("a"), call("b")], vec![result("a"), result("c")]);
+        assert!(matches!(
+            pending_tools(&missing),
+            Err(TurnError::InvalidToolHistory)
+        ));
+
+        let duplicate_result = history(vec![call("a"), call("b")], vec![result("a"), result("a")]);
+        assert!(matches!(
+            pending_tools(&duplicate_result),
+            Err(TurnError::InvalidToolHistory)
+        ));
+
+        let duplicate_calls = history(vec![call("a"), call("a")], vec![result("a"), result("a")]);
+        assert!(matches!(
+            pending_tools(&duplicate_calls),
+            Err(TurnError::InvalidToolHistory)
+        ));
+    }
 }

@@ -85,8 +85,9 @@ Track the port against Nous Research Hermes Agent at
   and cutover with cron and outbound delivery initially inactive.
   - [x] Resolve the CLI model and endpoint from selected-profile settings and explicit flags.
   - [x] Import one text-only Python SQLite session into the selected Rust profile, preserving its exact ID and message order/content atomically.
+  - [x] Import completed Python tool-call batches and resume without replay.
   - [x] Require a standalone snapshot, read it through an immutable SQLite URI, and verify source directory entries and bytes stay unchanged.
-  - [ ] Import tool, multimodal, sidecar, and session metadata; migrate multiple sessions and profile/configuration state.
+  - [ ] Import multimodal content, sidecar-backed snapshots, and session metadata; migrate multiple sessions and profile/configuration state.
 - [ ] **Model providers and routing.** Inventory every bundled provider and
   port authentication, adapters, streaming, mixed text and tools, retry and
   fallback, limits, usage, and error behavior. Compare request and event traces.
