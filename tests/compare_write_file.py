@@ -19,32 +19,41 @@ print(json.dumps(json.loads(write_file_tool(sys.argv[1], sys.argv[2], task_id='c
 """
 
 
-def compare(upstream, binary, root, relative, content="hello, δ\n", valid=True, same_error=False):
-    root.mkdir()
-    workspace = root / "workspace"
-    workspace.mkdir()
+def run_rust(binary, root, workspace, calls):
     state = root / "state"
     state.mkdir()
     (state / "config.yaml").write_text("approvals: {single_query_mode: approve}\n", encoding="utf-8")
     fixture = root / "replies.json"
     fixture.write_text(json.dumps([
-        {"reply": {"type": "tool_calls", "calls": [
-            {"id": "create", "name": "write_file", "arguments": {"path": relative, "content": content}}
-        ]}},
+        {"reply": {"type": "tool_calls", "calls": calls}},
         {"reply": {"type": "text", "chunks": ["Done."]}},
     ]), encoding="utf-8")
-    events = run(binary, "--state-dir", state, "chat", "-q", "create",
+    events = run(binary, "--state-dir", state, "chat", "-q", "write",
                  "--fixture", fixture, "--toolset", "file", "--workspace", workspace, "--json")
     session = json.loads(events.splitlines()[-1])["session_id"]
     transcript = json.loads(run(binary, "--state-dir", state, "transcript", session))
-    actual = json.loads(next(message["content"] for message in transcript if message["role"] == "tool"))
-    reference = root / "reference"
-    reference.mkdir()
+    return [json.loads(message["content"]) for message in transcript if message["role"] == "tool"]
+
+
+def reference_env(root):
     python = root / "python"
     python.mkdir()
     env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT") if key in os.environ}
     env.update(HERMES_HOME=str(python), HOME=str(python), USERPROFILE=str(python))
-    expected = json.loads(run(sys.executable, "-c", REFERENCE, reference / relative, content, cwd=upstream, env=env))
+    return env
+
+
+def compare(upstream, binary, root, relative, content="hello, δ\n", valid=True, same_error=False):
+    root.mkdir()
+    workspace = root / "workspace"
+    workspace.mkdir()
+    actual, = run_rust(binary, root, workspace, [
+        {"id": "create", "name": "write_file", "arguments": {"path": relative, "content": content}}
+    ])
+    reference = root / "reference"
+    reference.mkdir()
+    expected = json.loads(run(sys.executable, "-c", REFERENCE, reference / relative, content,
+                              cwd=upstream, env=reference_env(root)))
     if not valid:
         check_equal("Rust refusal", "error" in actual, True)
         check_equal("Python refusal", "error" in expected, True)
@@ -65,6 +74,52 @@ def compare(upstream, binary, root, relative, content="hello, δ\n", valid=True,
         }
     check_equal("write result", comparable(actual, workspace), comparable(expected, reference))
     check_equal("file bytes", (workspace / relative).read_bytes(), (reference / relative).read_bytes())
+
+
+def compare_overwrites(upstream, binary, root):
+    workspace = root / "workspace"
+    reference = root / "reference"
+    for directory in (workspace, reference):
+        directory.mkdir(parents=True)
+        (directory / "paged.txt").write_bytes(b"first\nsecond\n")
+        (directory / "secret.txt").write_bytes(
+            b"-----BEGIN PRIVATE KEY-----\nsynthetic\n-----END PRIVATE KEY-----\n")
+    calls = [
+        ("write_file", {"path": "paged.txt", "content": "blind"}),
+        ("read_file", {"path": "paged.txt", "limit": 1}),
+        ("write_file", {"path": "paged.txt", "content": "partial"}),
+        ("read_file", {"path": "paged.txt", "offset": 2}),
+        ("write_file", {"path": "paged.txt", "content": "updated"}),
+        ("write_file", {"path": "paged.txt", "content": "updated again"}),
+        ("read_file", {"path": "secret.txt"}),
+        ("write_file", {"path": "secret.txt", "content": "blind"}),
+    ]
+    actual = run_rust(binary, root, workspace, [
+        {"id": str(index), "name": name, "arguments": arguments}
+        for index, (name, arguments) in enumerate(calls)
+    ])
+    reference_script = """
+import concurrent.futures.thread
+import json
+from pathlib import Path
+import sys
+from tools.file_tools import read_file_tool, write_file_tool
+tools = {"read_file": read_file_tool, "write_file": write_file_tool}
+results = []
+for name, arguments in json.loads(sys.argv[2]):
+    arguments["path"] = str(Path(sys.argv[1]) / arguments["path"])
+    results.append(json.loads(tools[name](task_id="overwrite-parity", **arguments)))
+print(json.dumps(results))
+"""
+    expected = json.loads(run(sys.executable, "-c", reference_script, reference, json.dumps(calls),
+                              cwd=upstream, env=reference_env(root)))
+    for index, (name, _) in enumerate(calls):
+        if name == "write_file":
+            for key in ("stale_write_blocked", "verified", "bytes_written"):
+                check_equal(f"overwrite {index} field {key}", actual[index].get(key), expected[index].get(key))
+    for filename in ("paged.txt", "secret.txt"):
+        check_equal(f"final bytes of {filename}", (workspace / filename).read_bytes(),
+                    (reference / filename).read_bytes())
 
 
 def main():
@@ -104,7 +159,8 @@ def main():
             ("mixed", "plain\n1|one\nmore\n2|two\nother\n"),
         ]:
             compare(upstream, binary, root / case, "docs/created.txt", content)
-    print("Thirteen workspace creation, syntax, and display guard cases agree with pinned Python Hermes.")
+        compare_overwrites(upstream, binary, root / "overwrites")
+    print("Thirteen workspace creation cases and five overwrite decisions agree with pinned Python Hermes.")
 
 
 if __name__ == "__main__":

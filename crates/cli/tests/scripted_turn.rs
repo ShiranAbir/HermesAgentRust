@@ -133,11 +133,18 @@ fn native_file_tool_reads_only_workspace_files() {
 }
 
 #[test]
-fn native_write_file_requires_policy_and_creates_without_replacing() {
+fn native_write_file_requires_policy_and_current_workspace_content() {
     let directory = TempDir::new().unwrap();
     let root = directory.path();
     let project = root.join("project");
     std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("blind.txt"), "original").unwrap();
+    std::fs::write(project.join("paged.txt"), "first\nsecond\n").unwrap();
+    std::fs::write(
+        project.join("redacted.txt"),
+        "-----BEGIN PRIVATE KEY-----\nsynthetic\n-----END PRIVATE KEY-----\n",
+    )
+    .unwrap();
     #[cfg(unix)]
     std::os::unix::fs::symlink(root, project.join("linked")).unwrap();
     let config = fixture(
@@ -150,7 +157,14 @@ fn native_write_file_requires_policy_and_creates_without_replacing() {
                 {"id":"escape","name":"write_file","arguments":{"path":"../elsewhere.txt","content":"outside"}},
                 {"id":"read-back","name":"read_file","arguments":{"path":"docs/nested/notes.txt"}},
                 {"id":"linked-parent","name":"write_file","arguments":{"path":"linked/outside/notes.txt","content":"outside"}},
-                {"id":"invalid-json","name":"write_file","arguments":{"path":"invalid/config.json","content":"{\"value\": NaN}"}}
+                {"id":"invalid-json","name":"write_file","arguments":{"path":"invalid/config.json","content":"{\"value\": NaN}"}},
+                {"id":"blind","name":"write_file","arguments":{"path":"blind.txt","content":"unsafe"}},
+                {"id":"page1","name":"read_file","arguments":{"path":"paged.txt","limit":1}},
+                {"id":"incomplete","name":"write_file","arguments":{"path":"paged.txt","content":"unsafe"}},
+                {"id":"page2","name":"read_file","arguments":{"path":"paged.txt","offset":2}},
+                {"id":"complete","name":"write_file","arguments":{"path":"paged.txt","content":"updated"}},
+                {"id":"redacted","name":"read_file","arguments":{"path":"redacted.txt"}},
+                {"id":"redacted-write","name":"write_file","arguments":{"path":"redacted.txt","content":"unsafe"}}
             ]}},
             {"reply":{"type":"text","chunks":["done"]}}
         ]),
@@ -193,19 +207,34 @@ fn native_write_file_requires_policy_and_creates_without_replacing() {
     assert_eq!(result["dirs_created"], true);
     assert_eq!(result["bytes_written"], "new file δ".len());
     let repeat: Value = serde_json::from_str(accepted[3]["content"].as_str().unwrap()).unwrap();
-    assert_eq!(repeat["error"], "file already exists");
+    assert_eq!(repeat["verified"], true);
     assert_eq!(accepted[4]["effect_disposition"], "none");
     assert_eq!(accepted[5]["effect_disposition"], "none");
     let read: Value = serde_json::from_str(accepted[6]["content"].as_str().unwrap()).unwrap();
-    assert_eq!(read["content"], "1|new file δ");
+    assert_eq!(read["content"], "1|replacement");
     assert_eq!(
         std::fs::read_to_string(project.join("docs/nested/notes.txt")).unwrap(),
-        "new file δ"
+        "replacement"
     );
     assert!(!project.join("AGENTS.md").exists());
     assert!(!root.join("elsewhere.txt").exists());
     assert_eq!(accepted[8]["effect_disposition"], "none");
     assert!(!project.join("invalid").exists());
+    let result = |index: usize| -> Value {
+        serde_json::from_str(accepted[index]["content"].as_str().unwrap()).unwrap()
+    };
+    for index in [9, 11, 15] {
+        assert_eq!(result(index)["stale_write_blocked"], true);
+    }
+    assert_eq!(result(13)["verified"], true);
+    assert_eq!(
+        std::fs::read_to_string(project.join("paged.txt")).unwrap(),
+        "updated"
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.join("blind.txt")).unwrap(),
+        "original"
+    );
     #[cfg(unix)]
     {
         let linked: Value = serde_json::from_str(accepted[7]["content"].as_str().unwrap()).unwrap();

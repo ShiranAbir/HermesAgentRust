@@ -69,6 +69,8 @@ Track the port against Nous Research Hermes Agent at
     - [x] Create missing workspace parent directories after approval.
     - [x] Reject invalid JSON, YAML, and TOML before workspace writes.
     - [x] Refuse workspace writes containing read-file display text.
+    - [x] Permit an approved overwrite after a complete fresh read or own write.
+    - [x] Block overwrites after partial or redacted reads or an external edit.
     - [ ] Port document reads, redaction and read tracking, writes,
       search, and backend-specific file behavior.
 - [ ] **Profiles, configuration, and migration.** Port config precedence,

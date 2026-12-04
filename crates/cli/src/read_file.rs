@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -16,6 +18,8 @@ const MAX_OUTPUT_CHARS: usize = 100_000;
 
 #[derive(Default, Serialize)]
 struct Page {
+    #[serde(skip)]
+    coverage: Option<Range<usize>>,
     content: String,
     total_lines: usize,
     file_size: usize,
@@ -53,8 +57,13 @@ pub async fn invoke(workspace: Arc<Workspace>, arguments: &Value) -> Result<Stri
         .clamp(1, MAX_LINES as i64) as usize;
     tokio::task::spawn_blocking(move || {
         let failure = match workspace.read(&path, MAX_FILE_BYTES) {
-            Ok(WorkspaceRead::File(bytes)) => {
-                return Ok(serde_json::to_string(&render(&bytes, offset, limit))?);
+            Ok(WorkspaceRead::File(snapshot)) => {
+                let page = render(&snapshot.bytes, offset, limit);
+                let output = serde_json::to_string(&page)?;
+                if let Some(coverage) = page.coverage {
+                    workspace.record_read(&path, &snapshot, coverage, page.total_lines);
+                }
+                return Ok(output);
             }
             Ok(WorkspaceRead::Directory { path, handle }) => {
                 match directory::list(&path, &handle, MAX_OUTPUT_CHARS) {
@@ -86,6 +95,7 @@ fn render(bytes: &[u8], offset: i64, limit: usize) -> Page {
     };
     if bytes.is_empty() {
         page.hint = Some("File is empty (0 bytes).".into());
+        page.coverage = Some(0..0);
         return page;
     }
     let Ok(text) = std::str::from_utf8(bytes) else {
@@ -116,6 +126,7 @@ fn render(bytes: &[u8], offset: i64, limit: usize) -> Page {
 
     let mut chars = 0;
     let mut keys = PrivateKeyBlocks::default();
+    page.coverage = Some(start..start);
     for (index, mut line) in lines.enumerate().take(start + limit) {
         let classification = keys.observe(line);
         if index < start {
@@ -123,18 +134,26 @@ fn render(bytes: &[u8], offset: i64, limit: usize) -> Page {
         }
         match classification {
             KeyLine::Ordinary => {}
-            KeyLine::Beginning => line = PRIVATE_KEY_MARKER,
-            KeyLine::Covered if index == start => line = PRIVATE_KEY_MARKER,
-            KeyLine::Covered => continue,
+            KeyLine::Beginning | KeyLine::Covered => {
+                page.coverage = None;
+                if matches!(classification, KeyLine::Covered) && index != start {
+                    continue;
+                }
+                line = PRIVATE_KEY_MARKER;
+            }
         }
         if index == 0 {
             line = line.strip_prefix('\u{feff}').unwrap_or(line);
         }
         let redacted = crate::redact::file_line(line);
+        if matches!(redacted, Cow::Owned(_)) {
+            page.coverage = None;
+        }
         let line = redacted.as_ref();
         let gutter = format!("{}|", index + 1);
         let (text, suffix) = match line.char_indices().nth(MAX_LINE_CHARS) {
             Some((cut, _)) => {
+                page.coverage = None;
                 page.truncated_lines = Some(true);
                 (&line[..cut], "... [truncated]")
             }
@@ -161,6 +180,9 @@ fn render(bytes: &[u8], offset: i64, limit: usize) -> Page {
         page.content.push_str(&gutter);
         page.content.push_str(text);
         page.content.push_str(suffix);
+        if let Some(coverage) = page.coverage.as_mut() {
+            coverage.end = index + 1;
+        }
     }
     let end = start + limit;
     page.truncated = end < page.total_lines;
