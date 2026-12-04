@@ -1,0 +1,113 @@
+"""Compare buffered Anthropic requests and results with the pinned transport."""
+
+import argparse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+from threading import Thread
+
+from compare_profile_selection import run
+from compare_scripted_turn import UPSTREAM, check_equal
+from compare_write_file import reference_env
+
+MODEL = "claude-3-5-haiku-20241022"
+TOOL_REPLY = {
+    "stop_reason": "tool_use",
+    "content": [
+        {"type": "tool_use", "id": "toolu_one", "name": "fixture_echo", "input": {"text": "first"}},
+        {"type": "tool_use", "id": "toolu_two", "name": "fixture_echo", "input": {"text": "second"}},
+    ],
+}
+TEXT_REPLY = {
+    "stop_reason": "end_turn",
+    "content": [{"type": "text", "text": "Hello"}, {"type": "text", "text": "there."}],
+}
+REFERENCE = """
+import concurrent.futures.thread
+import json
+import sys
+from types import SimpleNamespace
+from agent.transports.anthropic import AnthropicTransport
+model, tool_reply, text_reply = json.loads(sys.argv[1])
+transport = AnthropicTransport()
+tools = [{"type": "function", "function": {
+    "name": "fixture_echo", "description": "Return the supplied text unchanged.",
+    "parameters": {"type": "object", "properties": {"text": {"type": "string"}},
+                   "required": ["text"], "additionalProperties": False},
+}}]
+def response(reply):
+    return SimpleNamespace(stop_reason=reply["stop_reason"],
+                           content=[SimpleNamespace(**block) for block in reply["content"]])
+history = [{"role": "user", "content": "Hi"}]
+initial = transport.build_kwargs(model, history, tools, max_tokens=None)
+normalized = transport.normalize_response(response(tool_reply))
+history.append({"role": "assistant", "tool_calls": [
+    {"id": call.id, "type": "function",
+     "function": {"name": call.name, "arguments": call.arguments}}
+    for call in normalized.tool_calls
+]})
+history.extend({"role": "tool", "tool_call_id": call.id, "content": json.loads(call.arguments)["text"]}
+               for call in normalized.tool_calls)
+followup = transport.build_kwargs(model, history, tools, max_tokens=None)
+answer = transport.normalize_response(response(text_reply)).content
+print(json.dumps({"requests": [initial, followup], "answer": answer}))
+"""
+
+
+def compare(upstream, binary, root):
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            check_equal("native request endpoint", self.path, "/v1/messages")
+            check_equal("API version", self.headers["anthropic-version"], "2023-06-01")
+            check_equal("API key header", self.headers["x-api-key"], "test-only-key")
+            body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+            reply = (TOOL_REPLY, TEXT_REPLY)[len(requests)]
+            requests.append(body)
+            payload = json.dumps({"role": "assistant", **reply}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *_):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT") if key in os.environ}
+            env["ANTHROPIC_API_KEY"] = "test-only-key"
+            output = run(binary, "--state-dir", root / "rust", "chat", "-q", "Hi",
+                         "--model", MODEL, "--base-url", f"http://127.0.0.1:{server.server_port}/v1/",
+                         "--api-mode", "anthropic_messages", "--fixture-tools", "--json", env=env)
+        finally:
+            server.shutdown()
+            thread.join()
+    expected = json.loads(run(sys.executable, "-c", REFERENCE, json.dumps([MODEL, TOOL_REPLY, TEXT_REPLY]),
+                              cwd=upstream, env=reference_env(root)))
+    check_equal("requests", requests, expected["requests"])
+    check_equal("committed reply", json.loads(output.splitlines()[-1])["response"], expected["answer"])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--upstream", required=True, type=Path)
+    parser.add_argument("--rust-binary", required=True, type=Path)
+    args = parser.parse_args()
+    upstream = args.upstream.resolve(strict=True)
+    binary = args.rust_binary.resolve(strict=True)
+    check_equal("upstream HEAD", run("git", "-C", upstream, "rev-parse", "HEAD"), UPSTREAM)
+    with TemporaryDirectory(prefix="hermes-anthropic-parity-") as directory:
+        compare(upstream, binary, Path(directory).resolve())
+    print("Buffered Anthropic request, tool replay, and reply agree with pinned Python Hermes.")
+
+
+if __name__ == "__main__":
+    main()

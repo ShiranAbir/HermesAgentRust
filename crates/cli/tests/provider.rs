@@ -7,6 +7,86 @@ use std::thread;
 use std::time::Duration;
 
 #[test]
+fn anthropic_messages_replays_parallel_tool_results_in_one_user_message() {
+    use serde_json::json;
+
+    let home = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        for turn in 0..2 {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let (headers, request) = read_request(&socket);
+            assert_eq!(headers[0], "POST /v1/messages HTTP/1.1");
+            assert!(
+                headers
+                    .iter()
+                    .any(|header| header.eq_ignore_ascii_case("anthropic-version: 2023-06-01"))
+            );
+            assert!(
+                headers
+                    .iter()
+                    .any(|header| header == "x-api-key: test-only-key")
+            );
+            assert_eq!(request["max_tokens"], 8192);
+            assert_eq!(request["tools"][0]["input_schema"]["type"], "object");
+            assert_eq!(request["tools"][0]["name"], "fixture_echo");
+            let messages = request["messages"].as_array().unwrap();
+            let reply = if turn == 0 {
+                assert_eq!(messages, &[json!({"role":"user","content":"Hi"})]);
+                json!({"role":"assistant","stop_reason":"tool_use","content":[
+                    {"type":"tool_use","id":"toolu_first","name":"fixture_echo","input":{"text":"a"}},
+                    {"type":"tool_use","id":"toolu_second","name":"fixture_echo","input":{"text":"b"}}
+                ]})
+            } else {
+                assert_eq!(messages.len(), 3);
+                assert_eq!(messages[1]["content"][0]["id"], "toolu_first");
+                assert_eq!(messages[2], json!({"role":"user","content":[
+                    {"type":"tool_result","tool_use_id":"toolu_first","content":"a"},
+                    {"type":"tool_result","tool_use_id":"toolu_second","content":"b"}
+                ]}));
+                json!({"role":"assistant","stop_reason":"end_turn","content":[
+                    {"type":"text","text":"Hello"},{"type":"text","text":"there."}
+                ]})
+            }.to_string();
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+        }
+    });
+    let output = Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .env("ANTHROPIC_API_KEY", "test-only-key")
+        .arg("--state-dir")
+        .arg(home.path())
+        .args([
+            "chat",
+            "-q",
+            "Hi",
+            "--model",
+            "claude-3-5-haiku-20241022",
+            "--base-url",
+            &base,
+            "--api-mode",
+            "anthropic_messages",
+            "--fixture-tools",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    server.join().unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let committed: serde_json::Value =
+        serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+    assert_eq!(committed["response"], "Hello\nthere.");
+}
+
+#[test]
 fn custom_provider_ignores_ambient_openai_key() {
     let home = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

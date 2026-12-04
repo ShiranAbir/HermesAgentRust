@@ -15,11 +15,16 @@ use serde_json::{Value, json};
 
 use crate::fixture::FixtureModel;
 
+mod anthropic;
+
+pub use anthropic::Messages;
+
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 pub enum ChatModel {
     Fixture(FixtureModel),
     Completions(Completions),
+    Messages(Messages),
 }
 
 pub struct Completions {
@@ -33,23 +38,7 @@ pub struct Completions {
 
 impl Completions {
     pub fn new(base_url: &str, model: String, stream: bool, tools: Vec<Value>) -> Result<Self> {
-        let mut endpoint = Url::parse(base_url).context("invalid model base URL")?;
-        let loopback = endpoint.host_str().is_some_and(|host| {
-            host == "localhost"
-                || host
-                    .trim_matches(['[', ']'])
-                    .parse::<IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback())
-        });
-        ensure!(
-            endpoint.host().is_some()
-                && (endpoint.scheme() == "https" || (endpoint.scheme() == "http" && loopback))
-                && endpoint.username().is_empty()
-                && endpoint.password().is_none()
-                && endpoint.query().is_none()
-                && endpoint.fragment().is_none(),
-            "use an HTTPS base URL or loopback HTTP, without embedded credentials, query, or fragment"
-        );
+        let (client, mut endpoint) = model_endpoint(base_url)?;
         ensure!(!model.trim().is_empty(), "model name is empty");
         endpoint
             .path_segments_mut()
@@ -57,13 +46,6 @@ impl Completions {
             .pop_if_empty()
             .push("chat")
             .push("completions");
-        let builder = Client::builder().redirect(reqwest::redirect::Policy::none());
-        let client = if loopback {
-            builder.no_proxy()
-        } else {
-            builder
-        }
-        .build()?;
         let key = env::var("HERMES_CHAT_COMPLETIONS_API_KEY")
             .ok()
             .filter(|key| !key.is_empty());
@@ -121,7 +103,7 @@ impl Completions {
         if let Some(key) = &self.key {
             request = request.bearer_auth(key);
         }
-        let mut response = request.send().await.map_err(reqwest::Error::without_url)?;
+        let response = request.send().await.map_err(reqwest::Error::without_url)?;
         if !response.status().is_success() {
             return Err(
                 io::Error::other(format!("model HTTP status {}", response.status())).into(),
@@ -130,17 +112,7 @@ impl Completions {
         if self.stream {
             return read_stream(response, output, tools_enabled).await;
         }
-        let mut body = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(reqwest::Error::without_url)?
-        {
-            if chunk.len() > MAX_RESPONSE_BYTES - body.len() {
-                return Err(io::Error::other("model response exceeds size limit").into());
-            }
-            body.extend_from_slice(&chunk);
-        }
+        let body = read_response(response).await?;
         let completion: Completion = serde_json::from_slice(&body)
             .map_err(|_| io::Error::other("invalid model response"))?;
         let choice = completion
@@ -182,6 +154,49 @@ impl Completions {
     }
 }
 
+fn model_endpoint(base_url: &str) -> Result<(Client, Url)> {
+    let endpoint = Url::parse(base_url).context("invalid model base URL")?;
+    let loopback = endpoint.host_str().is_some_and(|host| {
+        host == "localhost"
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    });
+    ensure!(
+        endpoint.host().is_some()
+            && (endpoint.scheme() == "https" || (endpoint.scheme() == "http" && loopback))
+            && endpoint.username().is_empty()
+            && endpoint.password().is_none()
+            && endpoint.query().is_none()
+            && endpoint.fragment().is_none(),
+        "use an HTTPS base URL or loopback HTTP, without embedded credentials, query, or fragment"
+    );
+    let builder = Client::builder().redirect(reqwest::redirect::Policy::none());
+    let client = if loopback {
+        builder.no_proxy()
+    } else {
+        builder
+    }
+    .build()?;
+    Ok((client, endpoint))
+}
+
+async fn read_response(mut response: reqwest::Response) -> Result<Vec<u8>, AdapterError> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(reqwest::Error::without_url)?
+    {
+        if chunk.len() > MAX_RESPONSE_BYTES - body.len() {
+            return Err(io::Error::other("model response exceeds size limit").into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 #[derive(Deserialize)]
 struct Completion {
     choices: Vec<Choice>,
@@ -212,6 +227,7 @@ impl Model for ChatModel {
         match self {
             Self::Fixture(model) => model.reply(messages, output).await,
             Self::Completions(model) => model.complete(messages, output).await,
+            Self::Messages(model) => model.complete(messages).await,
         }
     }
 }
