@@ -325,6 +325,11 @@ resets the refusal counter. A changed file is read normally. The differential
 compares all three results with one pinned Python task. Compaction hooks and
 deduplication across equivalent page arguments remain open.
 
+The reader reports balanced conflict markers in the visible page and advises
+using a narrower range when a broad read truncates a file over 512,000 bytes.
+A conflict warning takes priority when both apply. Differential cases compare
+complete and partial conflict blocks and broad and narrow large-file reads.
+
 `chat --toolset file --workspace PATH` exposes a native `read_file` tool for
 UTF-8 regular files up to 16 MiB and directory listings. The host opens a directory capability for the
 selected workspace and resolves relative components under that handle without

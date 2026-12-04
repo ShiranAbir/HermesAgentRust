@@ -31,6 +31,8 @@ def compare(upstream, binary, root):
     (project / "notes.txt").write_bytes("\ufeffalpha\r\n\r\nδ\nlast".encode())
     (project / "empty.txt").touch()
     (project / "dedup.txt").write_bytes(b"first\nsecond\n")
+    (project / "conflict.txt").write_bytes(b"<<<<<<< ours\none\n=======\ntwo\n>>>>>>> theirs\n")
+    (project / "large.txt").write_bytes((b"x" * 1000 + b"\n") * 700)
     (project / "wide.txt").write_bytes(("x" * 2000 + "\n").encode() * 70)
     (project / "long.txt").write_bytes(("x" * 2600 + "\nsecond\n").encode())
     (project / "headers.txt").write_text(
@@ -114,6 +116,10 @@ def compare(upstream, binary, root):
         {"path": "search/matches.txt", "target": "content", "pattern": "indented|fourth", "context": 1},
         {"path": "search/matches.txt", "target": "content", "pattern": "indented|fourth", "context": 1, "offset": 1, "limit": 2},
         *[{"path": "dedup.txt"} for _ in range(3)],
+        {"path": "conflict.txt"},
+        {"path": "conflict.txt", "limit": 2},
+        {"path": "large.txt"},
+        {"path": "large.txt", "limit": 20},
     ]
     calls = [
         {"id": str(index), "name": "search_files" if "target" in case else "read_file", "arguments": case}

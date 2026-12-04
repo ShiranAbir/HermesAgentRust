@@ -15,6 +15,7 @@ pub(crate) const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_LINES: usize = 2_000;
 const MAX_LINE_CHARS: usize = 2_000;
 const MAX_OUTPUT_CHARS: usize = 100_000;
+const LARGE_FILE_HINT_BYTES: usize = 512_000;
 pub(crate) const UNCHANGED_MESSAGE: &str = concat!(
     "File unchanged since last read. The content from ",
     "the earlier read_file result in this conversation is ",
@@ -42,6 +43,40 @@ struct Page {
     truncated_by: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     next_offset: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    conflict_blocks: Option<usize>,
+    #[serde(rename = "_hint", skip_serializing_if = "Option::is_none")]
+    advisory: Option<String>,
+}
+
+impl Page {
+    fn add_advisories(&mut self, limit: usize) {
+        let mut opens = 0;
+        let mut closes = 0;
+        for (_, line) in self.content.lines().filter_map(|line| line.split_once('|')) {
+            opens += usize::from(line.starts_with("<<<<<<< "));
+            closes += usize::from(line.starts_with(">>>>>>> "));
+        }
+        let conflicts = opens.min(closes);
+        if conflicts > 0 {
+            self.conflict_blocks = Some(conflicts);
+            self.advisory = Some(format!(
+                "{conflicts} unresolved git merge-conflict block(s) (<<<<<<< / ======= / >>>>>>>) in this range. Resolve them (keep one side or combine, delete the markers) before editing around them."
+            ));
+        } else if self.file_size > LARGE_FILE_HINT_BYTES && limit > 200 && self.truncated {
+            let bytes = self.file_size;
+            let thousands = (bytes / 1_000) % 1_000;
+            let remainder = bytes % 1_000;
+            let size = if bytes >= 1_000_000 {
+                format!("{},{thousands:03},{remainder:03}", bytes / 1_000_000)
+            } else {
+                format!("{thousands},{remainder:03}")
+            };
+            self.advisory = Some(format!(
+                "This file is large ({size} bytes). Consider reading only the section you need with offset and limit to keep context usage efficient."
+            ));
+        }
+    }
 }
 
 pub fn path(arguments: &Value) -> std::io::Result<PathBuf> {
@@ -87,7 +122,8 @@ pub async fn invoke(workspace: Arc<Workspace>, arguments: &Value) -> Result<Stri
                     };
                     return Ok(result.to_string());
                 }
-                let page = render(&snapshot.bytes, offset, limit);
+                let mut page = render(&snapshot.bytes, offset, limit);
+                page.add_advisories(limit);
                 let output = serde_json::to_string(&page)?;
                 if let Some(version) = version && page.error.is_none() {
                     if let Some(coverage) = page.coverage {
