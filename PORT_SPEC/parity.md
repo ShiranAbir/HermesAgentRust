@@ -119,9 +119,16 @@ link detection remain open.
 
 The CLI can fill missing flags from the selected profile's model ID, base URL,
 and API mode. It accepts the pinned model ID and endpoint aliases. When both
-model and base URL are provided explicitly, the CLI uses those values and its
-explicit or default API mode. The existing fixture path stays independent of
-provider settings.
+`--model` and `--base-url` are explicit, profile defaults are skipped, so only
+an explicit CLI `--api-mode` overrides URL inference. Otherwise CLI mode takes
+precedence over configured `model.api_mode`; when neither is supplied, the
+selected base URL determines the mode. Exact `api.anthropic.com`
+and paths ending in `/anthropic` or `/anthropic/v1` use Anthropic Messages;
+`api.kimi.com/coding` uses Messages as well. OpenAI's official API host family
+and the pinned `api.x.ai`, `api.meta.ai`, and `api.router.com` hosts use
+Responses. `api.actual.inc` and other generic endpoints use Chat Completions.
+Host checks parse the URL and reject lookalike names and path-only host spoofs.
+The existing fixture path stays independent of provider settings.
 
 The Anthropic differential can launch through these settings with
 `--from-profile` and compares the resulting request to the pinned adapter.
