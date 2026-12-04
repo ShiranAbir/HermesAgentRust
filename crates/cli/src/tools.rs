@@ -84,7 +84,7 @@ impl Tool {
             }),
             Self::WriteFile { .. } => json!({
                 "name": self.name(),
-                "description": "Create a new UTF-8 text file inside the workspace. The destination must be new and its parent directory must exist. Workspace writes require approval.",
+                "description": "Create a new UTF-8 text file inside the workspace, including missing parent directories. The destination must be new. Workspace writes require approval.",
                 "parameters": {
                     "type": "object",
                     "properties": {

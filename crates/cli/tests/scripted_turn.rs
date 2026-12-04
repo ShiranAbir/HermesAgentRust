@@ -138,15 +138,18 @@ fn native_write_file_requires_policy_and_creates_without_replacing() {
     let root = directory.path();
     let project = root.join("project");
     std::fs::create_dir(&project).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root, project.join("linked")).unwrap();
     let config = fixture(
         root,
         json!([
             {"reply":{"type":"tool_calls","calls":[
-                {"id":"first","name":"write_file","arguments":{"path":"notes.txt","content":"new file δ","approved":true}},
-                {"id":"again","name":"write_file","arguments":{"path":"notes.txt","content":"replacement"}},
+                {"id":"first","name":"write_file","arguments":{"path":"docs/nested/notes.txt","content":"new file δ","approved":true}},
+                {"id":"again","name":"write_file","arguments":{"path":"docs/nested/notes.txt","content":"replacement"}},
                 {"id":"protected","name":"write_file","arguments":{"path":"AGENTS.md","content":"do not create"}},
                 {"id":"escape","name":"write_file","arguments":{"path":"../elsewhere.txt","content":"outside"}},
-                {"id":"read-back","name":"read_file","arguments":{"path":"notes.txt"}}
+                {"id":"read-back","name":"read_file","arguments":{"path":"docs/nested/notes.txt"}},
+                {"id":"linked-parent","name":"write_file","arguments":{"path":"linked/outside/notes.txt","content":"outside"}}
             ]}},
             {"reply":{"type":"text","chunks":["done"]}}
         ]),
@@ -176,7 +179,7 @@ fn native_write_file_requires_policy_and_creates_without_replacing() {
     };
     let denied = run_write();
     assert_eq!(denied[2]["effect_disposition"], "none");
-    assert!(!project.join("notes.txt").exists());
+    assert!(!project.join("docs").exists());
     assert!(!project.join(".hermes-stage").exists());
     std::fs::write(
         root.join("state/config.yaml"),
@@ -186,6 +189,7 @@ fn native_write_file_requires_policy_and_creates_without_replacing() {
     let accepted = run_write();
     let result: Value = serde_json::from_str(accepted[2]["content"].as_str().unwrap()).unwrap();
     assert_eq!(result["verified"], true);
+    assert_eq!(result["dirs_created"], true);
     assert_eq!(result["bytes_written"], "new file δ".len());
     let repeat: Value = serde_json::from_str(accepted[3]["content"].as_str().unwrap()).unwrap();
     assert_eq!(repeat["error"], "file already exists");
@@ -194,11 +198,17 @@ fn native_write_file_requires_policy_and_creates_without_replacing() {
     let read: Value = serde_json::from_str(accepted[6]["content"].as_str().unwrap()).unwrap();
     assert_eq!(read["content"], "1|new file δ");
     assert_eq!(
-        std::fs::read_to_string(project.join("notes.txt")).unwrap(),
+        std::fs::read_to_string(project.join("docs/nested/notes.txt")).unwrap(),
         "new file δ"
     );
     assert!(!project.join("AGENTS.md").exists());
     assert!(!root.join("elsewhere.txt").exists());
+    #[cfg(unix)]
+    {
+        let linked: Value = serde_json::from_str(accepted[7]["content"].as_str().unwrap()).unwrap();
+        assert!(linked["error"].is_string());
+        assert!(!root.join("outside").exists());
+    }
 }
 
 #[test]
