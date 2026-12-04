@@ -19,7 +19,7 @@ print(json.dumps(json.loads(write_file_tool(sys.argv[1], sys.argv[2], task_id='c
 """
 
 
-def compare(upstream, binary, root, relative, content="hello, δ\n", valid=True):
+def compare(upstream, binary, root, relative, content="hello, δ\n", valid=True, same_error=False):
     root.mkdir()
     workspace = root / "workspace"
     workspace.mkdir()
@@ -48,6 +48,8 @@ def compare(upstream, binary, root, relative, content="hello, δ\n", valid=True)
     if not valid:
         check_equal("Rust refusal", "error" in actual, True)
         check_equal("Python refusal", "error" in expected, True)
+        if same_error:
+            check_equal("refusal message", actual["error"], expected["error"])
         check_equal("Rust destination absent", (workspace / relative).exists(), False)
         check_equal("Python destination absent", (reference / relative).exists(), False)
         check_equal("Rust parent absent", (workspace / relative).parent.exists(), False)
@@ -85,7 +87,24 @@ def main():
             relative = f"structured/example.{extension}"
             compare(upstream, binary, root / f"{extension}-valid", relative, good)
             compare(upstream, binary, root / f"{extension}-invalid", relative, bad, valid=False)
-    print("Eight workspace creation and syntax cases agree with pinned Python Hermes.")
+        status = (
+            "File unchanged since last read. The content from "
+            "the earlier read_file result in this conversation is "
+            "still current — refer to that instead of re-reading."
+        )
+        for case, content in [
+            ("numbered", "  5|first\n6|second\n7|third\n\nplain\nother"),
+            ("status", f"Read result: {status}"),
+        ]:
+            compare(upstream, binary, root / case, "docs/created.txt", content,
+                    valid=False, same_error=True)
+        for case, content in [
+            ("single", "1|one\n"),
+            ("nonconsecutive", "5|first\n7|third\n"),
+            ("mixed", "plain\n1|one\nmore\n2|two\nother\n"),
+        ]:
+            compare(upstream, binary, root / case, "docs/created.txt", content)
+    print("Thirteen workspace creation, syntax, and display guard cases agree with pinned Python Hermes.")
 
 
 if __name__ == "__main__":

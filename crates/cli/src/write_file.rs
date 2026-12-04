@@ -15,7 +15,51 @@ use crate::workspace::Workspace;
 
 pub fn preflight(arguments: &Value) -> io::Result<()> {
     let (path, content) = validate(arguments)?;
+    if is_read_display(content) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Refusing to write internal read_file display text as file content. Strip read_file line-number prefixes or reconstruct the intended file contents before writing.",
+        ));
+    }
     validate_syntax(&path, content)
+}
+
+fn is_read_display(content: &str) -> bool {
+    const UNCHANGED: &str = concat!(
+        "File unchanged since last read. The content from ",
+        "the earlier read_file result in this conversation is ",
+        "still current — refer to that instead of re-reading."
+    );
+    let content = content.trim();
+    if content.contains(UNCHANGED) && content.chars().count() <= 2 * UNCHANGED.chars().count() {
+        return true;
+    }
+
+    let mut lines = 0;
+    let mut numbered = 0;
+    let mut previous: Option<u64> = None;
+    for line in content
+        .lines()
+        .map(str::trim_start)
+        .filter(|line| !line.is_empty())
+    {
+        lines += 1;
+        let Some((prefix, _)) = line.split_once('|') else {
+            continue;
+        };
+        if prefix.is_empty() || !prefix.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(current) = prefix.parse::<u64>() else {
+            return false;
+        };
+        if previous.is_some_and(|prior| prior.checked_add(1) != Some(current)) {
+            return false;
+        }
+        previous = Some(current);
+        numbered += 1;
+    }
+    numbered >= 2 && numbered * 5 >= lines * 3
 }
 
 fn validate(arguments: &Value) -> io::Result<(PathBuf, &str)> {
