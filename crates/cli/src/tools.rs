@@ -1,13 +1,14 @@
 use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use clap::ValueEnum;
-use hermes_contracts::{Message, ToolCall};
-use hermes_runtime::{AdapterError, ToolDispatcher, ToolEffect, ToolPreparation};
+use hermes_contracts::{Message, SessionId, ToolCall};
+use hermes_runtime::{AdapterError, ApprovalDecision, ToolDispatcher, ToolEffect, ToolPreparation};
 use serde_json::{Value, json};
 
-use crate::{read_file, search_files, todo, workspace::Workspace};
+use crate::{read_file, search_files, todo, workspace::Workspace, write_file};
 
 #[derive(Clone, Copy, PartialEq, ValueEnum)]
 pub enum Toolset {
@@ -20,6 +21,10 @@ enum Tool {
     TodoList,
     ReadFile(Arc<Workspace>),
     SearchFiles(Arc<Workspace>),
+    WriteFile {
+        workspace: Arc<Workspace>,
+        profile: PathBuf,
+    },
 }
 
 impl Tool {
@@ -29,6 +34,7 @@ impl Tool {
             Self::TodoList => "todo_list",
             Self::ReadFile(_) => "read_file",
             Self::SearchFiles(_) => "search_files",
+            Self::WriteFile { .. } => "write_file",
         }
     }
 
@@ -76,6 +82,18 @@ impl Tool {
                     "required": ["pattern"]
                 }
             }),
+            Self::WriteFile { .. } => json!({
+                "name": self.name(),
+                "description": "Create a new UTF-8 text file inside the workspace. The destination must be new and its parent directory must exist. Workspace writes require approval.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "New file path relative to the workspace"},
+                        "content": {"type": "string", "description": "Complete contents of the new text file"}
+                    },
+                    "required": ["path", "content"]
+                }
+            }),
         };
         Ok(json!({"type": "function", "function": function}))
     }
@@ -84,7 +102,12 @@ impl Tool {
 pub struct Tools(Vec<Tool>);
 
 impl Tools {
-    pub fn new(fixture_echo: bool, toolsets: &[Toolset], workspace: Option<Workspace>) -> Self {
+    pub fn new(
+        fixture_echo: bool,
+        toolsets: &[Toolset],
+        workspace: Option<Workspace>,
+        profile: &Path,
+    ) -> Self {
         let mut tools = Vec::new();
         if fixture_echo {
             tools.push(Tool::FixtureEcho);
@@ -95,7 +118,11 @@ impl Tools {
         if let Some(workspace) = workspace {
             let workspace = Arc::new(workspace);
             tools.push(Tool::ReadFile(Arc::clone(&workspace)));
-            tools.push(Tool::SearchFiles(workspace));
+            tools.push(Tool::SearchFiles(Arc::clone(&workspace)));
+            tools.push(Tool::WriteFile {
+                workspace,
+                profile: profile.to_owned(),
+            });
         }
         Self(tools)
     }
@@ -127,12 +154,25 @@ impl ToolDispatcher for Tools {
             }
             Tool::ReadFile(_) => read_file::path(&call.arguments).map(|_| ()),
             Tool::SearchFiles(_) => search_files::path(&call.arguments).map(|_| ()),
+            Tool::WriteFile { .. } => {
+                return Ok(match write_file::validate(&call.arguments) {
+                    Ok(_) => ToolPreparation::Ready(ToolEffect::External),
+                    Err(error) => ToolPreparation::Blocked(error.to_string()),
+                });
+            }
             Tool::TodoList => Ok(()),
         };
         if let Err(error) = path_result {
             return Ok(ToolPreparation::Blocked(error.to_string()));
         }
         Ok(ToolPreparation::Ready(ToolEffect::ReplaySafe))
+    }
+
+    async fn approve_external(&self, _session: &SessionId, call: &ToolCall) -> ApprovalDecision {
+        match self.selected(&call.name) {
+            Some(Tool::WriteFile { profile, .. }) => write_file::approval(profile.clone()).await,
+            _ => ApprovalDecision::Unavailable,
+        }
     }
 
     async fn invoke(&self, call: &ToolCall, history: &[Message]) -> Result<String, AdapterError> {
@@ -144,6 +184,9 @@ impl ToolDispatcher for Tools {
             }
             Some(Tool::SearchFiles(workspace)) => {
                 search_files::invoke(Arc::clone(workspace), &call.arguments).await
+            }
+            Some(Tool::WriteFile { workspace, .. }) => {
+                write_file::invoke(Arc::clone(workspace), &call.arguments).await
             }
             None => Err(io::Error::other("cannot dispatch an unavailable tool").into()),
         }

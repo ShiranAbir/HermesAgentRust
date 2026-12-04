@@ -10,6 +10,7 @@ mod search_files;
 mod todo;
 mod tools;
 mod workspace;
+mod write_file;
 
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -134,7 +135,12 @@ async fn main() -> Result<()> {
                 .map(|path| Workspace::open(&path, profiles.state_root()))
                 .transpose()
                 .context("open tool workspace")?;
-            let tools = Tools::new(fixture.is_some() || fixture_tools, &toolsets, workspace);
+            let tools = Tools::new(
+                fixture.is_some() || fixture_tools,
+                &toolsets,
+                workspace,
+                &root,
+            );
             let mut model = match fixture {
                 Some(path) => ChatModel::Fixture(FixtureModel::open(&path)?),
                 None => ChatModel::Completions(Completions::new(

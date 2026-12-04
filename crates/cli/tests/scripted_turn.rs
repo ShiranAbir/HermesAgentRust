@@ -133,6 +133,75 @@ fn native_file_tool_reads_only_workspace_files() {
 }
 
 #[test]
+fn native_write_file_requires_policy_and_creates_without_replacing() {
+    let directory = TempDir::new().unwrap();
+    let root = directory.path();
+    let project = root.join("project");
+    std::fs::create_dir(&project).unwrap();
+    let config = fixture(
+        root,
+        json!([
+            {"reply":{"type":"tool_calls","calls":[
+                {"id":"first","name":"write_file","arguments":{"path":"notes.txt","content":"new file δ","approved":true}},
+                {"id":"again","name":"write_file","arguments":{"path":"notes.txt","content":"replacement"}},
+                {"id":"protected","name":"write_file","arguments":{"path":"AGENTS.md","content":"do not create"}},
+                {"id":"escape","name":"write_file","arguments":{"path":"../elsewhere.txt","content":"outside"}},
+                {"id":"read-back","name":"read_file","arguments":{"path":"notes.txt"}}
+            ]}},
+            {"reply":{"type":"text","chunks":["done"]}}
+        ]),
+    );
+    let run_write = || {
+        let output = run(
+            root,
+            &[
+                "chat",
+                "-q",
+                "create",
+                "--fixture",
+                &config,
+                "--toolset",
+                "file",
+                "--workspace",
+                project.to_str().unwrap(),
+                "--json",
+            ],
+        );
+        let committed: Value = serde_json::from_str(text(&output).lines().last().unwrap()).unwrap();
+        let transcript = run(
+            root,
+            &["transcript", committed["session_id"].as_str().unwrap()],
+        );
+        serde_json::from_str::<Vec<Value>>(text(&transcript)).unwrap()
+    };
+    let denied = run_write();
+    assert_eq!(denied[2]["effect_disposition"], "none");
+    assert!(!project.join("notes.txt").exists());
+    assert!(!project.join(".hermes-stage").exists());
+    std::fs::write(
+        root.join("state/config.yaml"),
+        "approvals: {single_query_mode: approve}\n",
+    )
+    .unwrap();
+    let accepted = run_write();
+    let result: Value = serde_json::from_str(accepted[2]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(result["verified"], true);
+    assert_eq!(result["bytes_written"], "new file δ".len());
+    let repeat: Value = serde_json::from_str(accepted[3]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(repeat["error"], "file already exists");
+    assert_eq!(accepted[4]["effect_disposition"], "none");
+    assert_eq!(accepted[5]["effect_disposition"], "none");
+    let read: Value = serde_json::from_str(accepted[6]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(read["content"], "1|new file δ");
+    assert_eq!(
+        std::fs::read_to_string(project.join("notes.txt")).unwrap(),
+        "new file δ"
+    );
+    assert!(!project.join("AGENTS.md").exists());
+    assert!(!root.join("elsewhere.txt").exists());
+}
+
+#[test]
 fn streams_tool_turn_and_reuses_durable_transcript_in_a_new_process() {
     let directory = TempDir::new().expect("temporary profile");
     let root = directory.path();
