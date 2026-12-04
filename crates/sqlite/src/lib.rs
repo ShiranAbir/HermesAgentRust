@@ -28,7 +28,8 @@ pub fn read_python_text_session(
     source: &Path,
     id: &SessionId,
 ) -> Result<Vec<Message>, AdapterError> {
-    let metadata = fs::symlink_metadata(source)?;
+    let source = resolved_snapshot_path(source)?;
+    let metadata = fs::symlink_metadata(&source)?;
     if !metadata.is_file() {
         return Err(io::Error::other("Python snapshot must be a regular file").into());
     }
@@ -40,7 +41,7 @@ pub fn read_python_text_session(
         }
     }
     for suffix in ["-wal", "-shm", "-journal"] {
-        let sidecar = sqlite_sidecar(source, suffix);
+        let sidecar = sqlite_sidecar(&source, suffix);
         match fs::symlink_metadata(sidecar) {
             Ok(_) => {
                 return Err(io::Error::other(format!(
@@ -52,7 +53,7 @@ pub fn read_python_text_session(
             Err(error) => return Err(error.into()),
         }
     }
-    let uri = immutable_sqlite_uri(source)?;
+    let uri = immutable_sqlite_uri(&source)?;
     let mut connection = Connection::open_with_flags(
         uri,
         OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -190,6 +191,24 @@ fn sqlite_sidecar(source: &Path, suffix: &str) -> PathBuf {
     let mut path = source.as_os_str().to_os_string();
     path.push(suffix);
     PathBuf::from(path)
+}
+
+fn resolved_snapshot_path(source: &Path) -> io::Result<PathBuf> {
+    #[cfg(unix)]
+    {
+        let parent = source
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let filename = source
+            .file_name()
+            .ok_or_else(|| io::Error::other("Python snapshot path must include a filename"))?;
+        Ok(fs::canonicalize(parent)?.join(filename))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(source.to_path_buf())
+    }
 }
 
 fn immutable_sqlite_uri(source: &Path) -> io::Result<String> {

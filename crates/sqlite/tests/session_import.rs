@@ -133,6 +133,32 @@ fn active_sidecar_is_refused_without_changing_source_directory() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn snapshot_open_resolves_symlinked_parent_but_refuses_final_symlink() {
+    use std::os::unix::fs::symlink;
+
+    let temp = TempDir::new().unwrap();
+    let source = temp.path().join("python-snapshot.sqlite3");
+    create_snapshot(&source, &[(12, "user", Some("message"))]);
+    let parent_link = temp.path().join("parent-link");
+    symlink(temp.path(), &parent_link).unwrap();
+    let via_parent_link = parent_link.join("python-snapshot.sqlite3");
+    let id = SessionId::from_str("20260103_040506_ab12cd").unwrap();
+    let messages = read_python_text_session(&via_parent_link, &id).unwrap();
+    assert_eq!(
+        messages,
+        vec![Message::User {
+            content: "message".to_owned()
+        }]
+    );
+
+    let final_link = temp.path().join("final-link.sqlite3");
+    symlink(&source, &final_link).unwrap();
+    let error = read_python_text_session(&final_link, &id).unwrap_err();
+    assert!(error.to_string().contains("regular file"));
+}
+
 #[test]
 fn unsupported_rows_fail_before_any_destination_write() {
     let temp = TempDir::new().unwrap();
