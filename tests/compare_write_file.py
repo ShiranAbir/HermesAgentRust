@@ -11,6 +11,7 @@ from compare_profile_selection import run
 from compare_scripted_turn import UPSTREAM, check_equal
 
 REFERENCE = """
+import concurrent.futures.thread
 import json
 import sys
 from tools.file_tools import write_file_tool
@@ -18,14 +19,13 @@ print(json.dumps(json.loads(write_file_tool(sys.argv[1], sys.argv[2], task_id='c
 """
 
 
-def compare(upstream, binary, root, relative):
+def compare(upstream, binary, root, relative, content="hello, δ\n", valid=True):
     root.mkdir()
     workspace = root / "workspace"
     workspace.mkdir()
     state = root / "state"
     state.mkdir()
     (state / "config.yaml").write_text("approvals: {single_query_mode: approve}\n", encoding="utf-8")
-    content = "hello, δ\n"
     fixture = root / "replies.json"
     fixture.write_text(json.dumps([
         {"reply": {"type": "tool_calls", "calls": [
@@ -45,6 +45,14 @@ def compare(upstream, binary, root, relative):
     env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT") if key in os.environ}
     env.update(HERMES_HOME=str(python), HOME=str(python), USERPROFILE=str(python))
     expected = json.loads(run(sys.executable, "-c", REFERENCE, reference / relative, content, cwd=upstream, env=env))
+    if not valid:
+        check_equal("Rust refusal", "error" in actual, True)
+        check_equal("Python refusal", "error" in expected, True)
+        check_equal("Rust destination absent", (workspace / relative).exists(), False)
+        check_equal("Python destination absent", (reference / relative).exists(), False)
+        check_equal("Rust parent absent", (workspace / relative).parent.exists(), False)
+        return
+
     def comparable(result, base):
         return {
             "bytes_written": result["bytes_written"],
@@ -69,7 +77,15 @@ def main():
         root = Path(directory).resolve()
         compare(upstream, binary, root / "existing", "created.txt")
         compare(upstream, binary, root / "missing", "docs/notes/created.txt")
-    print("New-file contents, parent creation, byte count, verification, and paths agree with pinned Python Hermes.")
+        for extension, good, bad in [
+            ("json", '{"ready": true}', '{"ready": NaN}'),
+            ("yaml", "---\nvalue: !Sub 'sample'\n---\nvalue: !Ref Key\n", "value: [broken\n"),
+            ("toml", "[section]\nvalue = 1\n", "[section\nvalue = 1\n"),
+        ]:
+            relative = f"structured/example.{extension}"
+            compare(upstream, binary, root / f"{extension}-valid", relative, good)
+            compare(upstream, binary, root / f"{extension}-invalid", relative, bad, valid=False)
+    print("Eight workspace creation and syntax cases agree with pinned Python Hermes.")
 
 
 if __name__ == "__main__":

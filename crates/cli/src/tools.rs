@@ -155,7 +155,7 @@ impl ToolDispatcher for Tools {
             Tool::ReadFile(_) => read_file::path(&call.arguments).map(|_| ()),
             Tool::SearchFiles(_) => search_files::path(&call.arguments).map(|_| ()),
             Tool::WriteFile { .. } => {
-                return Ok(match write_file::validate(&call.arguments) {
+                return Ok(match write_file::preflight(&call.arguments) {
                     Ok(_) => ToolPreparation::Ready(ToolEffect::External),
                     Err(error) => ToolPreparation::Blocked(error.to_string()),
                 });

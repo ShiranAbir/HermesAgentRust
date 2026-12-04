@@ -256,6 +256,14 @@ an operator-approved creation, read-back, protected scope and no-clobber behavio
 The differential covers existing and missing parents. Overwrite tracking,
 linting, interactive approval, and tool-specific crash reconciliation remain open.
 
+Candidate JSON, YAML, and TOML are validated before approval and filesystem
+effects. The YAML check parses events, preserving custom tags and multiple
+documents. The JSON check rejects nonstandard constants in new files. The
+creation differential covers valid and invalid candidates in each format, and
+the Rust fixture test confirms invalid content cannot create its parent directory.
+Rust uses its own syntax refusal wording, and existing-file lint comparison
+remains open.
+
 ## Toolset scope refusals
 
 A tool outside the active selection produces a durable, paired no-effect

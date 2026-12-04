@@ -4,6 +4,8 @@ use std::sync::Arc;
 
 use hermes_config::approval::{ApprovalMode, ApprovalPolicy, UnattendedMode};
 use hermes_runtime::{AdapterError, ApprovalDecision};
+use saphyr_parser::Parser;
+use serde::de::IgnoredAny;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -11,7 +13,12 @@ use crate::profiles;
 use crate::read_file::MAX_FILE_BYTES;
 use crate::workspace::Workspace;
 
-pub fn validate(arguments: &Value) -> io::Result<(PathBuf, &str)> {
+pub fn preflight(arguments: &Value) -> io::Result<()> {
+    let (path, content) = validate(arguments)?;
+    validate_syntax(&path, content)
+}
+
+fn validate(arguments: &Value) -> io::Result<(PathBuf, &str)> {
     let raw = arguments
         .get("path")
         .and_then(Value::as_str)
@@ -84,6 +91,31 @@ pub fn validate(arguments: &Value) -> io::Result<(PathBuf, &str)> {
     Ok((path, content))
 }
 
+fn validate_syntax(path: &Path, content: &str) -> io::Result<()> {
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default();
+    let (format, valid) = match extension.to_ascii_lowercase().as_str() {
+        "json" => ("JSON", serde_json::from_str::<IgnoredAny>(content).is_ok()),
+        "yaml" | "yml" => (
+            "YAML",
+            Parser::new_from_str(content)
+                .try_for_each(|event| event.map(drop))
+                .is_ok(),
+        ),
+        "toml" => ("TOML", content.parse::<toml::Table>().is_ok()),
+        _ => return Ok(()),
+    };
+    if !valid {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("candidate content fails {format} syntax validation"),
+        ));
+    }
+    Ok(())
+}
+
 pub async fn approval(profile: PathBuf) -> ApprovalDecision {
     let policy = tokio::task::spawn_blocking(move || {
         profiles::read_config(&profile)
@@ -121,4 +153,29 @@ pub async fn invoke(workspace: Arc<Workspace>, arguments: &Value) -> Result<Stri
     })
     .await?;
     Ok(result.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_structured_syntax_without_interpreting_yaml_tags() {
+        for (name, valid, invalid) in [
+            ("example.JSON", r#"{"rows":[1,2]}"#, r#"{"rows":NaN}"#),
+            (
+                "example.yaml",
+                "---\nvalue: !Sub 'sample'\n---\nvalue: !Ref Key\n",
+                "value: [broken\n",
+            ),
+            (
+                "example.toml",
+                "[section]\nvalue = 1\n",
+                "[section\nvalue = 1\n",
+            ),
+        ] {
+            assert!(validate_syntax(Path::new(name), valid).is_ok());
+            assert!(validate_syntax(Path::new(name), invalid).is_err());
+        }
+    }
 }
