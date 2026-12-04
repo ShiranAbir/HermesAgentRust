@@ -33,12 +33,14 @@ import sys
 from types import SimpleNamespace
 from agent.transports.anthropic import AnthropicTransport
 model, tool_reply, text_reply = json.loads(sys.argv[1])
-if len(sys.argv) > 2:
+base_url = sys.argv[2]
+from hermes_cli.runtime_provider import _detect_api_mode_for_url
+assert _detect_api_mode_for_url(base_url) == "anthropic_messages"
+if len(sys.argv) > 3:
     from hermes_cli.config_model_section import _normalize_root_model_keys
-    from hermes_cli.runtime_provider import _parse_api_mode
-    config = _normalize_root_model_keys(json.loads(sys.argv[2]))["model"]
+    config = _normalize_root_model_keys(json.loads(sys.argv[3]))["model"]
     assert config["default"] == model
-    assert _parse_api_mode(config["api_mode"]) == "anthropic_messages"
+    assert "api_mode" not in config
 transport = AnthropicTransport()
 tools = [{"type": "function", "function": {
     "name": "fixture_echo", "description": "Return the supplied text unchanged.",
@@ -90,7 +92,7 @@ def compare(upstream, binary, root, stream, from_profile):
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
-            check_equal("native request endpoint", self.path, "/v1/messages")
+            check_equal("native request endpoint", self.path, "/anthropic/v1/messages")
             check_equal("API version", self.headers["anthropic-version"], "2023-06-01")
             check_equal("API key header", self.headers["x-api-key"], "test-only-key")
             body = json.loads(self.rfile.read(int(self.headers["content-length"])))
@@ -114,18 +116,16 @@ def compare(upstream, binary, root, stream, from_profile):
         thread = Thread(target=server.serve_forever)
         thread.start()
         try:
-            base_url = f"http://127.0.0.1:{server.server_port}/v1/"
+            base_url = f"http://127.0.0.1:{server.server_port}/anthropic"
             state = root / "rust"
-            config = {"model": {"name": {"model": MODEL}, "api_base": base_url, "api_mode": "anthropic"}}
+            config = {"model": {"name": {"model": MODEL}, "api_base": base_url}}
             if from_profile:
                 state.mkdir()
                 (state / "config.yaml").write_text(json.dumps(config), encoding="utf-8")
                 selection = []
             else:
-                selection = ["--model", MODEL, "--base-url", base_url, "--api-mode", "anthropic_messages"]
+                selection = ["--model", MODEL, "--base-url", base_url]
             env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT") if key in os.environ}
-            # The custom loopback endpoint must use its explicit Hermes key even
-            # when an unrelated standard Anthropic key is present in the process.
             env["ANTHROPIC_API_KEY"] = "ambient-unrelated-test-key"
             env["HERMES_ANTHROPIC_MESSAGES_API_KEY"] = "test-only-key"
             output = run(binary, "--state-dir", state, "chat", "-q", "Hi",
@@ -135,7 +135,7 @@ def compare(upstream, binary, root, stream, from_profile):
             server.shutdown()
             thread.join()
     expected = json.loads(run(sys.executable, "-c", REFERENCE, json.dumps([MODEL, TOOL_REPLY, TEXT_REPLY]),
-                              *([json.dumps(config)] if from_profile else []),
+                              base_url, *([json.dumps(config)] if from_profile else []),
                               cwd=upstream, env=reference_env(root)))
     if stream:
         for request in expected["requests"]:
