@@ -15,6 +15,7 @@ for every verified row.
 | Config, profiles, authentication, import, session lifecycle | `hermes_cli/`, `hermes_state.py`, `persistence/` | Precedence, profile isolation, ID preservation, rollback, restart | Planned |
 | OpenAI-compatible text turns | `agent/chat_completion_nonstream.py`, `agent/turn_response_intake.py` | Loopback HTTP request and resume compared to Python | Scoped adapter |
 | Buffered generic Responses turns | `agent/transports/codex.py`, `agent/codex_responses_adapter.py` at `403e21026342e4fb5856fee10926213e10b9e678` | `provider::codex_responses_preserves_preamble_and_replays_function_output`; `tests/compare_codex_responses.py` compares input conversion, tool schemas, normalization, and replay against the pinned transport | Implemented in scratch; buffered generic route only |
+| Streamed generic Responses turns | `agent/transports/codex.py`, `agent/codex_runtime.py` at `403e21026342e4fb5856fee10926213e10b9e678` | `provider::streamed_codex_responses_*`; `tests/compare_codex_responses_stream.py` compares streamed input, terminal assembly, calls, and text with the pinned transport/assembler | Implemented in scratch; generic SSE slice |
 | Providers, routing, context, memory, delegation | `agent/`, `providers/`, `plugins/` | Request and event replay, retry limits, cancellation, context and budget boundaries | Planned |
 | Tools, approvals, execution backends | `tools/`, `approval/`, `terminal_backends/` | Catalog and result contracts, admission, capability scope, process cleanup | Planned |
 | Gateway, adapters, service APIs, ACP, scheduling | `gateway/`, `tui_gateway/`, `acp_adapter/`, `cron/` | Identity, auth, framing, replay, duplicate delivery, job claims, restart | Planned |
@@ -141,10 +142,9 @@ Codex OAuth or Codex-specific connection/session headers.
 `provider::codex_responses_preserves_preamble_and_replays_function_output`
 checks the request path, tool schema, preamble, function call, replayed result,
 and final response against a loopback server. Additional integration cases
-verify key isolation, reject an incomplete response containing a complete
-function call, and keep provider error bodies out of surfaced errors. Buffered
-tool dispatch requires `status: completed`, completed function-call status when
-present, and valid JSON arguments. The pinned differential compares
+verify key isolation and reject an incomplete response containing a complete
+function call. Buffered tool dispatch requires `status: completed`, completed
+function-call status when present, and valid JSON arguments. The pinned differential compares
 input conversion, schema conversion, normalization, and tool replay:
 
 ```sh
@@ -152,10 +152,24 @@ input conversion, schema conversion, normalization, and tool replay:
   --upstream /path/to/hermes-upstream --rust-binary /path/to/hermes
 ```
 
-Streaming, OAuth, reasoning controls and encrypted reasoning replay, request
-instruction assembly, endpoint-specific field quirks, usage, automatic routing,
-retries and fallback remain open. The Responses path rejects `--stream` instead
-of silently issuing a buffered request.
+OAuth, reasoning controls and encrypted reasoning replay, request instruction
+assembly, endpoint-specific field quirks, usage, automatic routing, retries and
+fallback remain open.
+
+With `--stream`, Responses text deltas are written as received. Tool calls are
+assembled from the nonempty terminal output when supplied, or from finished
+`response.output_item.done` items when a compatible endpoint omits it. Pending
+argument fragments alone never become calls. They become dispatchable only after
+a successful `response.completed` event. `response.failed`,
+`response.incomplete`, SSE error events, and streams that end before the success
+terminal fail the model call. The focused integration tests cover a text preamble
+plus tool batch, pending calls missing from final output, omitted terminal output
+with only some calls completed, successful answer, truncated stream, and failed
+terminal event.
+The differential uses the pinned `ResponsesApiTransport` and
+`_CodexResponseAssembler` to compare request inputs, function schemas, normalized
+calls, and final answer. Codex OAuth, issuer and endpoint behavior, reasoning,
+encrypted replay, retry/fallback, and usage remain open.
 
 ## OpenAI-compatible text turns
 

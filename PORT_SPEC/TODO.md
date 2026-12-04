@@ -91,7 +91,8 @@ Track the port against Nous Research Hermes Agent at
   - [x] Persist and replay assistant text that accompanies a tool batch.
   - [x] Receive Anthropic text and fragmented tool arguments over SSE.
   - [x] Add buffered generic OpenAI Responses requests, assistant text before function calls, and function-output replay.
-  - [ ] Port Codex OAuth, Responses streaming, endpoint routing quirks, reasoning and encrypted-item replay, cache and reasoning controls, and full request policy.
+  - [x] Stream generic OpenAI Responses text and replay completed function calls after a successful terminal event.
+  - [ ] Port Codex OAuth, endpoint routing quirks, reasoning and encrypted-item replay, cache and reasoning controls, and full request policy.
 - [ ] **Agent behavior.** Port prompts, context assembly and compaction, memory,
   budgets, delegation, and recovery. Compare replay, ordering, and persisted
   results at public entry points.
