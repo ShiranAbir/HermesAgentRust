@@ -2,6 +2,7 @@
 
 mod directory;
 mod fixture;
+mod gateway;
 mod model;
 mod patch;
 mod profiles;
@@ -107,6 +108,8 @@ enum Action {
         #[command(subcommand)]
         action: ProfileAction,
     },
+    /// Serve gateway health routes and authenticated model listing.
+    Gateway,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -455,6 +458,11 @@ async fn main() -> Result<()> {
                     }
                 }
             }
+        }
+        Action::Gateway => {
+            let profile_root = profiles.select(cli.profile.as_deref())?;
+            let profile_name = gateway::selected_profile_name(&profile_root);
+            gateway::run(profile_name.as_deref()).await?;
         }
     }
 
