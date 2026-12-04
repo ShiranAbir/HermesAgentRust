@@ -17,6 +17,7 @@ MODEL = "claude-3-5-haiku-20241022"
 TOOL_REPLY = {
     "stop_reason": "tool_use",
     "content": [
+        {"type": "text", "text": "I will check twice."},
         {"type": "tool_use", "id": "toolu_one", "name": "fixture_echo", "input": {"text": "first"}},
         {"type": "tool_use", "id": "toolu_two", "name": "fixture_echo", "input": {"text": "second"}},
     ],
@@ -44,7 +45,7 @@ def response(reply):
 history = [{"role": "user", "content": "Hi"}]
 initial = transport.build_kwargs(model, history, tools, max_tokens=None)
 normalized = transport.normalize_response(response(tool_reply))
-history.append({"role": "assistant", "tool_calls": [
+history.append({"role": "assistant", "content": normalized.content, "tool_calls": [
     {"id": call.id, "type": "function",
      "function": {"name": call.name, "arguments": call.arguments}}
     for call in normalized.tool_calls

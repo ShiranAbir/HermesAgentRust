@@ -72,7 +72,9 @@ impl ToolDispatcher for Tool {
 
     async fn invoke(&self, call: &ToolCall, _: &[Message]) -> Result<String, AdapterError> {
         let history = self.history.lock().unwrap();
-        assert!(matches!(&history[1], Message::AssistantToolCalls { calls } if calls.len() == 2));
+        assert!(
+            matches!(&history[1], Message::AssistantToolCalls { calls, .. } if calls.len() == 2)
+        );
         self.invoked.lock().unwrap().push(call.id.clone());
         if call.id == "second" {
             assert!(
@@ -109,6 +111,7 @@ async fn retry_uses_persisted_intent_and_skips_recorded_results() {
     };
     let mut model = Script(Some(ModelReply::ToolCalls {
         calls: calls.to_vec(),
+        content: None,
     }));
     let result = run_turn(
         &mut store,

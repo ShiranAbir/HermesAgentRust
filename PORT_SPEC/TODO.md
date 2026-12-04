@@ -86,6 +86,7 @@ Track the port against Nous Research Hermes Agent at
   port authentication, adapters, streaming, mixed text and tools, retry and
   fallback, limits, usage, and error behavior. Compare request and event traces.
   - [x] Send buffered Anthropic Messages requests and replay parallel tools.
+  - [x] Persist and replay assistant text that accompanies a tool batch.
 - [ ] **Agent behavior.** Port prompts, context assembly and compaction, memory,
   budgets, delegation, and recovery. Compare replay, ordering, and persisted
   results at public entry points.

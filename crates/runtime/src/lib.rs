@@ -146,7 +146,10 @@ pub enum TurnInput {
 
 enum ModelStep {
     Text(String),
-    Tools(Vec<ToolCall>),
+    Tools {
+        calls: Vec<ToolCall>,
+        content: Option<String>,
+    },
 }
 
 pub struct CommittedTurn {
@@ -194,7 +197,7 @@ pub async fn run_turn(
                 return Err(TurnError::NoPendingInput);
             }
             for message in turn_tail {
-                if let Message::AssistantToolCalls { calls } = message {
+                if let Message::AssistantToolCalls { calls, .. } = message {
                     call_ids.extend(calls.iter().map(|call| call.id.clone()));
                 }
             }
@@ -254,7 +257,15 @@ pub async fn run_turn(
                     }
                     Ok(ModelStep::Text(output.response))
                 }
-                ModelReply::ToolCalls { calls } => Ok(ModelStep::Tools(calls)),
+                ModelReply::ToolCalls { calls, content } => {
+                    if let Some(content) = content.filter(|text| !text.trim().is_empty()) {
+                        output.push(content).await?;
+                    }
+                    Ok(ModelStep::Tools {
+                        calls,
+                        content: (!output.response.trim().is_empty()).then_some(output.response),
+                    })
+                }
             }
         };
         let outcome = tokio::select! {
@@ -277,7 +288,7 @@ pub async fn run_turn(
                     response,
                 });
             }
-            ModelStep::Tools(calls) => {
+            ModelStep::Tools { calls, content } => {
                 if calls.is_empty()
                     || calls
                         .iter()
@@ -287,6 +298,7 @@ pub async fn run_turn(
                 }
                 let intent = Message::AssistantToolCalls {
                     calls: calls.clone(),
+                    content,
                 };
                 let calls = prepare_tools(calls, tools)?;
                 session
@@ -320,7 +332,7 @@ fn pending_tools(tail: &[Message]) -> Result<Vec<ToolCall>, TurnError> {
             .enumerate()
             .rev()
             .find_map(|(index, message)| match message {
-                Message::AssistantToolCalls { calls } => Some((index, calls)),
+                Message::AssistantToolCalls { calls, .. } => Some((index, calls)),
                 _ => None,
             })
     else {

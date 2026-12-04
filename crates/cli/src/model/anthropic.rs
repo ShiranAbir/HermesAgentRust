@@ -108,13 +108,21 @@ fn messages(history: &[Message], tools_enabled: bool) -> io::Result<Vec<Value>> 
                 "assistant",
                 json!([text_block(nonblank(content, "(empty message)"))]),
             ),
-            Message::AssistantToolCalls { calls } if tools_enabled => (
-                "assistant",
-                Value::Array(calls.iter().map(|call| json!({
+            Message::AssistantToolCalls { calls, content } if tools_enabled => {
+                let mut blocks = Vec::with_capacity(calls.len() + usize::from(content.is_some()));
+                if let Some(content) = content {
+                    blocks.push(text_block(content.as_str()));
+                }
+                blocks.extend(calls.iter().map(|call| json!({
                     "type": "tool_use", "id": call.id, "name": call.name, "input": call.arguments,
-                })).collect()),
-            ),
-            Message::Tool { tool_call_id, content, .. } if tools_enabled => (
+                })));
+                ("assistant", Value::Array(blocks))
+            }
+            Message::Tool {
+                tool_call_id,
+                content,
+                ..
+            } if tools_enabled => (
                 "user",
                 json!([{
                     "type": "tool_result",
@@ -122,7 +130,11 @@ fn messages(history: &[Message], tools_enabled: bool) -> io::Result<Vec<Value>> 
                     "content": if content.is_empty() { "(no output)" } else { content },
                 }]),
             ),
-            _ => return Err(io::Error::other("enable a toolset to replay a tool session")),
+            _ => {
+                return Err(io::Error::other(
+                    "enable a toolset to replay a tool session",
+                ));
+            }
         };
         if let Some(previous) = messages.last_mut()
             && previous["role"] == role
@@ -188,7 +200,8 @@ impl Reply {
         let mut calls = Vec::new();
         for block in self.content {
             match block {
-                Block::Text { text } => chunks.push(text),
+                Block::Text { text } if calls.is_empty() => chunks.push(text),
+                Block::Text { text } if text.trim().is_empty() => {}
                 Block::ToolUse { id, name, input }
                     if !id.trim().is_empty() && !name.trim().is_empty() && input.is_object() =>
                 {
@@ -206,12 +219,9 @@ impl Reply {
             }
         }
         match self.stop_reason.as_str() {
-            "tool_use"
-                if tools_enabled
-                    && !calls.is_empty()
-                    && chunks.iter().all(|text| text.trim().is_empty()) =>
-            {
-                Ok(ModelReply::ToolCalls { calls })
+            "tool_use" if tools_enabled && !calls.is_empty() => {
+                let content = (!chunks.is_empty()).then(|| chunks.join("\n"));
+                Ok(ModelReply::ToolCalls { calls, content })
             }
             "end_turn" | "stop_sequence" if calls.is_empty() && !chunks.is_empty() => {
                 Ok(ModelReply::Text {

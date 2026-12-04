@@ -147,8 +147,16 @@ schemas, and ordered tool-result blocks in the following user message.
 `tests/compare_anthropic_messages.py` compares two loopback requests, a
 parallel tool batch, and a multi-block text response against the pinned
 `AnthropicTransport`. The Rust fixture checks the request path and headers.
-Automatic endpoint selection, streaming, OAuth, thinking and mixed replies,
+Automatic endpoint selection, streaming, OAuth, and thinking,
 live service validation, and usage reporting remain open.
+
+OpenAI-compatible buffered and streamed replies and buffered Anthropic
+replies preserve assistant text alongside the tool batch. SQLite stores
+the text with the recorded calls, including across interrupted tool runs.
+Existing transcript rows without preambles remain readable. The terminal
+shows the preamble before tool output and separates it from the committed
+response. Anthropic comparisons cover text preceding native tool blocks.
+Anthropic's interleaved text and tool ordering requires separate support.
 
 ## Native todo toolset
 

@@ -73,12 +73,12 @@ impl Completions {
                     Message::Assistant { content } => {
                         json!({"role": "assistant", "content": content})
                     }
-                    Message::AssistantToolCalls { calls } if tools_enabled => {
+                    Message::AssistantToolCalls { calls, content } if tools_enabled => {
                         let calls: Vec<_> = calls.iter().map(|call| json!({
                             "id": call.id, "type": "function",
                             "function": {"name": call.name, "arguments": call.arguments.to_string()}
                         })).collect();
-                        json!({"role": "assistant", "content": null, "tool_calls": calls})
+                        json!({"role": "assistant", "content": content, "tool_calls": calls})
                     }
                     Message::Tool {
                         tool_call_id,
@@ -129,16 +129,15 @@ impl Completions {
         if tools_enabled
             && reason.is_some_and(|reason| reason.eq_ignore_ascii_case("tool_calls"))
             && !calls.is_empty()
-            && message
-                .content
-                .as_deref()
-                .is_none_or(|text| text.trim().is_empty())
         {
             let calls = calls
                 .into_iter()
                 .map(WireCall::into_call)
                 .collect::<Result<_, _>>()?;
-            return Ok(ModelReply::ToolCalls { calls });
+            return Ok(ModelReply::ToolCalls {
+                calls,
+                content: message.content,
+            });
         }
         if !calls.is_empty() || !reason.is_none_or(|reason| reason.eq_ignore_ascii_case("stop")) {
             return Err(
@@ -274,7 +273,6 @@ async fn read_stream(
     let mut events = Box::pin(chunks.eventsource());
     let mut finish = None;
     let mut calls = BTreeMap::<usize, PartialCall>::new();
-    let mut has_text = false;
     while let Some(event) = events.next().await {
         let event = event.map_err(|error| match error {
             EventStreamError::Transport(source) => source,
@@ -322,7 +320,6 @@ async fn read_stream(
                 }
             }
             if let Some(content) = delta.content {
-                has_text |= !content.trim().is_empty();
                 output.push(content).await?;
             }
             finish = choice.finish_reason;
@@ -332,14 +329,15 @@ async fn read_stream(
         Some(reason) if reason.eq_ignore_ascii_case("stop") && calls.is_empty() => {
             Ok(ModelReply::Text { chunks: Vec::new() })
         }
-        Some(reason)
-            if reason.eq_ignore_ascii_case("tool_calls") && !calls.is_empty() && !has_text =>
-        {
+        Some(reason) if reason.eq_ignore_ascii_case("tool_calls") && !calls.is_empty() => {
             let calls = calls
                 .into_values()
                 .map(|call| parse_call(call.id, call.name, &call.arguments))
                 .collect::<Result<_, _>>()?;
-            Ok(ModelReply::ToolCalls { calls })
+            Ok(ModelReply::ToolCalls {
+                calls,
+                content: None,
+            })
         }
         _ => Err(io::Error::other("model stream ended without a completed supported reply").into()),
     }
