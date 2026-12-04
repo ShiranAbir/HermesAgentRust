@@ -65,7 +65,7 @@ impl Snapshot {
                 } => {
                     results.push((tool_call_id, content));
                 }
-                Message::AssistantToolCalls { calls } => {
+                Message::AssistantToolCalls { calls, .. } => {
                     for (id, content) in results.drain(..) {
                         if calls.iter().any(|call| {
                             call.id == *id && matches!(call.name.as_str(), "todo_list" | "todo")

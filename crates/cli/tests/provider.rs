@@ -244,7 +244,7 @@ fn streamed_tool_fragments_replay_in_call_index_order() {
             assert_eq!(request["tools"][0]["function"]["name"], "fixture_echo");
             let frames = if turn == 0 {
                 vec![
-                    json!({"choices":[{"index":0,"delta":{"tool_calls":[
+                    json!({"choices":[{"index":0,"delta":{"content":"Checking twice.","tool_calls":[
                         {"index":1,"id":"second","type":"function","function":{"name":"fixture_echo","arguments":"{\"text\":\"b"}},
                         {"index":0,"id":"first","type":"function","function":{"name":"fixture_echo","arguments":"{\"text\":\"a"}}
                     ]}}]}),
@@ -256,6 +256,7 @@ fn streamed_tool_fragments_replay_in_call_index_order() {
             } else {
                 let messages = request["messages"].as_array().unwrap();
                 assert_eq!(messages.len(), 4);
+                assert_eq!(messages[1]["content"], "Checking twice.");
                 assert_eq!(messages[1]["tool_calls"][0]["id"], "first");
                 assert_eq!(messages[1]["tool_calls"][1]["id"], "second");
                 assert_eq!(
@@ -309,8 +310,9 @@ fn streamed_tool_fragments_replay_in_call_index_order() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(events[0]["id"], "first");
-    assert_eq!(events[2]["id"], "second");
+    assert_eq!(events[0]["delta"], "Checking twice.");
+    assert_eq!(events[1]["id"], "first");
+    assert_eq!(events[3]["id"], "second");
     assert_eq!(events.last().unwrap()["response"], "Done");
 }
 
@@ -323,7 +325,7 @@ fn provider_advertises_and_invokes_only_the_selected_native_toolset() {
         let schema: serde_json::Value =
             serde_json::from_str(include_str!("../src/todo_schema.json")).unwrap();
         for (step, body) in [
-            r#"{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"id":"out-of-scope","type":"function","function":{"name":"fixture_echo","arguments":"{}"}},{"id":"todo-1","type":"function","function":{"name":"todo_list","arguments":"{}"}}]}}]}"#,
+            r#"{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":"I will check the list.","tool_calls":[{"id":"out-of-scope","type":"function","function":{"name":"fixture_echo","arguments":"{}"}},{"id":"todo-1","type":"function","function":{"name":"todo_list","arguments":"{}"}}]}}]}"#,
             r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"No tasks."}}]}"#,
         ].into_iter().enumerate() {
             let (mut socket, _) = listener.accept().unwrap();
@@ -336,6 +338,7 @@ fn provider_advertises_and_invokes_only_the_selected_native_toolset() {
                 serde_json::json!([{"type": "function", "function": schema}])
             );
             if step == 1 {
+                assert_eq!(request["messages"][1]["content"], "I will check the list.");
                 let blocked = &request["messages"][2];
                 assert_eq!(blocked["role"], "tool");
                 assert_eq!(blocked["tool_call_id"], "out-of-scope");
@@ -375,6 +378,6 @@ fn provider_advertises_and_invokes_only_the_selected_native_toolset() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(output.stdout, b"No tasks.\n");
+    assert_eq!(output.stdout, b"I will check the list.\nNo tasks.\n");
     server.join().unwrap();
 }

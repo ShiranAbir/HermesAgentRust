@@ -127,6 +127,7 @@ async fn recovery_after_cancellation_or_failed_result_commit() {
             expected: vec![user.clone()],
             reply: Some(ModelReply::ToolCalls {
                 calls: calls.clone(),
+                content: Some("I will inspect the result first.".into()),
             }),
         };
         let result = run_turn(
@@ -157,7 +158,13 @@ async fn recovery_after_cancellation_or_failed_result_commit() {
         drop(session);
 
         let mut reopened = SqliteSession::open(root, id.clone(), true).await.unwrap();
-        let mut expected = vec![user, Message::AssistantToolCalls { calls }];
+        let mut expected = vec![
+            user,
+            Message::AssistantToolCalls {
+                calls,
+                content: Some("I will inspect the result first.".into()),
+            },
+        ];
         assert_eq!(reopened.load().await.unwrap(), expected);
         assert_eq!(
             reopened.started_tool().await.unwrap().as_deref(),
@@ -246,6 +253,7 @@ async fn cancellation_during_approval_leaves_no_execution_checkpoint() {
             expected: vec![user.clone()],
             reply: Some(ModelReply::ToolCalls {
                 calls: calls.clone(),
+                content: None,
             }),
         },
         &ExternalTool {
@@ -272,7 +280,14 @@ async fn cancellation_during_approval_leaves_no_execution_checkpoint() {
         content: serde_json::json!({"error": "This tool call requires human approval, but no approval channel is available."}).to_string(),
         effect_disposition: Some(EffectDisposition::None),
     };
-    let expected = vec![user, Message::AssistantToolCalls { calls }, blocked];
+    let expected = vec![
+        user,
+        Message::AssistantToolCalls {
+            calls,
+            content: None,
+        },
+        blocked,
+    ];
     assert_eq!(reopened.load().await.unwrap(), expected[..2]);
     run_turn(
         &mut reopened,
@@ -336,6 +351,7 @@ async fn scope_and_approval_refusals_precede_the_next_approved_call() {
         user.clone(),
         Message::AssistantToolCalls {
             calls: calls.clone(),
+            content: None,
         },
         out_of_scope,
         blocked,
@@ -346,7 +362,10 @@ async fn scope_and_approval_refusals_precede_the_next_approved_call() {
         &mut session,
         &mut ModelStep {
             expected: vec![user],
-            reply: Some(ModelReply::ToolCalls { calls }),
+            reply: Some(ModelReply::ToolCalls {
+                calls,
+                content: None,
+            }),
         },
         &tools,
         TurnInput::New("hello".into()),

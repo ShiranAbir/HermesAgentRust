@@ -299,7 +299,20 @@ async fn main() -> Result<()> {
 }
 
 fn render(mut events: mpsc::Receiver<TurnEvent>, json: bool) -> Result<()> {
+    let mut open_text_line = false;
     while let Some(event) = events.blocking_recv() {
+        if !json {
+            match &event {
+                TurnEvent::Text { delta } if !delta.is_empty() => {
+                    open_text_line = !delta.ends_with('\n');
+                }
+                TurnEvent::ToolStarted { .. } | TurnEvent::ToolBlocked { .. } if open_text_line => {
+                    writeln!(io::stdout().lock())?;
+                    open_text_line = false;
+                }
+                _ => {}
+            }
+        }
         write_event(event, json)?;
     }
     Ok(())

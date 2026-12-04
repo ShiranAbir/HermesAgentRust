@@ -76,6 +76,8 @@ pub enum Message {
     },
     AssistantToolCalls {
         calls: Vec<ToolCall>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content: Option<String>,
     },
     Tool {
         tool_call_id: String,
@@ -88,8 +90,14 @@ pub enum Message {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ModelReply {
-    Text { chunks: Vec<String> },
-    ToolCalls { calls: Vec<ToolCall> },
+    Text {
+        chunks: Vec<String>,
+    },
+    ToolCalls {
+        calls: Vec<ToolCall>,
+        #[serde(default)]
+        content: Option<String>,
+    },
 }
 
 #[derive(Debug, Serialize)]
