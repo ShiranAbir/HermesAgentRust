@@ -1,19 +1,28 @@
 use std::env;
 use std::future::Future;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::ApiMode;
+use crate::model::{ChatModel, Completions, Messages, Responses};
+use crate::profiles;
+use crate::tools::Tools;
 use anyhow::{Context, Result, ensure};
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
+use hermes_config::model::ModelConfig;
+use hermes_runtime::{TurnInput, TurnLimits, run_turn};
+use hermes_sqlite::SqliteSession;
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 const DEFAULT_HOST: &str = "127.0.0.1";
 const DEFAULT_PORT: u16 = 8642;
@@ -26,10 +35,11 @@ const VERSION: &str = match option_env!("HERMES_VERSION") {
 struct GatewayState {
     api_key: Arc<str>,
     model_name: Arc<str>,
+    profile_root: PathBuf,
 }
 
 impl GatewayState {
-    fn from_environment(profile_name: Option<&str>) -> Result<Self> {
+    fn from_environment(profile_name: Option<&str>, profile_root: PathBuf) -> Result<Self> {
         let api_key = env::var("API_SERVER_KEY").unwrap_or_default();
         ensure!(
             has_usable_api_key(&api_key),
@@ -42,6 +52,7 @@ impl GatewayState {
         Ok(Self {
             api_key: Arc::from(api_key.trim()),
             model_name: Arc::from(model_name),
+            profile_root,
         })
     }
 }
@@ -59,8 +70,8 @@ fn resolve_model_name(profile_name: Option<&str>, explicit: Option<&str>) -> Str
         .unwrap_or_else(|| "hermes-agent".to_owned())
 }
 
-pub async fn run(profile_name: Option<&str>) -> Result<()> {
-    let state = GatewayState::from_environment(profile_name)?;
+pub async fn run(profile_name: Option<&str>, profile_root: PathBuf) -> Result<()> {
+    let state = GatewayState::from_environment(profile_name, profile_root)?;
     let host = env::var("API_SERVER_HOST")
         .ok()
         .filter(|host| !host.trim().is_empty())
@@ -101,7 +112,142 @@ fn router(state: GatewayState) -> Router {
         .route("/health", get(health))
         .route("/v1/health", get(health))
         .route("/v1/models", get(models))
+        .route("/v1/chat/completions", post(chat_completions))
         .with_state(state)
+}
+
+#[derive(serde::Deserialize)]
+struct ChatRequest {
+    messages: Vec<ChatMessage>,
+    model: Option<String>,
+    stream: Option<bool>,
+}
+
+#[derive(serde::Deserialize)]
+struct ChatMessage {
+    role: String,
+    content: Option<String>,
+}
+
+async fn chat_completions(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    payload: Result<Json<ChatRequest>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    if !authorized(&headers, &state.api_key) {
+        return auth_error();
+    }
+    let request = match payload {
+        Ok(Json(request)) => request,
+        Err(_) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "Invalid request body",
+                "invalid_request_error",
+            );
+        }
+    };
+    if request.stream == Some(true) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "Streaming is not supported by this gateway route",
+            "invalid_request_error",
+        );
+    }
+    let [message] = request.messages.as_slice() else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "Exactly one user message is supported",
+            "invalid_request_error",
+        );
+    };
+    if message.role != "user" {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "A plain-text user message is required",
+            "invalid_request_error",
+        );
+    }
+    let Some(content) = message
+        .content
+        .as_deref()
+        .filter(|content| !content.trim().is_empty())
+    else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "A plain-text user message is required",
+            "invalid_request_error",
+        );
+    };
+    match run_gateway_turn(&state.profile_root, content.to_owned()).await {
+        Ok((session_id, answer)) => Json(json!({
+            "id": format!("chatcmpl-{session_id}"),
+            "object": "chat.completion",
+            "created": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
+            "model": request.model.as_deref().map(str::trim).filter(|model| !model.is_empty()).unwrap_or(state.model_name.as_ref()),
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": answer}, "finish_reason": "stop"}],
+        })).into_response(),
+        Err(_) => api_error(StatusCode::BAD_GATEWAY, "The configured model request failed", "model_error"),
+    }
+}
+
+async fn run_gateway_turn(profile_root: &Path, content: String) -> Result<(String, String)> {
+    let config = ModelConfig::parse(&profiles::read_config(profile_root)?)
+        .context("read selected profile model settings")?;
+    let base_url = config
+        .base_url
+        .context("model.base_url is required for the gateway")?;
+    let model_name = config
+        .model
+        .context("model.default is required for the gateway")?;
+    let tools = Tools::new(false, &[], None, profile_root);
+    let definitions = tools.definitions()?;
+    let mode = ApiMode::resolve(None, config.api_mode.as_deref(), &base_url)?;
+    let mut model = match mode {
+        ApiMode::ChatCompletions => {
+            ChatModel::Completions(Completions::new(&base_url, model_name, false, definitions)?)
+        }
+        ApiMode::AnthropicMessages => {
+            ChatModel::Messages(Messages::new(&base_url, model_name, false, definitions)?)
+        }
+        ApiMode::CodexResponses => {
+            ChatModel::Responses(Responses::new(&base_url, model_name, false, definitions)?)
+        }
+    };
+    let id = hermes_contracts::SessionId::new_interactive();
+    let mut session = SqliteSession::open(profile_root.to_path_buf(), id, false)
+        .await
+        .map_err(anyhow::Error::from_boxed)
+        .context("open gateway session")?;
+    let (sender, mut receiver) = mpsc::channel(16);
+    let turn = run_turn(
+        &mut session,
+        &mut model,
+        &tools,
+        TurnInput::New(content),
+        sender,
+        CancellationToken::new(),
+        TurnLimits {
+            max_model_calls: 1,
+            timeout: std::time::Duration::from_secs(60),
+        },
+    );
+    let drain = async { while receiver.recv().await.is_some() {} };
+    let (outcome, ()) = tokio::join!(turn, drain);
+    let outcome = outcome.context("run gateway model turn")?;
+    Ok((outcome.session_id.to_string(), outcome.response))
+}
+
+fn api_error(status: StatusCode, message: &str, kind: &str) -> Response {
+    (
+        status,
+        Json(json!({"error": {"message": message, "type": kind}})),
+    )
+        .into_response()
+}
+
+fn auth_error() -> Response {
+    (StatusCode::UNAUTHORIZED, Json(json!({"error": {"message": "Invalid gateway API key (API_SERVER_KEY)", "type": "gateway_auth_error", "code": "gateway_auth_failed"}}))).into_response()
 }
 
 async fn health() -> Json<Value> {

@@ -6,6 +6,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 
 use serde_json::{Value, json};
 use tempfile::tempdir;
@@ -201,6 +203,151 @@ async fn gateway_cli_serves_health_and_authenticated_profile_models_then_shuts_d
         child.0.kill().unwrap();
         child.0.wait().unwrap();
     }
+}
+
+#[tokio::test]
+async fn gateway_chat_completions_uses_profile_provider_and_commits_session() {
+    const KEY: &str = "synthetic-gateway-key-32-characters";
+    let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let provider_addr = provider.local_addr().unwrap();
+    let provider_task = tokio::spawn(async move {
+        let (mut stream, _) = provider.accept().await.unwrap();
+        let mut bytes = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        let header_end;
+        loop {
+            let count = stream.read(&mut chunk).await.unwrap();
+            assert!(count > 0);
+            bytes.extend_from_slice(&chunk[..count]);
+            if let Some(index) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                header_end = index + 4;
+                break;
+            }
+        }
+        let headers = String::from_utf8_lossy(&bytes[..header_end]).to_ascii_lowercase();
+        assert!(headers.starts_with("post /v1/chat/completions "));
+        assert!(headers.contains("authorization: bearer provider-secret"));
+        let length = headers
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length: "))
+            .unwrap()
+            .trim()
+            .parse::<usize>()
+            .unwrap();
+        while bytes.len() < header_end + length {
+            let count = stream.read(&mut chunk).await.unwrap();
+            assert!(count > 0);
+            bytes.extend_from_slice(&chunk[..count]);
+        }
+        let request: Value =
+            serde_json::from_slice(&bytes[header_end..header_end + length]).unwrap();
+        assert_eq!(request["model"], "profile-model");
+        assert_eq!(
+            request["messages"],
+            json!([{"role":"user","content":"Say hello"}])
+        );
+        assert_eq!(request["stream"], false);
+        assert!(request.get("tools").is_none());
+        let body = r#"{"choices":[{"message":{"role":"assistant","content":"Hello from provider"},"finish_reason":"stop"}]}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+    });
+
+    let state = tempdir().unwrap();
+    let state_dir = state.path().canonicalize().unwrap();
+    let profile = state_dir.join("profiles/coder");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(
+        profile.join("config.yaml"),
+        format!("model:\n  default: profile-model\n  base_url: http://{provider_addr}/v1/\n"),
+    )
+    .unwrap();
+    let stderr_path = state_dir.join("gateway.stderr");
+    let stderr = std::fs::File::create(&stderr_path).unwrap();
+    let mut child = ChildGuard(
+        hermes_command()
+            .env("API_SERVER_HOST", "127.0.0.1")
+            .env("API_SERVER_PORT", "0")
+            .env("API_SERVER_KEY", KEY)
+            .env("HERMES_CHAT_COMPLETIONS_API_KEY", "provider-secret")
+            .arg("--state-dir")
+            .arg(&state_dir)
+            .arg("--profile")
+            .arg("coder")
+            .arg("gateway")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(stderr))
+            .spawn()
+            .unwrap(),
+    );
+    let base = wait_for_gateway_address(&mut child.0, &stderr_path);
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let url = format!("{base}/v1/chat/completions");
+    let unauthorized = client
+        .post(&url)
+        .json(&json!({"messages":[{"role":"user","content":"Say hello"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauthorized.status(), reqwest::StatusCode::UNAUTHORIZED);
+    assert!(!profile.join("sessions.sqlite3").exists());
+    let streaming = client
+        .post(&url)
+        .bearer_auth(KEY)
+        .json(&json!({
+            "model":"profile-model",
+            "messages":[{"role":"user","content":"Say hello"}],
+            "stream":true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(streaming.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        streaming.json::<Value>().await.unwrap()["error"]["type"],
+        "invalid_request_error"
+    );
+    assert!(!profile.join("sessions.sqlite3").exists());
+    let response = client
+        .post(&url)
+        .bearer_auth(KEY)
+        .json(&json!({
+            "model":"attacker-selected-model", "base_url":"http://127.0.0.1:1/", "tools":[{}],
+            "messages":[{"role":"user","content":"Say hello"}], "stream":false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["object"], "chat.completion");
+    assert_eq!(body["model"], "attacker-selected-model");
+    assert_eq!(
+        body["choices"][0]["message"]["content"],
+        "Hello from provider"
+    );
+    provider_task.await.unwrap();
+    let database = rusqlite::Connection::open(profile.join("sessions.sqlite3")).unwrap();
+    let messages = database
+        .prepare("SELECT payload FROM messages ORDER BY sequence")
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let messages: Vec<Value> = messages
+        .iter()
+        .map(|value| serde_json::from_str(value).unwrap())
+        .collect();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0]["content"], "Say hello");
+    assert_eq!(messages[1]["content"], "Hello from provider");
 }
 
 #[test]

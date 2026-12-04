@@ -653,6 +653,7 @@ dependencies = [
  "hermes-sqlite",
  "regex",
  "reqwest",
+ "rusqlite",
  "saphyr-parser",
  "serde",
  "serde_json",

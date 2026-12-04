@@ -462,7 +462,7 @@ async fn main() -> Result<()> {
         Action::Gateway => {
             let profile_root = profiles.select(cli.profile.as_deref())?;
             let profile_name = gateway::selected_profile_name(&profile_root);
-            gateway::run(profile_name.as_deref()).await?;
+            gateway::run(profile_name.as_deref(), profile_root).await?;
         }
     }
 
