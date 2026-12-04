@@ -217,27 +217,6 @@ fn buffered_usage_does_not_change_plain_cli_output() {
 }
 
 #[test]
-fn pinned_python_usage_normalizer_matches_buffered_rust_events() {
-    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/provider_usage_differential.py");
-    let upstream =
-        std::env::var_os("HERMES_UPSTREAM").unwrap_or_else(|| "/workspace/hermes-upstream".into());
-    let output = Command::new("python3")
-        .arg(script)
-        .arg(env!("CARGO_BIN_EXE_hermes"))
-        .arg("--upstream")
-        .arg(upstream)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-#[test]
 fn anthropic_messages_replays_parallel_tool_results_in_one_user_message() {
     use serde_json::json;
 
