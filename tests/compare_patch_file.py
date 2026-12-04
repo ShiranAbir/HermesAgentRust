@@ -28,10 +28,15 @@ print(json.dumps(results))
 def compare(upstream, binary, root):
     workspace = root / "workspace"
     reference = root / "reference"
+    heavy_indent = b" " * (4 * 1024 * 1024)
     original = {
         "sample.txt": b"alpha\nmarker\nmarker\nomega\n",
         "data.json": b'{"number":1}\n',
         "header.txt": b"Authorization: Bearer Synthetic123456789\nexample\n",
+        "trimmed.txt": b"  fn greet() {\n    return 1;   \n}\n",
+        "ambiguous.txt": b"  repeated\n\n    repeated\n",
+        "whitespace.txt": b"x\n",
+        "heavy.txt": heavy_indent + b"x\n" + heavy_indent + b"x",
     }
     for directory in (workspace, reference):
         directory.mkdir()
@@ -47,6 +52,27 @@ def compare(upstream, binary, root):
         ("patch", {"path": "data.json", "old_string": "1", "new_string": "]"}),
         ("patch", {"path": "missing.txt", "old_string": "missing", "new_string": ""}),
         ("patch", {"path": "header.txt", "old_string": "example", "new_string": "updated"}),
+        ("patch", {
+            "path": "trimmed.txt",
+            "old_string": "fn greet() {\n  return 1;\n}",
+            "new_string": "fn greet() {\n  return 2;\n}",
+        }),
+        ("patch", {
+            "path": "whitespace.txt",
+            "old_string": " " * 32 + "x",
+            "new_string": "y",
+        }),
+        ("patch", {
+            "path": "heavy.txt",
+            "old_string": "x ",
+            "new_string": "x\nx",
+            "replace_all": True,
+        }),
+        ("patch", {
+            "path": "ambiguous.txt",
+            "old_string": "repeated",
+            "new_string": "changed",
+        }),
     ]
     actual = run_rust(binary, root, workspace, [
         {"id": str(index), "name": name, "arguments": arguments}
@@ -55,6 +81,14 @@ def compare(upstream, binary, root):
     expected = json.loads(run(sys.executable, "-c", REFERENCE, reference, json.dumps(calls),
                               cwd=upstream, env=reference_env(root)))
     for index, (name, _) in enumerate(calls):
+        # The Rust workspace tool caps persisted files at 16 MiB. The pinned
+        # Python writer accepts this deliberately over-limit replacement, so
+        # assert the safer bounded refusal explicitly instead of requiring parity.
+        if index == 11:
+            check_equal("over-limit replace_all was refused", actual[index].get("success"), False)
+            check_equal("over-limit refusal retained its reason",
+                        "workspace file size limit" in actual[index].get("error", ""), True)
+            continue
         if name == "write_file":
             keys = ("stale_write_blocked", "verified", "bytes_written")
         elif name == "patch":
@@ -63,11 +97,17 @@ def compare(upstream, binary, root):
             keys = ("content",)
         for key in keys:
             check_equal(f"edit {index} field {key}", actual[index].get(key), expected[index].get(key))
-    for index in (1, 4):
+    for index in (1, 4, 9, 10):
         check_equal(f"edit {index} diff", actual[index]["diff"].replace(str(workspace), "WORKSPACE"),
                     expected[index]["diff"].replace(str(reference), "WORKSPACE"))
-    check_equal("redacts credentials in diff", "Synthetic123456789" in actual[-1]["diff"], False)
+    check_equal("redacts credentials in diff", "Synthetic123456789" in actual[8]["diff"], False)
     for name in original:
+        if name == "heavy.txt":
+            check_equal("over-limit Rust source remained unchanged",
+                        (workspace / name).read_bytes(), original[name])
+            check_equal("Python accepted a result above the Rust file limit",
+                        (reference / name).stat().st_size > 16 * 1024 * 1024, True)
+            continue
         check_equal(f"file bytes of {name}", (workspace / name).read_bytes(),
                     (reference / name).read_bytes())
     check_equal("missing file remained absent", (workspace / "missing.txt").exists(), False)
@@ -83,7 +123,7 @@ def main():
     check_equal("upstream HEAD", run("git", "-C", upstream, "rev-parse", "HEAD"), UPSTREAM)
     with TemporaryDirectory(prefix="hermes-patch-file-parity-") as directory:
         compare(upstream, binary, Path(directory).resolve())
-    print("Nine literal patch and baseline cases agree with pinned Python Hermes.")
+    print("Twelve literal, line-trimmed, and baseline cases match pinned Python; the over-limit expansion is safely refused by Rust.")
 
 
 if __name__ == "__main__":

@@ -336,13 +336,20 @@ normalization and a candidate that supplies its own BOM. Python can sample
 files with multibyte text around the sample limit.
 
 The `patch` tool supports a unique literal edit or all literal matches
-in an existing workspace file. It shares write approval, path protections,
+in an existing workspace file. If no literal match exists, it also supports
+the pinned `line_trimmed` fallback: corresponding lines compare after trimming
+both ends, while replacement spans cover original lines so indentation,
+trailing whitespace, and line layout are retained. Replacement indentation
+is re-anchored to the matched file block. Literal matching remains first.
+Ambiguous matches fail unless `replace_all` is set; overlapping fallback
+spans always fail safely. Other fuzzy strategies remain open. It shares write approval, path protections,
 structured syntax validation, and atomic replacement. A patch can begin
 without a model read, and carries forward overwrite authority only if
 the model already knew the complete file. Patch diffs apply workspace
 redaction to both sides and are capped at 100,000 bytes.
 
-`tests/compare_patch_file.py` checks ambiguous and successful matches,
+`tests/compare_patch_file.py` checks ambiguous and successful literal and
+line-trimmed matches,
 write baselines, invalid JSON, missing files, and output bytes against
 pinned `patch_tool`. Rust also verifies diff redaction. The current scope
 uses literal matching. Fuzzy recovery, already-applied guidance, lint results,
