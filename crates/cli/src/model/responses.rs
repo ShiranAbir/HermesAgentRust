@@ -1,13 +1,14 @@
-use std::{env, io};
+use std::{collections::BTreeMap, env, io};
 
 use anyhow::{Result, ensure};
+use futures_util::StreamExt;
 use hermes_contracts::{Message, ModelReply, ToolCall};
 use hermes_runtime::{AdapterError, TextOutput};
 use reqwest::{Client, Url};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{model_endpoint, read_response};
+use super::{model_endpoint, read_response, response_events};
 
 pub struct Responses {
     client: Client,
@@ -15,13 +16,13 @@ pub struct Responses {
     model: String,
     key: Option<String>,
     tools: Vec<Value>,
+    stream: bool,
 }
 
 impl Responses {
     pub fn new(base_url: &str, model: String, stream: bool, tools: Vec<Value>) -> Result<Self> {
         let (client, mut endpoint) = model_endpoint(base_url)?;
         ensure!(!model.trim().is_empty(), "model name is empty");
-        ensure!(!stream, "codex_responses streaming is not supported yet");
         endpoint
             .path_segments_mut()
             .map_err(|()| anyhow::anyhow!("invalid model base path"))?
@@ -56,6 +57,7 @@ impl Responses {
             model,
             key,
             tools,
+            stream,
         })
     }
 
@@ -67,6 +69,9 @@ impl Responses {
         let tools_enabled = !self.tools.is_empty();
         let input = responses_input(history, tools_enabled)?;
         let mut body = json!({"model": self.model, "input": input, "store": false});
+        if self.stream {
+            body["stream"] = json!(true);
+        }
         if tools_enabled {
             body["tools"] = json!(self.tools);
         }
@@ -79,6 +84,9 @@ impl Responses {
             return Err(
                 io::Error::other(format!("model HTTP status {}", response.status())).into(),
             );
+        }
+        if self.stream {
+            return self.read_stream(response, _output, tools_enabled).await;
         }
         let bytes = read_response(response).await?;
         let response: ApiResponse = serde_json::from_slice(&bytes)
@@ -155,17 +163,239 @@ impl Responses {
             chunks: vec![content],
         })
     }
+
+    async fn read_stream(
+        &self,
+        response: reqwest::Response,
+        output: &mut TextOutput<'_>,
+        tools_enabled: bool,
+    ) -> Result<ModelReply, AdapterError> {
+        let mut events = Box::pin(response_events(response));
+        let mut terminal = false;
+        let mut text = String::new();
+        let mut completed_items = BTreeMap::<usize, OutputItem>::new();
+        let mut pending_calls = BTreeMap::<usize, PendingCall>::new();
+        let mut next_index = 0;
+        while let Some(event) = events.next().await {
+            let event = event?;
+            if event.event.eq_ignore_ascii_case("error") {
+                return Err(io::Error::other("Responses API stream emitted an error event").into());
+            }
+            let frame: Value = serde_json::from_str(&event.data)
+                .map_err(|_| io::Error::other("invalid Responses API stream event"))?;
+            let kind = frame
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or(&event.event);
+            match kind {
+                "response.output_text.delta" | "response.refusal.delta" => {
+                    if let Some(delta) = frame
+                        .get("delta")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        text.push_str(delta);
+                        output.push(delta.to_owned()).await?;
+                    }
+                }
+                "response.output_item.added" => {
+                    let index = frame
+                        .get("output_index")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize)
+                        .unwrap_or_else(|| {
+                            let value = next_index;
+                            next_index += 1;
+                            value
+                        });
+                    if let Some(item) = frame.get("item")
+                        && let Ok(item) = serde_json::from_value::<OutputItem>(item.clone())
+                        && item.kind == "function_call"
+                    {
+                        pending_calls.insert(index, PendingCall::from_item(item));
+                    }
+                }
+                "response.function_call_arguments.delta" => {
+                    let index = frame
+                        .get("output_index")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize)
+                        .or_else(|| {
+                            let item_id = frame.get("item_id").and_then(Value::as_str)?;
+                            pending_calls.iter().find_map(|(idx, call)| {
+                                (call.id.as_deref() == Some(item_id)).then_some(*idx)
+                            })
+                        });
+                    if let (Some(index), Some(delta)) =
+                        (index, frame.get("delta").and_then(Value::as_str))
+                        && let Some(call) = pending_calls.get_mut(&index)
+                    {
+                        call.arguments.push_str(delta);
+                    }
+                }
+                "response.function_call_arguments.done" => {
+                    let index = frame
+                        .get("output_index")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize)
+                        .or_else(|| {
+                            let item_id = frame.get("item_id").and_then(Value::as_str)?;
+                            pending_calls.iter().find_map(|(idx, call)| {
+                                (call.id.as_deref() == Some(item_id)).then_some(*idx)
+                            })
+                        });
+                    if let Some(call) = index.and_then(|idx| pending_calls.get_mut(&idx))
+                        && let Some(args) = frame.get("arguments").and_then(Value::as_str)
+                    {
+                        call.arguments = args.to_owned();
+                    }
+                }
+                "response.output_item.done" => {
+                    let index = frame
+                        .get("output_index")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize)
+                        .unwrap_or_else(|| {
+                            let value = next_index;
+                            next_index += 1;
+                            value
+                        });
+                    if let Some(item_value) = frame.get("item") {
+                        let mut item: OutputItem = serde_json::from_value(item_value.clone())
+                            .map_err(|_| {
+                                io::Error::other("invalid Responses API completed output item")
+                            })?;
+                        if item.kind == "function_call"
+                            && let Some(pending) = pending_calls.remove(&index)
+                            && item.arguments.is_none()
+                        {
+                            item.arguments = Some(pending.arguments);
+                        }
+                        completed_items.insert(index, item);
+                    }
+                }
+                "response.completed" => {
+                    let status = frame.pointer("/response/status").and_then(Value::as_str);
+                    if !status.is_some_and(|s| s.eq_ignore_ascii_case("completed")) {
+                        return Err(io::Error::other(
+                            "Responses API stream completed with a non-success status",
+                        )
+                        .into());
+                    }
+                    terminal = true;
+                    if let Some(items) = frame
+                        .pointer("/response/output")
+                        .and_then(Value::as_array)
+                        .filter(|items| !items.is_empty())
+                    {
+                        completed_items.clear();
+                        for (index, item) in items.iter().enumerate() {
+                            let item: OutputItem =
+                                serde_json::from_value(item.clone()).map_err(|_| {
+                                    io::Error::other("invalid Responses API terminal output")
+                                })?;
+                            completed_items.insert(index, item);
+                        }
+                    }
+                    break;
+                }
+                "response.failed" | "response.incomplete" => {
+                    return Err(io::Error::other(
+                        "Responses API stream did not complete successfully",
+                    )
+                    .into());
+                }
+                "error" => {
+                    return Err(
+                        io::Error::other("Responses API stream emitted an error event").into(),
+                    );
+                }
+                _ => {}
+            }
+        }
+        if !terminal {
+            return Err(
+                io::Error::other("Responses API stream ended before response.completed").into(),
+            );
+        }
+        let mut calls = Vec::new();
+        let mut terminal_text = String::new();
+        for item in completed_items.into_values() {
+            match item.kind.as_str() {
+                "message" if item.role.as_deref().is_none_or(|r| r == "assistant") => {
+                    let item_text = item
+                        .content
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|p| {
+                            if p.kind == "output_text" || p.kind == "refusal" {
+                                p.text.or(p.refusal)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect::<String>();
+                    if !item_text.is_empty() {
+                        terminal_text.push_str(&item_text);
+                    }
+                }
+                "function_call" => {
+                    if item
+                        .status
+                        .as_deref()
+                        .is_some_and(|status| !status.eq_ignore_ascii_case("completed"))
+                    {
+                        return Err(io::Error::other(
+                            "Responses API returned an incomplete function call",
+                        )
+                        .into());
+                    }
+                    let id = item
+                        .call_id
+                        .filter(|s| !s.trim().is_empty())
+                        .or(item.id)
+                        .unwrap_or_default();
+                    calls.push(parse_tool_call(
+                        id,
+                        item.name.unwrap_or_default(),
+                        &item.arguments.ok_or_else(|| {
+                            io::Error::other("Responses API function call has no arguments")
+                        })?,
+                    )?);
+                }
+                _ => {}
+            }
+        }
+        if !calls.is_empty() {
+            if !tools_enabled {
+                return Err(io::Error::other(
+                    "Responses API returned a function call without enabled tools",
+                )
+                .into());
+            }
+            return Ok(ModelReply::ToolCalls {
+                calls,
+                content: None,
+            });
+        }
+        if text.is_empty() && !terminal_text.is_empty() {
+            output.push(terminal_text).await?;
+        }
+        Ok(ModelReply::Text { chunks: Vec::new() })
+    }
 }
 
-fn official_openai_api_host(base_url: &str) -> bool {
-    let Ok(url) = Url::parse(base_url) else {
-        return false;
-    };
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    url.scheme() == "https" && (host == "api.openai.com" || host.ends_with(".api.openai.com"))
+struct PendingCall {
+    id: Option<String>,
+    arguments: String,
+}
+impl PendingCall {
+    fn from_item(item: OutputItem) -> Self {
+        Self {
+            id: item.id,
+            arguments: item.arguments.unwrap_or_default(),
+        }
+    }
 }
 
 fn nonempty_text(parts: Vec<String>) -> Option<String> {
@@ -250,6 +480,17 @@ struct OutputPart {
     kind: String,
     text: Option<String>,
     refusal: Option<String>,
+}
+
+fn official_openai_api_host(base_url: &str) -> bool {
+    let Ok(url) = Url::parse(base_url) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    url.scheme() == "https" && (host == "api.openai.com" || host.ends_with(".api.openai.com"))
 }
 
 #[cfg(test)]

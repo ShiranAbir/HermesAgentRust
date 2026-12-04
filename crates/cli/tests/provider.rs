@@ -366,6 +366,309 @@ fn failed_responses_do_not_echo_provider_error_body() {
 }
 
 #[test]
+fn streamed_codex_responses_replays_only_after_completed_terminal_event() {
+    use serde_json::json;
+
+    let home = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        for turn in 0..2 {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let (headers, request) = read_request(&socket);
+            assert_eq!(headers[0], "POST /v1/responses HTTP/1.1");
+            assert_eq!(request["stream"], true);
+            if turn == 0 {
+                assert_eq!(request["input"][0]["content"], "Hi");
+            } else {
+                assert_eq!(request["input"][1]["content"], "I will check.");
+                assert_eq!(request["input"][2]["call_id"], "call_stream");
+                assert_eq!(request["input"][3]["output"], "Echo result");
+            }
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            let events = if turn == 0 {
+                vec![
+                    json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg_a","role":"assistant","phase":"final_answer","content":[]}}),
+                    json!({"type":"response.output_text.delta","output_index":0,"item_id":"msg_a","delta":"I will check."}),
+                    json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg_a","role":"assistant","status":"completed","phase":"final_answer","content":[{"type":"output_text","text":"I will check."}]}}),
+                    json!({"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_stream","call_id":"call_stream","name":"fixture_echo","arguments":""}}),
+                    json!({"type":"response.function_call_arguments.delta","output_index":1,"item_id":"fc_stream","delta":"{\"text\":\"Echo result\"}"}),
+                    json!({"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc_stream","call_id":"call_stream","name":"fixture_echo","arguments":"{\"text\":\"Echo result\"}","status":"completed"}}),
+                    json!({"type":"response.completed","response":{"status":"completed","output":null}}),
+                ]
+            } else {
+                vec![
+                    json!({"type":"response.output_text.delta","delta":"Done."}),
+                    json!({"type":"response.completed","response":{"status":"completed","output":null}}),
+                ]
+            };
+            for event in events {
+                write!(socket, "data: {event}\n\n").unwrap();
+            }
+        }
+    });
+    let output = Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .env("HERMES_RESPONSES_API_KEY", "test-only-key")
+        .arg("--state-dir")
+        .arg(home.path())
+        .args([
+            "chat",
+            "-q",
+            "Hi",
+            "--model",
+            "test",
+            "--base-url",
+            &base,
+            "--api-mode",
+            "codex_responses",
+            "--fixture-tools",
+            "--stream",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    server.join().unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let committed: serde_json::Value =
+        serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+    assert_eq!(committed["response"], "Done.");
+}
+
+#[test]
+fn streamed_responses_ignores_pending_call_missing_from_terminal_output() {
+    use serde_json::json;
+
+    let home = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let (_, request) = read_request(&socket);
+        assert_eq!(request["stream"], true);
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        for frame in [
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_partial","call_id":"call_partial","name":"fixture_echo","arguments":""}}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_partial","delta":r#"{"text":"must not run"}"#}),
+            json!({"type":"response.completed","response":{"status":"completed","output":[
+                {"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"No tool was completed."}]}
+            ]}}),
+        ] {
+            write!(socket, "data: {frame}\n\n").unwrap();
+        }
+    });
+    let output = Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .env("HERMES_RESPONSES_API_KEY", "test-only-key")
+        .arg("--state-dir")
+        .arg(home.path())
+        .args([
+            "chat",
+            "-q",
+            "Hi",
+            "--model",
+            "test",
+            "--base-url",
+            &base,
+            "--api-mode",
+            "codex_responses",
+            "--fixture-tools",
+            "--stream",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    server.join().unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let committed: serde_json::Value =
+        serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+    assert_eq!(committed["response"], "No tool was completed.");
+}
+
+#[test]
+fn streamed_responses_without_terminal_output_only_replays_done_calls() {
+    use serde_json::json;
+
+    let home = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        for turn in 0..2 {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let (_, request) = read_request(&socket);
+            assert_eq!(request["stream"], true);
+            if turn == 0 {
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").unwrap();
+                for frame in [
+                    json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_done","call_id":"call_done","name":"fixture_echo","arguments":""}}),
+                    json!({"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_done","delta":r#"{"text":"first only"}"#}),
+                    json!({"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_done","call_id":"call_done","name":"fixture_echo","arguments":r#"{"text":"first only"}"#,"status":"completed"}}),
+                    json!({"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_pending","call_id":"call_pending","name":"fixture_echo","arguments":""}}),
+                    json!({"type":"response.function_call_arguments.delta","output_index":1,"item_id":"fc_pending","delta":r#"{"text":"must not run"}"#}),
+                    json!({"type":"response.completed","response":{"status":"completed","output":null}}),
+                ] {
+                    write!(socket, "data: {frame}\n\n").unwrap();
+                }
+            } else {
+                assert_eq!(
+                    request["input"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|item| item["type"] == "function_call")
+                        .count(),
+                    1
+                );
+                assert_eq!(
+                    request["input"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|item| item["type"] == "function_call_output")
+                        .count(),
+                    1
+                );
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").unwrap();
+                for frame in [
+                    json!({"type":"response.output_text.delta","delta":"Done."}),
+                    json!({"type":"response.completed","response":{"status":"completed","output":null}}),
+                ] {
+                    write!(socket, "data: {frame}\n\n").unwrap();
+                }
+            }
+        }
+    });
+    let output = Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .env("HERMES_RESPONSES_API_KEY", "test-only-key")
+        .arg("--state-dir")
+        .arg(home.path())
+        .args([
+            "chat",
+            "-q",
+            "Hi",
+            "--model",
+            "test",
+            "--base-url",
+            &base,
+            "--api-mode",
+            "codex_responses",
+            "--fixture-tools",
+            "--stream",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    server.join().unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let committed: serde_json::Value =
+        serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+    assert_eq!(committed["response"], "Done.");
+}
+
+#[test]
+fn streamed_codex_responses_never_dispatches_before_success_terminal() {
+    use serde_json::json;
+
+    for terminal in ["truncated", "failed", "incomplete"] {
+        let home = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let terminal = terminal.to_owned();
+        let server_terminal = terminal.clone();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let (_, request) = read_request(&socket);
+            assert_eq!(request["stream"], true);
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            write!(socket, "data: {}\n\n", json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_pending","call_id":"call_pending","name":"fixture_echo","arguments":""}})).unwrap();
+            if server_terminal == "failed" {
+                write!(socket, "data: {}\n\n", json!({"type":"response.failed","response":{"status":"failed","error":{"message":"provider failed"}}})).unwrap();
+            } else if server_terminal == "incomplete" {
+                write!(socket, "data: {}\n\n", json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\\\"text\\\":\\\"must not run\\\"}"})).unwrap();
+                write!(socket, "data: {}\n\n", json!({"type":"response.completed","response":{"status":"incomplete","output":null}})).unwrap();
+            }
+        });
+        let output = Command::new(env!("CARGO_BIN_EXE_hermes"))
+            .env("HERMES_RESPONSES_API_KEY", "test-only-key")
+            .arg("--state-dir")
+            .arg(home.path())
+            .args([
+                "chat",
+                "-q",
+                "Hi",
+                "--model",
+                "test",
+                "--base-url",
+                &base,
+                "--api-mode",
+                "codex_responses",
+                "--fixture-tools",
+                "--stream",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        server.join().unwrap();
+        assert!(
+            !output.status.success(),
+            "{terminal} stream unexpectedly succeeded"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if terminal == "failed" {
+            assert!(stderr.contains("did not complete successfully"), "{stderr}");
+        } else if terminal == "incomplete" {
+            assert!(stderr.contains("non-success status"), "{stderr}");
+        } else {
+            assert!(
+                stderr.contains("ended before response.completed"),
+                "{stderr}"
+            );
+        }
+        assert!(
+            output.stdout.is_empty(),
+            "a pending tool call was dispatched"
+        );
+    }
+}
+
+#[test]
 fn custom_provider_ignores_ambient_openai_key() {
     let home = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
