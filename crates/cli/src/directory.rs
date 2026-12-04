@@ -7,6 +7,8 @@ use cap_std::fs::{Dir, Metadata};
 use chrono::{DateTime, Local};
 use serde::Serialize;
 
+use crate::workspace::STAGING;
+
 const MAX_ENTRIES: usize = 500;
 
 #[derive(Serialize)]
@@ -27,6 +29,9 @@ pub fn list(path: &Path, dir: &Dir, max_chars: usize) -> io::Result<Listing> {
     let mut directories = 0;
     for entry in dir.entries()? {
         let entry = entry?;
+        if entry.file_name().eq_ignore_ascii_case(STAGING) {
+            continue;
+        }
         let metadata = match entry.metadata() {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,

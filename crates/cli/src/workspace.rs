@@ -1,13 +1,16 @@
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 
 #[cfg(unix)]
 use cap_fs_ext::OpenOptionsSyncExt;
 use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
 use cap_std::ambient_authority;
-use cap_std::fs::{Dir, OpenOptions};
+use cap_std::fs::{Dir, DirBuilder, OpenOptions};
+use tokio_util::sync::CancellationToken;
+
+pub const STAGING: &str = ".hermes-stage";
 
 pub struct Workspace {
     root: Dir,
@@ -104,6 +107,72 @@ impl Workspace {
         Err(scope_error("expected a regular file or directory"))
     }
 
+    pub fn create_file(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        cancel: &CancellationToken,
+    ) -> io::Result<PathBuf> {
+        let (parent, name) = self
+            .parent_and_name(path)?
+            .ok_or_else(|| scope_error("expected a workspace file path"))?;
+        match parent.symlink_metadata(name) {
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "file already exists",
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let builder = DirBuilder::new();
+        #[cfg(unix)]
+        let builder = {
+            use cap_std::fs::DirBuilderExt;
+            let mut builder = builder;
+            builder.mode(0o700);
+            builder
+        };
+        match parent.create_dir_with(STAGING, &builder) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        let staging = parent.open_dir_nofollow(STAGING)?;
+        let temp = cap_tempfile::TempDir::new_in(&staging)?;
+        let mut options = OpenOptions::new();
+        options
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .follow(FollowSymlinks::No);
+        #[cfg(unix)]
+        {
+            use cap_std::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut staged = temp.open_with("contents", &options)?;
+        staged.write_all(bytes)?;
+        staged.sync_all()?;
+        staged.rewind()?;
+        let mut verified = Vec::with_capacity(bytes.len());
+        staged
+            .take(bytes.len() as u64 + 1)
+            .read_to_end(&mut verified)?;
+        if verified != bytes {
+            return Err(io::Error::other("staged file failed verification"));
+        }
+        if cancel.is_cancelled() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "file write cancelled",
+            ));
+        }
+        temp.hard_link("contents", &parent, name)?;
+        Ok(self.path.join(path))
+    }
+
     fn parent_and_name<'a>(&self, path: &'a Path) -> io::Result<Option<(Dir, &'a OsStr)>> {
         let mut components = path.components();
         let Some(name) = components.next_back() else {
@@ -122,7 +191,7 @@ pub fn read_regular(directory: &Dir, name: &OsStr, limit: u64) -> io::Result<Vec
     options.read(true).follow(FollowSymlinks::No);
     #[cfg(unix)]
     options.nonblock(true);
-    let mut file = directory.open_with(name, &options)?;
+    let file = directory.open_with(name, &options)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.nlink() != 1 {
         return Err(scope_error("expected an unlinked regular file"));
@@ -134,7 +203,7 @@ pub fn read_regular(directory: &Dir, name: &OsStr, limit: u64) -> io::Result<Vec
         ));
     }
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.by_ref().take(limit + 1).read_to_end(&mut bytes)?;
+    file.take(limit + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > limit {
         return Err(io::Error::new(
             io::ErrorKind::FileTooLarge,
@@ -155,6 +224,7 @@ pub fn permitted_component(part: &OsStr) -> bool {
     if matches!(
         part.as_str(),
         ".hermes"
+            | STAGING
             | ".ssh"
             | ".aws"
             | ".gnupg"

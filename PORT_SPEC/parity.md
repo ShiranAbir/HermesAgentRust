@@ -231,6 +231,28 @@ each case. Rust reports invalid YAML as an error. Full configuration precedence,
 YAML merges, remaining policy fields, and enforcement in production handlers
 remain open.
 
+## Workspace file creation
+
+`chat --toolset file --workspace PATH` advertises `write_file` for new UTF-8
+files whose parent directory already exists. The selected profile must
+authorize single-query writes with `approvals.single_query_mode: approve` or
+`approvals.mode: off`. Scope refusals still apply in either mode. The tool
+validates the target before approval and enters the existing external-effect
+checkpoint before the first filesystem change.
+
+The writer uses an opened parent capability, stages bytes under the reserved
+`.hermes-stage` directory, verifies the staged bytes, then publishes with a
+hard link that fails if the destination already exists. Unix files begin with
+owner-only permissions. A filesystem must support hard links for this writer.
+A crash may leave a staging entry, which remains outside model scope.
+
+`tests/compare_write_file.py` compares written bytes, byte counts, verification,
+and paths with pinned `write_file_tool`. The fixture CLI checks default denial,
+an operator-approved creation, read-back, protected scope and no-clobber behavior.
+Pinned Python ensures missing parent directories and reports lint results.
+Parent creation, overwrite tracking, linting, interactive approval, and
+tool-specific crash reconciliation remain open.
+
 ## Toolset scope refusals
 
 A tool outside the active selection produces a durable, paired no-effect
