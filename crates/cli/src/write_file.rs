@@ -59,7 +59,7 @@ fn is_read_display(content: &str) -> bool {
     numbered >= 2 && numbered * 5 >= lines * 3
 }
 
-fn validate(arguments: &Value) -> io::Result<(PathBuf, &str)> {
+pub fn target(arguments: &Value) -> io::Result<PathBuf> {
     let raw = arguments
         .get("path")
         .and_then(Value::as_str)
@@ -119,20 +119,30 @@ fn validate(arguments: &Value) -> io::Result<(PathBuf, &str)> {
             "workspace writes support UTF-8 text files",
         ));
     }
+    Ok(path)
+}
+
+fn validate(arguments: &Value) -> io::Result<(PathBuf, &str)> {
+    let path = target(arguments)?;
     let content = arguments
         .get("content")
         .and_then(Value::as_str)
         .ok_or_else(|| io::Error::other("write_file requires text content"))?;
+    validate_text(content)?;
+    Ok((path, content))
+}
+
+pub fn validate_text(content: &str) -> io::Result<()> {
     if content.len() as u64 > MAX_FILE_BYTES || content.contains('\0') {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "write_file requires UTF-8 text within the file size limit",
         ));
     }
-    Ok((path, content))
+    Ok(())
 }
 
-fn validate_syntax(path: &Path, content: &str) -> io::Result<()> {
+pub fn validate_syntax(path: &Path, content: &str) -> io::Result<()> {
     let extension = path
         .extension()
         .and_then(|value| value.to_str())

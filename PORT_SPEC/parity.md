@@ -292,6 +292,19 @@ normalization and a candidate that supplies its own BOM. Python can sample
 4096 characters for some linted formats, so boundary detection can differ for
 files with multibyte text around the sample limit.
 
+The `patch` tool supports a unique literal edit or all literal matches
+in an existing workspace file. It shares write approval, path protections,
+structured syntax validation, and atomic replacement. A patch can begin
+without a model read, and carries forward overwrite authority only if
+the model already knew the complete file. Patch diffs apply workspace
+redaction to both sides and are capped at 100,000 bytes.
+
+`tests/compare_patch_file.py` checks ambiguous and successful matches,
+write baselines, invalid JSON, missing files, and output bytes against
+pinned `patch_tool`. Rust also verifies diff redaction. The current scope
+uses literal matching. Fuzzy recovery, already-applied guidance, lint results,
+non-UTF-8 files, and multi-file V4A operations remain open.
+
 ## Toolset scope refusals
 
 A tool outside the active selection produces a durable, paired no-effect
