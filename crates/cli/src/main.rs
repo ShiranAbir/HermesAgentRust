@@ -3,6 +3,7 @@
 mod directory;
 mod fixture;
 mod model;
+mod patch;
 mod profiles;
 mod read_file;
 mod redact;

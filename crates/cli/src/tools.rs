@@ -8,7 +8,7 @@ use hermes_contracts::{Message, SessionId, ToolCall};
 use hermes_runtime::{AdapterError, ApprovalDecision, ToolDispatcher, ToolEffect, ToolPreparation};
 use serde_json::{Value, json};
 
-use crate::{read_file, search_files, todo, workspace::Workspace, write_file};
+use crate::{patch, read_file, search_files, todo, workspace::Workspace, write_file};
 
 #[derive(Clone, Copy, PartialEq, ValueEnum)]
 pub enum Toolset {
@@ -25,6 +25,10 @@ enum Tool {
         workspace: Arc<Workspace>,
         profile: PathBuf,
     },
+    Patch {
+        workspace: Arc<Workspace>,
+        profile: PathBuf,
+    },
 }
 
 impl Tool {
@@ -35,6 +39,7 @@ impl Tool {
             Self::ReadFile(_) => "read_file",
             Self::SearchFiles(_) => "search_files",
             Self::WriteFile { .. } => "write_file",
+            Self::Patch { .. } => "patch",
         }
     }
 
@@ -94,6 +99,20 @@ impl Tool {
                     "required": ["path", "content"]
                 }
             }),
+            Self::Patch { .. } => json!({
+                "name": self.name(),
+                "description": "Replace a unique literal string in an existing UTF-8 workspace file and return a unified diff. Use replace_all to edit every matching location. Requires approval.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "File path relative to the workspace"},
+                        "old_string": {"type": "string", "description": "Exact existing text to replace"},
+                        "new_string": {"type": "string", "description": "Replacement text. An empty string deletes the match."},
+                        "replace_all": {"type": "boolean", "default": false}
+                    },
+                    "required": ["path", "old_string", "new_string"]
+                }
+            }),
         };
         Ok(json!({"type": "function", "function": function}))
     }
@@ -120,6 +139,10 @@ impl Tools {
             tools.push(Tool::ReadFile(Arc::clone(&workspace)));
             tools.push(Tool::SearchFiles(Arc::clone(&workspace)));
             tools.push(Tool::WriteFile {
+                workspace: Arc::clone(&workspace),
+                profile: profile.to_owned(),
+            });
+            tools.push(Tool::Patch {
                 workspace,
                 profile: profile.to_owned(),
             });
@@ -160,6 +183,12 @@ impl ToolDispatcher for Tools {
                     Err(error) => ToolPreparation::Blocked(error.to_string()),
                 });
             }
+            Tool::Patch { .. } => {
+                return Ok(match patch::preflight(&call.arguments) {
+                    Ok(_) => ToolPreparation::Ready(ToolEffect::External),
+                    Err(error) => ToolPreparation::Blocked(error.to_string()),
+                });
+            }
             Tool::TodoList => Ok(()),
         };
         if let Err(error) = path_result {
@@ -170,7 +199,9 @@ impl ToolDispatcher for Tools {
 
     async fn approve_external(&self, _session: &SessionId, call: &ToolCall) -> ApprovalDecision {
         match self.selected(&call.name) {
-            Some(Tool::WriteFile { profile, .. }) => write_file::approval(profile.clone()).await,
+            Some(Tool::WriteFile { profile, .. } | Tool::Patch { profile, .. }) => {
+                write_file::approval(profile.clone()).await
+            }
             _ => ApprovalDecision::Unavailable,
         }
     }
@@ -192,6 +223,9 @@ impl ToolDispatcher for Tools {
             }
             Some(Tool::WriteFile { workspace, .. }) => {
                 write_file::invoke(Arc::clone(workspace), &call.arguments).await
+            }
+            Some(Tool::Patch { workspace, .. }) => {
+                patch::invoke(Arc::clone(workspace), &call.arguments).await
             }
             None => Err(io::Error::other("cannot dispatch an unavailable tool").into()),
         }

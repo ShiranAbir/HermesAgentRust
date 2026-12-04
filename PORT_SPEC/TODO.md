@@ -73,6 +73,8 @@ Track the port against Nous Research Hermes Agent at
     - [x] Block overwrites after partial or redacted reads or an external edit.
     - [x] Preserve an existing UTF-8 BOM and CRLF line endings on overwrite.
     - [x] Deduplicate identical workspace read pages and stop unchanged-read loops.
+    - [x] Apply approved literal targeted patches with snapshot checks and a diff.
+    - [ ] Port fuzzy patch strategies, already-applied hints, and multi-file V4A edits.
     - [ ] Port document reads, redaction and read tracking, writes,
       search, and backend-specific file behavior.
 - [ ] **Profiles, configuration, and migration.** Port config precedence,

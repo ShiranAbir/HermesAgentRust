@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use cap_fs_ext::OpenOptionsSyncExt;
 use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
 use cap_std::ambient_authority;
-use cap_std::fs::{Dir, DirBuilder, File, Metadata, OpenOptions};
+use cap_std::fs::{Dir, DirBuilder, File, Metadata, OpenOptions, Permissions};
 use cap_std::time::SystemTime;
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
@@ -41,7 +41,16 @@ pub enum WorkspaceWrite {
 pub struct FileSnapshot {
     pub bytes: Vec<u8>,
     stamp: Option<FileStamp>,
-    permissions: cap_std::fs::Permissions,
+    permissions: Permissions,
+}
+
+struct Publication<'a> {
+    path: &'a Path,
+    parent: Dir,
+    name: &'a OsStr,
+    bytes: &'a [u8],
+    existing: Option<(FileVersion, Permissions)>,
+    record_baseline: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -240,7 +249,74 @@ impl Workspace {
             Err(error) if error.kind() == io::ErrorKind::NotFound => (None, Cow::Borrowed(bytes)),
             Err(error) => return Err(error),
         };
-        let bytes = bytes.as_ref();
+        self.publish(
+            Publication {
+                path,
+                parent,
+                name,
+                bytes: bytes.as_ref(),
+                existing,
+                record_baseline: true,
+            },
+            limit,
+            cancel,
+        )
+    }
+
+    pub fn replace_snapshot(
+        &self,
+        path: &Path,
+        snapshot: &FileSnapshot,
+        bytes: &[u8],
+        limit: u64,
+        cancel: &CancellationToken,
+    ) -> io::Result<WorkspaceWrite> {
+        check_cancelled(cancel)?;
+        let Some(baseline) = snapshot.version() else {
+            return Ok(WorkspaceWrite::Stale(self.path.join(path)));
+        };
+        let (parent, name) = self
+            .parent_and_name(path, None)?
+            .ok_or_else(|| scope_error("expected a workspace file path"))?;
+        let stamp = FileStamp::from_metadata(&parent.symlink_metadata(name)?);
+        if stamp != Some(baseline.stamp) {
+            return Ok(WorkspaceWrite::Stale(self.path.join(path)));
+        }
+        let record_baseline = self
+            .reads
+            .lock()
+            .ok()
+            .is_some_and(|reads| reads.baseline(path) == Some(&baseline));
+        let bytes = preserve_text_layout(&snapshot.bytes, bytes);
+        self.publish(
+            Publication {
+                path,
+                parent,
+                name,
+                bytes: bytes.as_ref(),
+                existing: Some((baseline, snapshot.permissions.clone())),
+                record_baseline,
+            },
+            limit,
+            cancel,
+        )
+    }
+
+    fn publish(
+        &self,
+        publication: Publication<'_>,
+        limit: u64,
+        cancel: &CancellationToken,
+    ) -> io::Result<WorkspaceWrite> {
+        let Publication {
+            path,
+            parent,
+            name,
+            bytes,
+            existing,
+            record_baseline,
+        } = publication;
+        let resolved = self.path.join(path);
         if bytes.len() as u64 > limit {
             return Err(io::Error::new(
                 io::ErrorKind::FileTooLarge,
@@ -317,7 +393,8 @@ impl Workspace {
             temp.hard_link("contents", &parent, name)?;
         }
         drop(temp);
-        if let Some(stamp) = staged_stamp
+        if record_baseline
+            && let Some(stamp) = staged_stamp
             && parent
                 .symlink_metadata(name)
                 .ok()
