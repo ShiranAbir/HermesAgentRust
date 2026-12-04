@@ -2,7 +2,7 @@ use std::str::FromStr;
 
 use hermes_contracts::{Message, SessionId};
 use hermes_runtime::Session;
-use hermes_sqlite::{SqliteSession, read_python_text_session};
+use hermes_sqlite::{SqliteSession, read_python_session};
 use rusqlite::{Connection, params};
 use tempfile::TempDir;
 
@@ -51,6 +51,33 @@ fn directory_entries(path: &std::path::Path) -> Vec<std::ffi::OsString> {
     entries
 }
 
+fn insert_python_row(
+    path: &std::path::Path,
+    id: i64,
+    role: &str,
+    content: Option<&str>,
+    tool_call_id: Option<&str>,
+    tool_calls: Option<&str>,
+    tool_name: Option<&str>,
+) {
+    Connection::open(path)
+        .unwrap()
+        .execute(
+            "INSERT INTO messages(id, session_id, role, content, tool_call_id, tool_calls, tool_name) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                id,
+                "20260103_040506_ab12cd",
+                role,
+                content,
+                tool_call_id,
+                tool_calls,
+                tool_name
+            ],
+        )
+        .unwrap();
+}
+
 #[tokio::test]
 async fn imports_ordered_text_with_exact_session_id_and_refuses_duplicates() {
     let temp = TempDir::new().unwrap();
@@ -67,7 +94,7 @@ async fn imports_ordered_text_with_exact_session_id_and_refuses_duplicates() {
     let source_bytes = std::fs::read(&source).unwrap();
     let source_entries = directory_entries(temp.path());
     let id = SessionId::from_str("20260103_040506_ab12cd").unwrap();
-    let messages = read_python_text_session(&source, &id).unwrap();
+    let messages = read_python_session(&source, &id).unwrap();
     assert_eq!(
         messages,
         vec![
@@ -121,7 +148,7 @@ fn active_sidecar_is_refused_without_changing_source_directory() {
         (sidecar.clone(), std::fs::read(&sidecar).unwrap()),
     ];
     let id = SessionId::from_str("20260103_040506_ab12cd").unwrap();
-    let error = read_python_text_session(&source, &id).unwrap_err();
+    let error = read_python_session(&source, &id).unwrap_err();
     assert!(
         error
             .to_string()
@@ -145,7 +172,7 @@ fn snapshot_open_resolves_symlinked_parent_but_refuses_final_symlink() {
     symlink(temp.path(), &parent_link).unwrap();
     let via_parent_link = parent_link.join("python-snapshot.sqlite3");
     let id = SessionId::from_str("20260103_040506_ab12cd").unwrap();
-    let messages = read_python_text_session(&via_parent_link, &id).unwrap();
+    let messages = read_python_session(&via_parent_link, &id).unwrap();
     assert_eq!(
         messages,
         vec![Message::User {
@@ -155,7 +182,7 @@ fn snapshot_open_resolves_symlinked_parent_but_refuses_final_symlink() {
 
     let final_link = temp.path().join("final-link.sqlite3");
     symlink(&source, &final_link).unwrap();
-    let error = read_python_text_session(&final_link, &id).unwrap_err();
+    let error = read_python_session(&final_link, &id).unwrap_err();
     assert!(error.to_string().contains("regular file"));
 }
 
@@ -171,13 +198,113 @@ fn unsupported_rows_fail_before_any_destination_write() {
         ],
     );
     let id = SessionId::from_str("20260103_040506_ab12cd").unwrap();
-    let error = read_python_text_session(&source, &id).unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("only user and assistant text are supported")
-    );
+    let error = read_python_session(&source, &id).unwrap_err();
+    assert!(error.to_string().contains("orphaned Python tool result"));
     assert!(!temp.path().join("rust-profile").exists());
+}
+
+#[test]
+fn imports_completed_tool_batch_and_adjacent_results() {
+    let temp = TempDir::new().unwrap();
+    let source = temp.path().join("python-snapshot.sqlite3");
+    create_snapshot(&source, &[(10, "user", Some("question"))]);
+    let calls = serde_json::json!([
+        {"id":"call-a","type":"function","function":{"name":"lookup","arguments":"{\"q\":\"δ\",\"limit\":2}"}},
+        {"id":"call-b","type":"function","function":{"name":"summarize","arguments":"{\"style\":\"short\"}"}}
+    ]).to_string();
+    insert_python_row(
+        &source,
+        20,
+        "assistant",
+        Some("I am checking both sources."),
+        None,
+        Some(&calls),
+        None,
+    );
+    insert_python_row(
+        &source,
+        30,
+        "tool",
+        Some("summary result"),
+        Some("call-b"),
+        None,
+        Some("summarize"),
+    );
+    insert_python_row(
+        &source,
+        40,
+        "tool",
+        Some("lookup result"),
+        Some("call-a"),
+        None,
+        Some("lookup"),
+    );
+
+    let id = SessionId::from_str("20260103_040506_ab12cd").unwrap();
+    let messages = read_python_session(&source, &id).unwrap();
+    assert_eq!(
+        messages,
+        vec![
+            Message::User {
+                content: "question".to_owned()
+            },
+            Message::AssistantToolCalls {
+                calls: vec![
+                    hermes_contracts::ToolCall {
+                        id: "call-a".to_owned(),
+                        name: "lookup".to_owned(),
+                        arguments: serde_json::json!({"q":"δ", "limit":2}),
+                    },
+                    hermes_contracts::ToolCall {
+                        id: "call-b".to_owned(),
+                        name: "summarize".to_owned(),
+                        arguments: serde_json::json!({"style":"short"}),
+                    },
+                ],
+                content: Some("I am checking both sources.".to_owned()),
+            },
+            Message::Tool {
+                tool_call_id: "call-b".to_owned(),
+                content: "summary result".to_owned(),
+                effect_disposition: None,
+            },
+            Message::Tool {
+                tool_call_id: "call-a".to_owned(),
+                content: "lookup result".to_owned(),
+                effect_disposition: None,
+            },
+        ]
+    );
+}
+
+#[test]
+fn pending_and_malformed_tool_batches_are_refused() {
+    let id = SessionId::from_str("20260103_040506_ab12cd").unwrap();
+    for (filename, calls, expected_error) in [
+        (
+            "pending.sqlite3",
+            r#"[{"id":"call-pending","type":"function","function":{"name":"lookup","arguments":"{}"}}]"#,
+            "pending Python tool-call batch",
+        ),
+        (
+            "malformed.sqlite3",
+            r#"[{"id":"call-bad","type":"function","function":{"name":"lookup","arguments":"{broken"}}]"#,
+            "invalid arguments JSON",
+        ),
+        (
+            "unsupported-type.sqlite3",
+            r#"[{"id":"call-bad","function":{"name":"lookup","arguments":"{}"}}]"#,
+            "unsupported Python tool-call type",
+        ),
+    ] {
+        let temp = TempDir::new().unwrap();
+        let source = temp.path().join(filename);
+        create_snapshot(&source, &[]);
+        insert_python_row(&source, 10, "assistant", None, None, Some(calls), None);
+        let error = read_python_session(&source, &id).unwrap_err();
+        assert!(error.to_string().contains(expected_error), "{error}");
+        assert!(!temp.path().join("rust-profile").exists());
+    }
 }
 
 #[test]
@@ -189,7 +316,7 @@ fn structured_python_content_is_refused_as_non_text() {
         &[(12, "user", Some("\0json:[{\"type\":\"image\"}]"))],
     );
     let id = SessionId::from_str("20260103_040506_ab12cd").unwrap();
-    let error = read_python_text_session(&source, &id).unwrap_err();
+    let error = read_python_session(&source, &id).unwrap_err();
     assert!(
         error
             .to_string()

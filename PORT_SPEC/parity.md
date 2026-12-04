@@ -100,11 +100,17 @@ result with the Python transcript API and legacy schema rows. It also injects
 a destination write failure after initial rows and verifies transaction
 rollback, checks unsupported-row and duplicate refusal, and verifies source
 directory entries and file bytes remain unchanged.
-The importer accepts plain text and decodes Hermes' reserved JSON string
-marker as the pinned reader does. Timestamps, reasoning
-and other sidecars, inactive/compacted state, session metadata, lineage,
-tool calls, structured content, multiple sessions, and profile/configuration
-migration remain open.
+The importer decodes Hermes' reserved JSON string marker as the pinned reader
+does. Completed tool batches preserve call IDs, names, JSON argument values,
+assistant preamble, result text, and adjacent result order. The runtime
+checks complete call and result ID sets when resuming a completed batch and
+preserves ordered-prefix checks for in-progress checkpoint recovery. The
+pinned differential verifies that out-of-order completed results survive
+import and resume without replay. Malformed, orphaned, duplicate, and
+incomplete tool batches are refused before destination writes.
+
+Timestamps, reasoning, structured content, sidecar-backed databases, session
+metadata, lineage, multiple sessions, and profile migration remain open.
 
 ## Named profile selection
 

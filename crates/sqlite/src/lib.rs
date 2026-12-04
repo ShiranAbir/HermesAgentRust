@@ -4,6 +4,7 @@ mod approval;
 
 pub use approval::SqliteApprovalGrants;
 
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -23,11 +24,8 @@ pub struct SqliteSession {
 }
 
 /// Read the pinned Python Hermes SQLite session format without opening it for writes.
-/// This slice intentionally accepts only ordered plain user/assistant text messages.
-pub fn read_python_text_session(
-    source: &Path,
-    id: &SessionId,
-) -> Result<Vec<Message>, AdapterError> {
+/// Accept ordered text messages and fully completed adjacent tool-call batches.
+pub fn read_python_session(source: &Path, id: &SessionId) -> Result<Vec<Message>, AdapterError> {
     let source = resolved_snapshot_path(source)?;
     let metadata = fs::symlink_metadata(&source)?;
     if !metadata.is_file() {
@@ -118,8 +116,13 @@ pub fn read_python_text_session(
     } else {
         "NULL"
     };
+    let effect_disposition = if columns.contains("effect_disposition") {
+        "effect_disposition"
+    } else {
+        "NULL"
+    };
     let sql = format!(
-        "SELECT id, role, content, {tool_call_id}, {tool_calls}, {tool_name} \
+        "SELECT id, role, content, {tool_call_id}, {tool_calls}, {tool_name}, {effect_disposition} \
          FROM messages WHERE session_id = ?1 ORDER BY id"
     );
     let mut statement = transaction.prepare(&sql).map_err(|error| {
@@ -130,14 +133,17 @@ pub fn read_python_text_session(
             row.get::<_, i64>(0)?,
             row.get::<_, rusqlite::types::Value>(1)?,
             row.get::<_, rusqlite::types::Value>(2)?,
-            row.get::<_, Option<String>>(3)?,
-            row.get::<_, Option<String>>(4)?,
-            row.get::<_, Option<String>>(5)?,
+            row.get::<_, rusqlite::types::Value>(3)?,
+            row.get::<_, rusqlite::types::Value>(4)?,
+            row.get::<_, rusqlite::types::Value>(5)?,
+            row.get::<_, rusqlite::types::Value>(6)?,
         ))
     })?;
     let mut messages = Vec::new();
+    let mut pending: Option<HashMap<String, String>> = None;
     for row in rows {
-        let (row_id, raw_role, raw_content, tool_call_id, tool_calls, tool_name) = row?;
+        let (row_id, raw_role, raw_content, raw_call_id, raw_calls, raw_tool_name, raw_effect) =
+            row?;
         let role = match raw_role {
             rusqlite::types::Value::Text(role) => role,
             _ => {
@@ -147,37 +153,109 @@ pub fn read_python_text_session(
                 .into());
             }
         };
-        let content = match raw_content {
-            rusqlite::types::Value::Text(content) => decode_python_text_content(content, row_id)?,
-            _ => {
+        let tool_call_id = python_optional_text(raw_call_id, "tool_call_id", row_id)?;
+        let tool_name = python_optional_text(raw_tool_name, "tool_name", row_id)?;
+        let effect = python_effect_disposition(raw_effect, row_id)?;
+        let calls = python_tool_calls(raw_calls, row_id)?;
+
+        if let Some(outstanding) = pending.as_mut() {
+            if role != "tool" {
                 return Err(io::Error::other(format!(
-                    "unsupported Python message at row {row_id}: content is not text"
+                    "incomplete Python tool-call batch before row {row_id}: expected adjacent tool results"
                 ))
                 .into());
             }
-        };
-        if tool_call_id.is_some()
-            || tool_name.is_some()
-            || tool_calls
-                .as_deref()
-                .is_some_and(|calls| !calls.trim().is_empty() && calls.trim() != "[]")
-        {
-            return Err(io::Error::other(format!(
-                "unsupported Python message at row {row_id}: tool messages are outside this import slice"
-            ))
-            .into());
+            if calls.is_some() {
+                return Err(io::Error::other(format!(
+                    "malformed Python tool result at row {row_id}"
+                ))
+                .into());
+            }
+            let call_id = tool_call_id.ok_or_else(|| {
+                io::Error::other(format!(
+                    "orphaned Python tool result at row {row_id}: tool_call_id is missing"
+                ))
+            })?;
+            let call_name = outstanding.remove(&call_id).ok_or_else(|| {
+                io::Error::other(format!(
+                    "orphaned or duplicate Python tool result at row {row_id}: unknown tool_call_id {call_id:?}"
+                ))
+            })?;
+            if tool_name.as_deref().is_some_and(|name| name != call_name) {
+                return Err(io::Error::other(format!(
+                    "malformed Python tool result at row {row_id}: tool_name does not match its call"
+                ))
+                .into());
+            }
+            let content = python_text_content(raw_content, row_id)?;
+            messages.push(Message::Tool {
+                tool_call_id: call_id,
+                content,
+                effect_disposition: effect,
+            });
+            if outstanding.is_empty() {
+                pending = None;
+            }
+            continue;
         }
-        let message = match role.as_str() {
-            "user" => Message::User { content },
-            "assistant" => Message::Assistant { content },
-            _ => {
+
+        match role.as_str() {
+            "user" => {
+                if tool_call_id.is_some()
+                    || tool_name.is_some()
+                    || calls.is_some()
+                    || effect.is_some()
+                {
+                    return Err(io::Error::other(format!(
+                        "malformed Python user message at row {row_id}: unexpected tool fields"
+                    ))
+                    .into());
+                }
+                messages.push(Message::User {
+                    content: python_text_content(raw_content, row_id)?,
+                });
+            }
+            "assistant" => {
+                if tool_call_id.is_some() || tool_name.is_some() || effect.is_some() {
+                    return Err(io::Error::other(format!(
+                        "malformed Python assistant message at row {row_id}: unexpected tool result fields"
+                    ))
+                    .into());
+                }
+                if let Some(calls) = calls {
+                    let content = python_optional_message_content(raw_content, row_id)?;
+                    let outstanding = calls
+                        .iter()
+                        .map(|call| (call.id.clone(), call.name.clone()))
+                        .collect::<HashMap<_, _>>();
+                    messages.push(Message::AssistantToolCalls { calls, content });
+                    pending = Some(outstanding);
+                } else {
+                    messages.push(Message::Assistant {
+                        content: python_text_content(raw_content, row_id)?,
+                    });
+                }
+            }
+            "tool" => {
                 return Err(io::Error::other(format!(
-                    "unsupported Python message role {role:?} at row {row_id}; only user and assistant text are supported"
+                    "orphaned Python tool result at row {row_id}: no adjacent assistant tool-call batch"
                 ))
                 .into());
             }
-        };
-        messages.push(message);
+            _ => {
+                return Err(io::Error::other(format!(
+                    "unsupported Python message role {role:?} at row {row_id}; supported roles are user, assistant, and completed tool results"
+                ))
+                .into());
+            }
+        }
+    }
+    if let Some(outstanding) = pending {
+        return Err(io::Error::other(format!(
+            "pending Python tool-call batch: missing results for {} call(s)",
+            outstanding.len()
+        ))
+        .into());
     }
     if messages.is_empty() {
         return Err(io::Error::other("Python session has no messages to import").into());
@@ -187,10 +265,148 @@ pub fn read_python_text_session(
     Ok(messages)
 }
 
-fn sqlite_sidecar(source: &Path, suffix: &str) -> PathBuf {
-    let mut path = source.as_os_str().to_os_string();
-    path.push(suffix);
-    PathBuf::from(path)
+fn python_optional_text(
+    value: rusqlite::types::Value,
+    field: &str,
+    row_id: i64,
+) -> io::Result<Option<String>> {
+    match value {
+        rusqlite::types::Value::Null => Ok(None),
+        rusqlite::types::Value::Text(value) => Ok(Some(value)),
+        _ => Err(io::Error::other(format!(
+            "malformed Python message at row {row_id}: {field} is not text"
+        ))),
+    }
+}
+
+fn python_tool_calls(
+    value: rusqlite::types::Value,
+    row_id: i64,
+) -> io::Result<Option<Vec<hermes_contracts::ToolCall>>> {
+    let raw = match value {
+        rusqlite::types::Value::Null => return Ok(None),
+        rusqlite::types::Value::Text(value) => value,
+        _ => {
+            return Err(io::Error::other(format!(
+                "malformed Python tool-call batch at row {row_id}: tool_calls is not JSON text"
+            )));
+        }
+    };
+    if raw.trim().is_empty() || raw.trim() == "[]" {
+        return Ok(None);
+    }
+    let entries = serde_json::from_str::<Vec<serde_json::Value>>(&raw).map_err(|error| {
+        io::Error::other(format!(
+            "malformed Python tool-call batch at row {row_id}: invalid tool_calls JSON: {error}"
+        ))
+    })?;
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    if entries.len() > 256 {
+        return Err(io::Error::other(format!(
+            "malformed Python tool-call batch at row {row_id}: more than 256 calls"
+        )));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut calls = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let id = entry
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| {
+                io::Error::other(format!(
+                    "malformed Python tool-call batch at row {row_id}: call id is missing"
+                ))
+            })?;
+        if !seen.insert(id.to_owned()) {
+            return Err(io::Error::other(format!(
+                "malformed Python tool-call batch at row {row_id}: duplicate call id {id:?}"
+            )));
+        }
+        if entry.get("type").and_then(serde_json::Value::as_str) != Some("function") {
+            return Err(io::Error::other(format!(
+                "unsupported Python tool-call type at row {row_id}"
+            )));
+        }
+        let function = entry
+            .get("function")
+            .and_then(serde_json::Value::as_object)
+            .ok_or_else(|| {
+                io::Error::other(format!(
+                    "malformed Python tool-call batch at row {row_id}: function is missing"
+                ))
+            })?;
+        let name = function
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| {
+                io::Error::other(format!(
+                    "malformed Python tool-call batch at row {row_id}: function name is missing"
+                ))
+            })?;
+        let raw_arguments = function.get("arguments").cloned().ok_or_else(|| {
+            io::Error::other(format!(
+                "malformed Python tool-call batch at row {row_id}: function arguments are missing"
+            ))
+        })?;
+        let arguments = match raw_arguments {
+            serde_json::Value::String(raw) => serde_json::from_str(&raw).map_err(|error| {
+                io::Error::other(format!(
+                    "malformed Python tool-call batch at row {row_id}: invalid arguments JSON: {error}"
+                ))
+            })?,
+            value => value,
+        };
+        calls.push(hermes_contracts::ToolCall {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            arguments,
+        });
+    }
+    Ok(Some(calls))
+}
+
+fn python_effect_disposition(
+    value: rusqlite::types::Value,
+    row_id: i64,
+) -> io::Result<Option<hermes_contracts::EffectDisposition>> {
+    match value {
+        rusqlite::types::Value::Null => Ok(None),
+        rusqlite::types::Value::Text(value) => {
+            serde_json::from_value(serde_json::Value::String(value))
+                .map(Some)
+                .map_err(|error| {
+                    io::Error::other(format!(
+                        "unsupported Python effect disposition at row {row_id}: {error}"
+                    ))
+                })
+        }
+        _ => Err(io::Error::other(format!(
+            "malformed Python message at row {row_id}: effect_disposition is not text"
+        ))),
+    }
+}
+
+fn python_text_content(value: rusqlite::types::Value, row_id: i64) -> io::Result<String> {
+    match value {
+        rusqlite::types::Value::Text(value) => decode_python_text_content(value, row_id),
+        _ => Err(io::Error::other(format!(
+            "unsupported Python message at row {row_id}: content is not text"
+        ))),
+    }
+}
+
+fn python_optional_message_content(
+    value: rusqlite::types::Value,
+    row_id: i64,
+) -> io::Result<Option<String>> {
+    match value {
+        rusqlite::types::Value::Null => Ok(None),
+        value => python_text_content(value, row_id).map(Some),
+    }
 }
 
 fn resolved_snapshot_path(source: &Path) -> io::Result<PathBuf> {
@@ -209,6 +425,12 @@ fn resolved_snapshot_path(source: &Path) -> io::Result<PathBuf> {
     {
         Ok(source.to_path_buf())
     }
+}
+
+fn sqlite_sidecar(source: &Path, suffix: &str) -> PathBuf {
+    let mut path = source.as_os_str().to_os_string();
+    path.push(suffix);
+    PathBuf::from(path)
 }
 
 fn immutable_sqlite_uri(source: &Path) -> io::Result<String> {

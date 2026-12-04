@@ -1,4 +1,4 @@
-"""Compare text-only Python SQLite session import with its pinned schema."""
+"""Compare text and completed tool batches imported from pinned Python SQLite."""
 
 import argparse
 import hashlib
@@ -34,15 +34,69 @@ def create_python_snapshot(snapshot, live_db, upstream):
             database.append_message(SESSION, "assistant", "answer\nsecond line")
             database.append_message(SESSION, "user", "follow-up")
             database.append_message(SESSION, "assistant", "\0json:\"literal marker text\"")
+            calls = [
+                {"id": "call-a", "type": "function", "function": {
+                    "name": "lookup", "arguments": json.dumps({"q": "δ", "limit": 2}, ensure_ascii=False)
+                }},
+                {"id": "call-b", "type": "function", "function": {
+                    "name": "summarize", "arguments": json.dumps({"style": "short"})
+                }},
+            ]
+            database.append_message(
+                SESSION, "assistant", "I am checking both sources.", tool_calls=calls
+            )
+            database.append_message(
+                SESSION, "tool", "summary result", tool_call_id="call-b", tool_name="summarize"
+            )
+            database.append_message(
+                SESSION, "tool", "lookup result", tool_call_id="call-a", tool_name="lookup"
+            )
             database.create_session("unsupported-session", "cli")
             database.append_message("unsupported-session", "tool", "tool output")
+            database.create_session("pending-session", "cli")
+            database.append_message(
+                "pending-session", "assistant", None,
+                tool_calls=[{"id": "call-pending", "type": "function", "function": {
+                    "name": "lookup", "arguments": "{}"
+                }}],
+            )
+            database.create_session("malformed-session", "cli")
+            database.append_message(
+                "malformed-session", "assistant", None,
+                tool_calls=[{"id": "call-bad", "type": "function", "function": {
+                    "name": "lookup", "arguments": "{broken"
+                }}],
+            )
             database.create_session("multimodal-session", "cli")
             database.append_message("multimodal-session", "user", [{"type": "image"}])
             reference_rows = database.get_messages(SESSION)
-            expected = [
-                {"role": row["role"], "content": row["content"]}
-                for row in reference_rows
-            ]
+            expected = []
+            for row in reference_rows:
+                role = row["role"]
+                if role == "user":
+                    expected.append({"role": "user", "content": row["content"]})
+                elif role == "assistant" and row.get("tool_calls"):
+                    calls = []
+                    for call in row["tool_calls"]:
+                        function = call["function"]
+                        arguments = function["arguments"]
+                        if isinstance(arguments, str):
+                            arguments = json.loads(arguments)
+                        calls.append({
+                            "id": call["id"], "name": function["name"], "arguments": arguments
+                        })
+                    message = {"role": "assistant_tool_calls", "calls": calls}
+                    if row["content"] is not None:
+                        message["content"] = row["content"]
+                    expected.append(message)
+                elif role == "assistant":
+                    expected.append({"role": "assistant", "content": row["content"]})
+                elif role == "tool":
+                    expected.append({
+                        "role": "tool", "tool_call_id": row["tool_call_id"], "content": row["content"]
+                    })
+                else:
+                    raise AssertionError(f"unexpected reference role: {role!r}")
 
     # Make the operator input a standalone SQLite backup, not a live Hermes store.
     source_connection = sqlite3.connect(live_db)
@@ -64,7 +118,7 @@ def create_python_snapshot(snapshot, live_db, upstream):
         "SELECT role, content FROM messages WHERE session_id = ? ORDER BY id", (SESSION,)
     ).fetchall()
     connection.close()
-    if [role for role, _content in rows] != [message["role"] for message in expected]:
+    if [role for role, _content in rows] != [row["role"] for row in reference_rows]:
         raise AssertionError("Python API and pinned SQLite message order disagree")
     return expected
 
@@ -169,11 +223,33 @@ def main():
     if after_duplicate.returncode != 0 or json.loads(after_duplicate.stdout) != expected:
         raise AssertionError("duplicate attempt changed the imported transcript")
 
+    # Retrying a fully imported out-of-order batch must continue from the
+    # completed transcript without running any tool again.
+    retry_text = "Retry after imported tools."
+    retry_fixture = workspace / "retry-fixture.json"
+    retry_fixture.write_text(json.dumps([{
+        "expected_messages": expected,
+        "reply": {"type": "text", "chunks": [retry_text]},
+    }]), encoding="utf-8")
+    resumed = run(
+        binary, state, "imported", "chat", "--retry", "--resume", SESSION,
+        "--fixture", retry_fixture, "--json",
+    )
+    if resumed.returncode != 0:
+        raise AssertionError(f"retry after imported tool batch failed: {resumed.stderr}")
+    events = [json.loads(line) for line in resumed.stdout.splitlines()]
+    if not events or events[-1].get("response") != retry_text:
+        raise AssertionError(f"unexpected resumed response: {events!r}")
+    after_retry = run(binary, state, "imported", "transcript", SESSION)
+    expected_after_retry = [*expected, {"role": "assistant", "content": retry_text}]
+    if after_retry.returncode != 0 or json.loads(after_retry.stdout) != expected_after_retry:
+        raise AssertionError("retry replayed tools or changed the imported batch")
+
     unsupported = run(
         binary, state, "imported", "import-session", "--source", source,
         "--session", "unsupported-session",
     )
-    if unsupported.returncode == 0 or "only user and assistant text are supported" not in unsupported.stderr:
+    if unsupported.returncode == 0 or "orphaned Python tool result" not in unsupported.stderr:
         raise AssertionError("unsupported tool message was not clearly refused")
     connection = sqlite3.connect(db)
     rows = connection.execute(
@@ -182,6 +258,23 @@ def main():
     connection.close()
     if rows != 0:
         raise AssertionError("failed import left a partial destination transcript")
+    for session_id, refusal in [
+        ("pending-session", "pending Python tool-call batch"),
+        ("malformed-session", "invalid arguments JSON"),
+    ]:
+        rejected = run(
+            binary, state, "imported", "import-session", "--source", source,
+            "--session", session_id,
+        )
+        if rejected.returncode == 0 or refusal not in rejected.stderr:
+            raise AssertionError(f"{session_id} was not refused clearly: {rejected.stderr}")
+        connection = sqlite3.connect(db)
+        rows = connection.execute(
+            "SELECT COUNT(*) FROM messages WHERE session_id = ?", (session_id,)
+        ).fetchone()[0]
+        connection.close()
+        if rows != 0:
+            raise AssertionError(f"rejected {session_id} left a partial destination transcript")
     multimodal = run(
         binary, state, "imported", "import-session", "--source", source,
         "--session", "multimodal-session",
@@ -190,7 +283,7 @@ def main():
         raise AssertionError("structured multimodal content was not clearly refused")
     if input_directory_state(source) != original_source_state:
         raise AssertionError("source snapshot directory entries or bytes changed during import")
-    print("Text-only import matches the pinned Python SQLite schema; ID/order/content, forced rollback, duplicate and sidecar refusal, unsupported role/content rejection, and unchanged source entries/bytes passed.")
+    print("Text and completed tool-batch import matches pinned Python SessionDB; IDs, arguments, preamble, result order, no-replay resume, forced rollback, duplicate and sidecar refusal, malformed/pending/orphan rejection, and unchanged source entries/bytes passed.")
 
 
 if __name__ == "__main__":
