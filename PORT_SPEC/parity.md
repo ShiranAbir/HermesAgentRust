@@ -233,7 +233,7 @@ remain open.
 
 ## Workspace file creation
 
-`chat --toolset file --workspace PATH` advertises `write_file` for new UTF-8
+`chat --toolset file --workspace PATH` advertises `write_file` for UTF-8
 files. The selected profile must
 authorize single-query writes with `approvals.single_query_mode: approve` or
 `approvals.mode: off`. Scope refusals still apply in either mode. The tool
@@ -241,8 +241,8 @@ validates the target before approval and enters the existing external-effect
 checkpoint before the first filesystem change.
 
 The writer uses an opened parent capability, stages bytes under the reserved
-`.hermes-stage` directory, verifies the staged bytes, then publishes with a
-hard link that fails if the destination already exists. Unix files begin with
+`.hermes-stage` directory and verifies the staged bytes. New files publish with
+a hard link that fails if the destination already exists. New Unix files begin with
 owner-only permissions. A filesystem must support hard links for this writer.
 A crash may leave a staging entry, which remains outside model scope.
 When a parent is missing, the writer creates it one component at a time
@@ -253,8 +253,8 @@ An interrupted write can leave an empty parent directory.
 `tests/compare_write_file.py` compares written bytes, byte counts, verification,
 and paths with pinned `write_file_tool`. The fixture CLI checks default denial,
 an operator-approved creation, read-back, protected scope and no-clobber behavior.
-The differential covers existing and missing parents. Overwrite tracking,
-linting, interactive approval, and tool-specific crash reconciliation remain open.
+The differential covers existing and missing parents. Lint diagnostics,
+interactive approval, and tool-specific crash reconciliation remain open.
 
 Candidate JSON, YAML, and TOML are validated before approval and filesystem
 effects. The YAML check parses events, preserving custom tags and multiple
@@ -269,6 +269,22 @@ content dominated by consecutively numbered display lines. The write
 differential compares both refusals and verifies that ordinary pipe-delimited
 data is written unchanged. Rust recognizes ASCII display line numbers that fit
 in a 64-bit integer, which covers the numbering its reader emits.
+
+Approved overwrites require a current baseline from a complete read or a
+successful write in the same CLI process. Read coverage combines pages of the
+same file version and excludes redacted or individually truncated lines. The
+writer checks file identity, modification time, and SHA-256 against that
+baseline before staging and again under a workspace-parent lock immediately
+before rename. Concurrent Rust writers use the same lock. External programs
+can still change the path between the final check and the rename. On Unix,
+replacement preserves ordinary permission bits. Windows replacement uses the
+destination's readonly setting. Preservation of BOM, line endings, and
+additional filesystem attributes remains open.
+
+The differential exercises blind and partial refusal, completion through paging,
+consecutive writes, and refusal of a redacted read. A Rust test changes the
+file bytes while holding size and modification time constant and confirms the
+overwrite is blocked before staging. Rust returns its own refusal wording.
 
 ## Toolset scope refusals
 

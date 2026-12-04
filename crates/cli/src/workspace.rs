@@ -1,25 +1,84 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read, Seek, Write};
+use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 
 #[cfg(unix)]
 use cap_fs_ext::OpenOptionsSyncExt;
 use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
 use cap_std::ambient_authority;
-use cap_std::fs::{Dir, DirBuilder, OpenOptions};
+use cap_std::fs::{Dir, DirBuilder, File, Metadata, OpenOptions};
+use cap_std::time::SystemTime;
+use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
+
+mod read_state;
+
+use read_state::ReadState;
 
 pub const STAGING: &str = ".hermes-stage";
 
 pub struct Workspace {
     root: Dir,
     path: PathBuf,
+    reads: Mutex<ReadState>,
 }
 
 pub enum WorkspaceRead {
-    File(Vec<u8>),
+    File(FileSnapshot),
     Directory { path: PathBuf, handle: Dir },
+}
+
+pub enum WorkspaceWrite {
+    Written(PathBuf),
+    NeedsRead(PathBuf),
+    Stale(PathBuf),
+}
+
+pub struct FileSnapshot {
+    pub bytes: Vec<u8>,
+    stamp: Option<FileStamp>,
+    permissions: cap_std::fs::Permissions,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    device: u64,
+    inode: u64,
+    length: u64,
+    modified: SystemTime,
+}
+
+impl FileStamp {
+    fn from_metadata(metadata: &Metadata) -> Option<Self> {
+        if !metadata.is_file() || metadata.nlink() != 1 {
+            return None;
+        }
+        Some(Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            length: metadata.len(),
+            modified: metadata.modified().ok()?,
+        })
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct FileVersion {
+    stamp: FileStamp,
+    digest: [u8; 32],
+}
+
+impl FileSnapshot {
+    fn version(&self) -> Option<FileVersion> {
+        let stamp = self.stamp.as_ref()?;
+        Some(FileVersion {
+            stamp: *stamp,
+            digest: Sha256::digest(&self.bytes).into(),
+        })
+    }
 }
 
 pub enum SearchRoot {
@@ -50,6 +109,7 @@ impl Workspace {
         Ok(Self {
             root: Dir::open_ambient_dir(&workspace, ambient_authority())?,
             path: workspace,
+            reads: Mutex::default(),
         })
     }
 
@@ -87,7 +147,21 @@ impl Workspace {
                 "expected an unlinked regular file or directory",
             ));
         }
-        read_regular(&directories, name, limit).map(WorkspaceRead::File)
+        read_snapshot(&directories, name, limit).map(WorkspaceRead::File)
+    }
+
+    pub fn record_read(
+        &self,
+        path: &Path,
+        snapshot: &FileSnapshot,
+        range: Range<usize>,
+        total_lines: usize,
+    ) {
+        if let Some(version) = snapshot.version()
+            && let Ok(mut reads) = self.reads.lock()
+        {
+            reads.record(path, version, range, total_lines);
+        }
     }
 
     pub fn search_root(&self, path: &Path) -> io::Result<SearchRoot> {
@@ -107,25 +181,41 @@ impl Workspace {
         Err(scope_error("expected a regular file or directory"))
     }
 
-    pub fn create_file(
+    pub fn write_file(
         &self,
         path: &Path,
         bytes: &[u8],
+        limit: u64,
         cancel: &CancellationToken,
-    ) -> io::Result<PathBuf> {
+    ) -> io::Result<WorkspaceWrite> {
+        check_cancelled(cancel)?;
         let (parent, name) = self
             .parent_and_name(path, Some(cancel))?
             .ok_or_else(|| scope_error("expected a workspace file path"))?;
-        match parent.symlink_metadata(name) {
-            Ok(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "file already exists",
-                ));
+        let resolved = self.path.join(path);
+        let existing = match parent.symlink_metadata(name) {
+            Ok(metadata) => {
+                if !metadata.is_file() || metadata.nlink() != 1 {
+                    return Err(scope_error("expected an unlinked regular file"));
+                }
+                let baseline = self
+                    .reads
+                    .lock()
+                    .map_err(|_| io::Error::other("workspace read tracking unavailable"))?
+                    .baseline(path)
+                    .cloned();
+                let Some(baseline) = baseline else {
+                    return Ok(WorkspaceWrite::NeedsRead(resolved));
+                };
+                let snapshot = read_snapshot(&parent, name, limit)?;
+                if snapshot.version().as_ref() != Some(&baseline) {
+                    return Ok(WorkspaceWrite::Stale(resolved));
+                }
+                Some((baseline, snapshot.permissions))
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
-        }
+        };
         let builder = DirBuilder::new();
         #[cfg(unix)]
         let builder = {
@@ -140,6 +230,11 @@ impl Workspace {
             Err(error) => return Err(error),
         }
         let staging = parent.open_dir_nofollow(STAGING)?;
+        let _lock = if existing.is_some() {
+            Some(lock_replacements(&staging)?)
+        } else {
+            None
+        };
         let temp = cap_tempfile::TempDir::new_in(&staging)?;
         let mut options = OpenOptions::new();
         options
@@ -154,23 +249,62 @@ impl Workspace {
         }
         let mut staged = temp.open_with("contents", &options)?;
         staged.write_all(bytes)?;
+        if let Some((_, permissions)) = &existing {
+            #[cfg(unix)]
+            let permissions = {
+                use cap_std::fs::PermissionsExt;
+                cap_std::fs::Permissions::from_mode(permissions.mode() & 0o777)
+            };
+            staged.set_permissions(permissions.clone())?;
+        }
         staged.sync_all()?;
         staged.rewind()?;
         let mut verified = Vec::with_capacity(bytes.len());
-        staged
+        (&mut staged)
             .take(bytes.len() as u64 + 1)
             .read_to_end(&mut verified)?;
         if verified != bytes {
             return Err(io::Error::other("staged file failed verification"));
         }
-        if cancel.is_cancelled() {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "file write cancelled",
-            ));
+        let staged_stamp = FileStamp::from_metadata(&staged.metadata()?);
+        drop(staged);
+
+        if let Some((baseline, _)) = existing {
+            let current = read_snapshot(&parent, name, limit);
+            match current {
+                Ok(current) if current.version().as_ref() == Some(&baseline) => {}
+                Ok(_) => return Ok(WorkspaceWrite::Stale(resolved)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Ok(WorkspaceWrite::Stale(resolved));
+                }
+                Err(error) => return Err(error),
+            }
+            check_cancelled(cancel)?;
+            temp.rename("contents", &parent, name)?;
+        } else {
+            check_cancelled(cancel)?;
+            temp.hard_link("contents", &parent, name)?;
         }
-        temp.hard_link("contents", &parent, name)?;
-        Ok(self.path.join(path))
+        drop(temp);
+        if let Some(stamp) = staged_stamp
+            && parent
+                .symlink_metadata(name)
+                .ok()
+                .and_then(|metadata| FileStamp::from_metadata(&metadata))
+                == Some(stamp)
+            && let Ok(mut reads) = self.reads.lock()
+        {
+            reads.record(
+                path,
+                FileVersion {
+                    stamp,
+                    digest: Sha256::digest(bytes).into(),
+                },
+                0..0,
+                0,
+            );
+        }
+        Ok(WorkspaceWrite::Written(resolved))
     }
 
     fn parent_and_name<'a>(
@@ -190,11 +324,8 @@ impl Workspace {
                 Err(error)
                     if error.kind() == io::ErrorKind::NotFound && create_missing.is_some() =>
                 {
-                    if create_missing.is_some_and(CancellationToken::is_cancelled) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::Interrupted,
-                            "file write cancelled",
-                        ));
+                    if let Some(cancel) = create_missing {
+                        check_cancelled(cancel)?;
                     }
                     match directory.create_dir(name) {
                         Ok(()) => {}
@@ -211,12 +342,77 @@ impl Workspace {
 }
 
 pub fn read_regular(directory: &Dir, name: &OsStr, limit: u64) -> io::Result<Vec<u8>> {
+    let file = open_regular(directory, name)?;
+    let metadata = file.metadata()?;
+    read_regular_bytes(file, &metadata, limit)
+}
+
+fn open_regular(directory: &Dir, name: &OsStr) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true).follow(FollowSymlinks::No);
     #[cfg(unix)]
     options.nonblock(true);
-    let file = directory.open_with(name, &options)?;
+    directory.open_with(name, &options)
+}
+
+fn read_snapshot(directory: &Dir, name: &OsStr, limit: u64) -> io::Result<FileSnapshot> {
+    let mut file = open_regular(directory, name)?;
+    let before = file.metadata()?;
+    let bytes = read_regular_bytes(&mut file, &before, limit)?;
+    let stamp = FileStamp::from_metadata(&before).filter(|before| {
+        file.metadata()
+            .ok()
+            .and_then(|after| FileStamp::from_metadata(&after))
+            .as_ref()
+            == Some(before)
+            && directory
+                .symlink_metadata(name)
+                .ok()
+                .and_then(|after| FileStamp::from_metadata(&after))
+                .as_ref()
+                == Some(before)
+    });
+    Ok(FileSnapshot {
+        bytes,
+        stamp,
+        permissions: before.permissions(),
+    })
+}
+
+fn check_cancelled(cancel: &CancellationToken) -> io::Result<()> {
+    if cancel.is_cancelled() {
+        Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "file write cancelled",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn lock_replacements(staging: &Dir) -> io::Result<fs::File> {
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .write(true)
+        .create(true)
+        .follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options.mode(0o600).nonblock(true);
+    }
+    let file = staging.open_with("replace-lock", &options)?;
     let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(scope_error("expected an unlinked workspace write lock"));
+    }
+    let file = file.into_std();
+    file.try_lock()?;
+    Ok(file)
+}
+
+fn read_regular_bytes(file: impl Read, metadata: &Metadata, limit: u64) -> io::Result<Vec<u8>> {
     if !metadata.is_file() || metadata.nlink() != 1 {
         return Err(scope_error("expected an unlinked regular file"));
     }
@@ -300,4 +496,77 @@ fn overlaps(workspace: &Path, state: &Path) -> bool {
 
 fn scope_error(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replacement_rejects_changed_bytes_and_preserves_the_current_file() {
+        let temporary = tempfile::tempdir().unwrap();
+        let project = temporary.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let target = Path::new("document.txt");
+        let path = project.join(target);
+        fs::write(&path, "before").unwrap();
+        let workspace = Workspace::open(&project, &temporary.path().join("state")).unwrap();
+        let WorkspaceRead::File(snapshot) = workspace.read(target, 128).unwrap() else {
+            panic!("expected a regular file");
+        };
+        workspace.record_read(target, &snapshot, 0..1, 1);
+
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::write(&path, "edited").unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let outcome = workspace
+            .write_file(target, b"replacement", 128, &cancel)
+            .unwrap();
+        assert!(matches!(outcome, WorkspaceWrite::Stale(_)));
+        assert_eq!(fs::read(&path).unwrap(), b"edited");
+        assert!(!project.join(STAGING).exists());
+    }
+
+    #[test]
+    fn only_one_writer_can_replace_the_same_read_version() {
+        let temporary = tempfile::tempdir().unwrap();
+        let project = temporary.path().join("project");
+        let state = temporary.path().join("state");
+        fs::create_dir(&project).unwrap();
+        let target = Path::new("document.txt");
+        fs::write(project.join(target), "original").unwrap();
+        let synchronize = std::sync::Barrier::new(2);
+        let replaced = std::thread::scope(|scope| {
+            let project = &project;
+            let state = &state;
+            let synchronize = &synchronize;
+            let writers = [b"change one", b"change two"].map(|content| {
+                scope.spawn(move || {
+                    let workspace = Workspace::open(project, state).unwrap();
+                    let WorkspaceRead::File(snapshot) = workspace.read(target, 128).unwrap() else {
+                        panic!("expected a regular file");
+                    };
+                    workspace.record_read(target, &snapshot, 0..1, 1);
+                    synchronize.wait();
+                    workspace.write_file(target, content, 128, &CancellationToken::new())
+                })
+            });
+            writers.map(|writer| writer.join().unwrap())
+        });
+        let successes = replaced
+            .iter()
+            .filter(|result| matches!(result, Ok(WorkspaceWrite::Written(_))))
+            .count();
+        assert_eq!(successes, 1);
+        assert!(matches!(
+            fs::read(project.join(target)).unwrap().as_slice(),
+            b"change one" | b"change two"
+        ));
+    }
 }

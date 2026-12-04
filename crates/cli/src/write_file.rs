@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::profiles;
 use crate::read_file::MAX_FILE_BYTES;
-use crate::workspace::Workspace;
+use crate::workspace::{Workspace, WorkspaceWrite};
 
 pub fn preflight(arguments: &Value) -> io::Result<()> {
     let (path, content) = validate(arguments)?;
@@ -181,22 +181,40 @@ pub async fn approval(profile: PathBuf) -> ApprovalDecision {
 pub async fn invoke(workspace: Arc<Workspace>, arguments: &Value) -> Result<String, AdapterError> {
     let (path, content) = validate(arguments)?;
     let content = content.to_owned();
+    let raw = arguments["path"].as_str().unwrap_or_default().to_owned();
     let cancel = CancellationToken::new();
     let _cancel_on_drop = cancel.clone().drop_guard();
     let result = tokio::task::spawn_blocking(move || {
-        match workspace.create_file(&path, content.as_bytes(), &cancel) {
-            Ok(resolved) => json!({
+        match workspace.write_file(&path, content.as_bytes(), MAX_FILE_BYTES, &cancel) {
+            Ok(WorkspaceWrite::Written(resolved)) => json!({
                 "bytes_written": content.len(),
                 "dirs_created": true,
                 "verified": true,
                 "resolved_path": resolved,
                 "files_modified": [resolved],
             }),
+            Ok(WorkspaceWrite::NeedsRead(resolved)) => {
+                stale_refusal(&raw, &resolved, "the full current file has not been read")
+            }
+            Ok(WorkspaceWrite::Stale(resolved)) => stale_refusal(
+                &raw,
+                &resolved,
+                "the file changed since it was read or written",
+            ),
             Err(error) => json!({"error": error.to_string()}),
         }
     })
     .await?;
     Ok(result.to_string())
+}
+
+fn stale_refusal(raw: &str, resolved: &Path, reason: &str) -> Value {
+    json!({
+        "error": format!("Refusing to overwrite {raw} because {reason}. Read the complete current file with read_file, merge your change, and retry."),
+        "stale_write_blocked": true,
+        "path": raw,
+        "resolved_path": resolved,
+    })
 }
 
 #[cfg(test)]
