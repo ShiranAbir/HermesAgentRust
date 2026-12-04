@@ -124,7 +124,10 @@ def compare(upstream, binary, root, stream, from_profile):
             else:
                 selection = ["--model", MODEL, "--base-url", base_url, "--api-mode", "anthropic_messages"]
             env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT") if key in os.environ}
-            env["ANTHROPIC_API_KEY"] = "test-only-key"
+            # The custom loopback endpoint must use its explicit Hermes key even
+            # when an unrelated standard Anthropic key is present in the process.
+            env["ANTHROPIC_API_KEY"] = "ambient-unrelated-test-key"
+            env["HERMES_ANTHROPIC_MESSAGES_API_KEY"] = "test-only-key"
             output = run(binary, "--state-dir", state, "chat", "-q", "Hi",
                          *selection, "--fixture-tools", "--json",
                          *(["--stream"] if stream else []), env=env)

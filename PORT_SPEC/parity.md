@@ -197,10 +197,13 @@ cargo build --locked -p hermes-cli
 ## Buffered Anthropic Messages
 
 `chat --api-mode anthropic_messages --model MODEL --base-url URL` sends
-buffered Messages requests and accepts the `ANTHROPIC_API_KEY` environment
-variable. Explicit mode selection leaves prior Chat Completions invocations
-working. The client uses the pinned model output-token table, native tool
-schemas, and ordered tool-result blocks in the following user message.
+buffered Messages requests. For the exact official HTTPS API host
+`api.anthropic.com`, it accepts `HERMES_ANTHROPIC_MESSAGES_API_KEY` (preferred)
+or `ANTHROPIC_API_KEY`. Custom Anthropic-compatible endpoints receive only
+`HERMES_ANTHROPIC_MESSAGES_API_KEY`; the ambient standard key is withheld.
+Explicit mode selection leaves prior Chat Completions invocations working. The
+client uses the pinned model output-token table, native tool schemas, and
+ordered tool-result blocks in the following user message.
 
 `tests/compare_anthropic_messages.py` compares two loopback requests, a
 parallel tool batch, and a multi-block text response against the pinned
