@@ -67,6 +67,9 @@ enum Action {
         stream: bool,
         #[arg(long)]
         fixture_tools: bool,
+        /// Maximum model calls for this chat turn (0 or a negative value means unlimited).
+        #[arg(long, value_name = "N", allow_hyphen_values = true)]
+        max_turns: Option<i64>,
         /// Enable a native toolset.
         #[arg(long = "toolset", value_enum)]
         toolsets: Vec<Toolset>,
@@ -206,6 +209,7 @@ async fn main() -> Result<()> {
             api_mode,
             stream,
             fixture_tools,
+            max_turns,
             toolsets,
             workspace,
             json,
@@ -225,14 +229,25 @@ async fn main() -> Result<()> {
                 workspace,
                 &root,
             );
+            let profile_config = ModelConfig::parse(&profiles::read_config(&root)?)
+                .context("read selected profile model settings")?;
+            let max_model_calls = max_turns
+                .map(|value| {
+                    if value <= 0 {
+                        usize::MAX
+                    } else {
+                        usize::try_from(value).unwrap_or(usize::MAX)
+                    }
+                })
+                .or(profile_config.max_turns)
+                .unwrap_or(32);
             let mut model = match fixture {
                 Some(path) => ChatModel::Fixture(FixtureModel::open(&path)?),
                 None => {
                     let config = if model.is_some() && base_url.is_some() {
                         ModelConfig::default()
                     } else {
-                        ModelConfig::parse(&profiles::read_config(&root)?)
-                            .context("read selected profile model settings")?
+                        profile_config
                     };
                     let base_url = base_url
                         .or(config.base_url)
@@ -288,7 +303,7 @@ async fn main() -> Result<()> {
                 sender,
                 cancel,
                 TurnLimits {
-                    max_model_calls: 32,
+                    max_model_calls,
                     timeout: Duration::from_secs(60),
                 },
             );

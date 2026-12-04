@@ -579,3 +579,20 @@ Rust tests cover partial pages, an unterminated block, and both matching-line
 and count searches over a PGP block. Inline text on delimiter lines is
 redacted with the rest of the line. PuTTY, age, and base64-encoded PEM formats
 remain open.
+
+## Chat model-call budget
+
+The selected profile's `agent.max_turns` controls the number of model requests
+in one Rust chat turn. Legacy root `max_turns` is used only when the nested key
+is absent; an explicit `--max-turns` flag wins. Positive integers, floats
+truncated toward zero, numeric strings, and the pinned unlimited spellings are
+accepted. Invalid values, booleans, null, and nonpositive values resolve to
+unlimited, matching `config.py::resolve_turn_limit`. When the setting is
+absent, Rust retains its existing default of 32 model calls; pinned Python
+defaults to unlimited. Rust currently resolves profile config for this CLI
+entry point and does not bridge `HERMES_MAX_ITERATIONS`. The runtime counts
+model requests; Python's broader agent loop uses the same configured cap
+through its iteration accounting, which can include control-flow iterations
+that do not map one-to-one to provider calls. On exhaustion Rust stops before
+the next model request and leaves already persisted user input, assistant tool
+intent, and tool results in session history.
