@@ -24,7 +24,7 @@ use hermes_config::approval::ApprovalPolicy;
 use hermes_config::model::ModelConfig;
 use hermes_contracts::{SessionId, TurnEvent};
 use hermes_runtime::{Session, TurnInput, TurnLimits, run_turn};
-use hermes_sqlite::{SqliteApprovalGrants, SqliteSession};
+use hermes_sqlite::{SqliteApprovalGrants, SqliteSession, read_python_text_session};
 use model::{ChatModel, Completions, Messages, Responses};
 use profiles::Profiles;
 use reqwest::Url;
@@ -78,6 +78,13 @@ enum Action {
     },
     /// Inspect a Rust session transcript as JSON.
     Transcript { session: SessionId },
+    /// Import one text-only conversation from an operator-supplied Python SQLite snapshot.
+    ImportSession {
+        #[arg(long)]
+        source: PathBuf,
+        #[arg(long)]
+        session: SessionId,
+    },
     /// Inspect approval settings or revoke permanent approvals for a Rust profile.
     Approvals {
         #[command(subcommand)]
@@ -321,6 +328,35 @@ async fn main() -> Result<()> {
             let messages = session.load().await.map_err(anyhow::Error::from_boxed)?;
             let mut stdout = io::stdout().lock();
             serde_json::to_writer(&mut stdout, &messages)?;
+            writeln!(stdout)?;
+        }
+        Action::ImportSession { source, session } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            let source_id = session.clone();
+            let messages =
+                tokio::task::spawn_blocking(move || read_python_text_session(&source, &source_id))
+                    .await?
+                    .map_err(anyhow::Error::from_boxed)
+                    .context("read Python session snapshot")?;
+            let count = messages.len();
+            let mut destination = SqliteSession::open(root, session.clone(), false)
+                .await
+                .map_err(anyhow::Error::from_boxed)
+                .context("open destination session")?;
+            destination
+                .append(&messages)
+                .await
+                .map_err(anyhow::Error::from_boxed)
+                .context("commit imported messages")?;
+            let mut stdout = io::stdout().lock();
+            serde_json::to_writer(
+                &mut stdout,
+                &serde_json::json!({
+                    "success": true,
+                    "session_id": session,
+                    "messages_imported": count,
+                }),
+            )?;
             writeln!(stdout)?;
         }
         Action::Approvals { action } => {

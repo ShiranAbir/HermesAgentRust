@@ -12,7 +12,7 @@ for every verified row.
 | CLI turn, streaming, tool result, resume | `run_agent.py`, `agent/conversation_loop.py`, `hermes_cli/main.py` | Differential comparison below, CLI event and failure tests, local contention test | Verified for the scripted slice in [PR #1](https://github.com/tomer362/HermesAgentRust/pull/1) |
 | Session identity | `session_rules/session_ids.py` | Upstream interactive ID recognizer, exact spelling on SQLite round-trip, collision refusal, lock path isolation | Verified for the fixture CLI in [PR #2](https://github.com/tomer362/HermesAgentRust/pull/2) |
 | Named profile selection and state isolation | `hermes_cli/main.py`, `hermes_cli/profiles.py` | Five differential selection cases, separate SQLite histories, linked-state denial | Fixture CLI evidence in [PR #3](https://github.com/tomer362/HermesAgentRust/pull/3) |
-| Config, profiles, authentication, import, session lifecycle | `hermes_cli/`, `hermes_state.py`, `persistence/` | Precedence, profile isolation, ID preservation, rollback, restart | Planned |
+| Config, profiles, authentication, import, session lifecycle | `hermes_cli/`, `hermes_state.py`, `persistence/` | Precedence, profile isolation, ID preservation, rollback, restart | Verified one-session text import |
 | OpenAI-compatible text turns | `agent/chat_completion_nonstream.py`, `agent/turn_response_intake.py` | Loopback HTTP request and resume compared to Python | Scoped adapter |
 | Buffered generic Responses turns | `agent/transports/codex.py`, `agent/codex_responses_adapter.py` at `403e21026342e4fb5856fee10926213e10b9e678` | `provider::codex_responses_preserves_preamble_and_replays_function_output`; `tests/compare_codex_responses.py` compares input conversion, tool schemas, normalization, and replay against the pinned transport | Implemented in scratch; buffered generic route only |
 | Streamed generic Responses turns | `agent/transports/codex.py`, `agent/codex_runtime.py` at `403e21026342e4fb5856fee10926213e10b9e678` | `provider::streamed_codex_responses_*`; `tests/compare_codex_responses_stream.py` compares streamed input, terminal assembly, calls, and text with the pinned transport/assembler | Implemented in scratch; generic SSE slice |
@@ -87,7 +87,24 @@ available for resume.
 The comparison harness checks the new ID against upstream's recognizer and
 interactive suffix width. SQLite tests cover existing UUIDs, upstream-shaped
 IDs, and IDs containing a path separator. Gateway, cron, ACP, and API-specific
-minting, old profile import, and session lineage remain separate features.
+minting and session lineage remain separate features.
+
+`hermes import-session --source SNAPSHOT --session ID` reads one Python Hermes
+SQLite snapshot with an immutable, read-only SQLite URI and imports ordered `user` and `assistant`
+text rows into the selected Rust profile using the exact session ID. The importer refuses duplicate IDs and commits the full batch in one
+Rust SQLite transaction. The importer rejects `-wal`, `-shm`, or `-journal` sidecars and reads
+schema, session, and rows in one read transaction. `tests/compare_session_import.py`
+creates a real store through pinned `hermes_state.SessionDB`, uses Python's
+SQLite backup API to create the standalone input snapshot, and compares the
+result with the Python transcript API and legacy schema rows. It also injects
+a destination write failure after initial rows and verifies transaction
+rollback, checks unsupported-row and duplicate refusal, and verifies source
+directory entries and file bytes remain unchanged.
+The importer accepts plain text and decodes Hermes' reserved JSON string
+marker as the pinned reader does. Timestamps, reasoning
+and other sidecars, inactive/compacted state, session metadata, lineage,
+tool calls, structured content, multiple sessions, and profile/configuration
+migration remain open.
 
 ## Named profile selection
 
