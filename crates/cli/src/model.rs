@@ -5,8 +5,8 @@ use std::net::IpAddr;
 
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
-use eventsource_stream::{EventStreamError, Eventsource};
-use futures_util::{StreamExt, stream};
+use eventsource_stream::{Event, EventStreamError, Eventsource};
+use futures_util::{Stream, StreamExt, stream};
 use hermes_contracts::{Message, ModelReply, ToolCall};
 use hermes_runtime::{AdapterError, Model, TextOutput};
 use reqwest::{Client, Url};
@@ -226,7 +226,7 @@ impl Model for ChatModel {
         match self {
             Self::Fixture(model) => model.reply(messages, output).await,
             Self::Completions(model) => model.complete(messages, output).await,
-            Self::Messages(model) => model.complete(messages).await,
+            Self::Messages(model) => model.complete(messages, output).await,
         }
     }
 }
@@ -251,11 +251,7 @@ struct Delta {
     function_call: Option<serde_json::Value>,
 }
 
-async fn read_stream(
-    response: reqwest::Response,
-    output: &mut TextOutput<'_>,
-    tools_enabled: bool,
-) -> Result<ModelReply, AdapterError> {
+fn response_events(response: reqwest::Response) -> impl Stream<Item = Result<Event, AdapterError>> {
     let chunks = stream::try_unfold((response, 0), |(mut response, total)| async move {
         let Some(chunk) = response
             .chunk()
@@ -270,14 +266,24 @@ async fn read_stream(
         let size = chunk.len();
         Ok(Some((chunk, (response, total + size))))
     });
-    let mut events = Box::pin(chunks.eventsource());
+    chunks.eventsource().map(|event| {
+        event.map_err(|error| match error {
+            EventStreamError::Transport(source) => source,
+            _ => io::Error::other("invalid model stream").into(),
+        })
+    })
+}
+
+async fn read_stream(
+    response: reqwest::Response,
+    output: &mut TextOutput<'_>,
+    tools_enabled: bool,
+) -> Result<ModelReply, AdapterError> {
+    let mut events = Box::pin(response_events(response));
     let mut finish = None;
     let mut calls = BTreeMap::<usize, PartialCall>::new();
     while let Some(event) = events.next().await {
-        let event = event.map_err(|error| match error {
-            EventStreamError::Transport(source) => source,
-            _ => io::Error::other("invalid model stream").into(),
-        })?;
+        let event = event?;
         if event.event == "error" {
             return Err(io::Error::other("model returned a stream error").into());
         }

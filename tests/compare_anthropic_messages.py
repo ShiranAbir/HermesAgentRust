@@ -1,4 +1,4 @@
-"""Compare buffered Anthropic requests and results with the pinned transport."""
+"""Compare Anthropic requests and results with the pinned transport."""
 
 import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -58,7 +58,28 @@ print(json.dumps({"requests": [initial, followup], "answer": answer}))
 """
 
 
-def compare(upstream, binary, root):
+def stream_frames(reply):
+    yield {"type": "message_start", "message": {"role": "assistant", "content": []}}
+    yield {"type": "ping"}
+    for index, block in enumerate(reply["content"]):
+        if block["type"] == "text":
+            initial = dict(block, text="")
+            fragments = [{"type": "text_delta", "text": block["text"]}]
+        else:
+            initial = dict(block, input={})
+            serialized = json.dumps(block["input"])
+            midpoint = len(serialized) // 2
+            fragments = [{"type": "input_json_delta", "partial_json": part}
+                         for part in (serialized[:midpoint], serialized[midpoint:])]
+        yield {"type": "content_block_start", "index": index, "content_block": initial}
+        for fragment in fragments:
+            yield {"type": "content_block_delta", "index": index, "delta": fragment}
+        yield {"type": "content_block_stop", "index": index}
+    yield {"type": "message_delta", "delta": {"stop_reason": reply["stop_reason"]}}
+    yield {"type": "message_stop"}
+
+
+def compare(upstream, binary, root, stream):
     requests = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -69,9 +90,13 @@ def compare(upstream, binary, root):
             body = json.loads(self.rfile.read(int(self.headers["content-length"])))
             reply = (TOOL_REPLY, TEXT_REPLY)[len(requests)]
             requests.append(body)
-            payload = json.dumps({"role": "assistant", **reply}).encode()
+            if stream:
+                payload = "".join(f"event: {frame['type']}\ndata: {json.dumps(frame)}\n\n"
+                                  for frame in stream_frames(reply)).encode()
+            else:
+                payload = json.dumps({"role": "assistant", **reply}).encode()
             self.send_response(200)
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", "text/event-stream" if stream else "application/json")
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
             self.wfile.write(payload)
@@ -87,12 +112,16 @@ def compare(upstream, binary, root):
             env["ANTHROPIC_API_KEY"] = "test-only-key"
             output = run(binary, "--state-dir", root / "rust", "chat", "-q", "Hi",
                          "--model", MODEL, "--base-url", f"http://127.0.0.1:{server.server_port}/v1/",
-                         "--api-mode", "anthropic_messages", "--fixture-tools", "--json", env=env)
+                         "--api-mode", "anthropic_messages", "--fixture-tools", "--json",
+                         *(["--stream"] if stream else []), env=env)
         finally:
             server.shutdown()
             thread.join()
     expected = json.loads(run(sys.executable, "-c", REFERENCE, json.dumps([MODEL, TOOL_REPLY, TEXT_REPLY]),
                               cwd=upstream, env=reference_env(root)))
+    if stream:
+        for request in expected["requests"]:
+            request["stream"] = True
     check_equal("requests", requests, expected["requests"])
     check_equal("committed reply", json.loads(output.splitlines()[-1])["response"], expected["answer"])
 
@@ -101,13 +130,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--upstream", required=True, type=Path)
     parser.add_argument("--rust-binary", required=True, type=Path)
+    parser.add_argument("--stream", action="store_true")
     args = parser.parse_args()
     upstream = args.upstream.resolve(strict=True)
     binary = args.rust_binary.resolve(strict=True)
     check_equal("upstream HEAD", run("git", "-C", upstream, "rev-parse", "HEAD"), UPSTREAM)
     with TemporaryDirectory(prefix="hermes-anthropic-parity-") as directory:
-        compare(upstream, binary, Path(directory).resolve())
-    print("Buffered Anthropic request, tool replay, and reply agree with pinned Python Hermes.")
+        compare(upstream, binary, Path(directory).resolve(), args.stream)
+    mode = "Streamed" if args.stream else "Buffered"
+    print(f"{mode} Anthropic request, tool replay, and reply agree with pinned Python Hermes.")
 
 
 if __name__ == "__main__":
