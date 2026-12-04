@@ -1,7 +1,10 @@
 #![forbid(unsafe_code)]
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -15,38 +18,118 @@ impl Drop for ChildGuard {
     }
 }
 
+fn hermes_command() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hermes"));
+    command.env_clear();
+    #[cfg(windows)]
+    for name in ["SystemRoot", "WINDIR"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    command
+}
+
+fn stderr_tail(path: &Path) -> String {
+    const MAX_DIAGNOSTIC_BYTES: u64 = 8 * 1024;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return "<stderr unavailable>".to_owned();
+    };
+    let Ok(length) = file.seek(SeekFrom::End(0)) else {
+        return "<stderr unavailable>".to_owned();
+    };
+    let start = length.saturating_sub(MAX_DIAGNOSTIC_BYTES);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return "<stderr unavailable>".to_owned();
+    }
+    let mut bytes = Vec::new();
+    if file
+        .take(MAX_DIAGNOSTIC_BYTES)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return "<stderr unavailable>".to_owned();
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn wait_for_gateway_address(child: &mut Child, stderr_path: &Path) -> String {
+    const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
+    let stdout = child.stdout.take().expect("gateway stdout is piped");
+    let (sender, receiver) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let mut line = String::new();
+        let result = BufReader::new(stdout).read_line(&mut line);
+        let _ = sender.send((result, line));
+    });
+
+    let (result, line) = match receiver.recv_timeout(STARTUP_TIMEOUT) {
+        Ok(output) => output,
+        Err(error) => {
+            let status = match child.try_wait() {
+                Ok(Some(status)) => status.to_string(),
+                Ok(None) => {
+                    let _ = child.kill();
+                    child.wait().map_or_else(
+                        |wait_error| wait_error.to_string(),
+                        |status| status.to_string(),
+                    )
+                }
+                Err(wait_error) => wait_error.to_string(),
+            };
+            panic!(
+                "gateway emitted no listening address within {STARTUP_TIMEOUT:?} ({error}); status: {status}; stderr: {}",
+                stderr_tail(stderr_path)
+            );
+        }
+    };
+    if let Err(error) = result {
+        panic!(
+            "failed reading gateway startup output: {error}; stderr: {}",
+            stderr_tail(stderr_path)
+        );
+    }
+    let Some(address) = line.trim().strip_prefix("Gateway API listening at ") else {
+        let status = child
+            .try_wait()
+            .ok()
+            .flatten()
+            .map_or_else(|| "still running".to_owned(), |status| status.to_string());
+        panic!(
+            "gateway exited or emitted unexpected startup output ({line:?}); status: {status}; stderr: {}",
+            stderr_tail(stderr_path)
+        );
+    };
+    address.to_owned()
+}
+
 #[tokio::test]
 async fn gateway_cli_serves_health_and_authenticated_profile_models_then_shuts_down() {
     const KEY: &str = "synthetic-gateway-key-32-characters";
 
     let state = tempdir().unwrap();
-    let profile = state.path().join("profiles/coder");
+    let state_dir = state.path().canonicalize().unwrap();
+    let profile = state_dir.join("profiles/coder");
     std::fs::create_dir_all(&profile).unwrap();
     std::fs::write(profile.join("config.yaml"), "{}\n").unwrap();
+    let stderr_path = state_dir.join("gateway.stderr");
+    let stderr = std::fs::File::create(&stderr_path).unwrap();
     let mut child = ChildGuard(
-        Command::new(env!("CARGO_BIN_EXE_hermes"))
-            .env_clear()
+        hermes_command()
             .env("API_SERVER_HOST", "127.0.0.1")
             .env("API_SERVER_PORT", "0")
             .env("API_SERVER_KEY", KEY)
             .arg("--state-dir")
-            .arg(state.path())
+            .arg(&state_dir)
             .arg("--profile")
             .arg("coder")
             .arg("gateway")
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::from(stderr))
             .spawn()
             .unwrap(),
     );
-    let mut line = String::new();
-    BufReader::new(child.0.stdout.take().unwrap())
-        .read_line(&mut line)
-        .unwrap();
-    let base = line
-        .trim()
-        .strip_prefix("Gateway API listening at ")
-        .expect("gateway prints its bound address");
+    let base = wait_for_gateway_address(&mut child.0, &stderr_path);
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
@@ -123,8 +206,7 @@ async fn gateway_cli_serves_health_and_authenticated_profile_models_then_shuts_d
 #[test]
 fn gateway_cli_refuses_to_start_without_an_api_server_key() {
     let state = tempdir().unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_hermes"))
-        .env_clear()
+    let output = hermes_command()
         .arg("--state-dir")
         .arg(state.path())
         .arg("gateway")
@@ -137,8 +219,7 @@ fn gateway_cli_refuses_to_start_without_an_api_server_key() {
 #[test]
 fn gateway_cli_refuses_the_long_placeholder_api_server_key() {
     let state = tempdir().unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_hermes"))
-        .env_clear()
+    let output = hermes_command()
         .env("API_SERVER_KEY", "your_api_server_secret_here")
         .arg("--state-dir")
         .arg(state.path())
