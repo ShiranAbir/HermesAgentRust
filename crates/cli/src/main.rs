@@ -6,6 +6,7 @@ mod cron_run;
 mod directory;
 mod fixture;
 mod gateway;
+mod mcp_list;
 mod model;
 mod patch;
 mod profiles;
@@ -124,6 +125,11 @@ enum Action {
         #[command(subcommand)]
         action: CronAction,
     },
+    /// Inspect configured MCP server summaries without connecting to them.
+    Mcp {
+        #[command(subcommand)]
+        action: McpAction,
+    },
     /// List profile-local SKILL.md metadata without executing skills.
     Skills {
         #[command(subcommand)]
@@ -197,6 +203,16 @@ enum CronAction {
         #[arg(long)]
         all: bool,
         /// Print stable JSON fields for scripting.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum McpAction {
+    /// List configured MCP servers using safe summary fields.
+    List {
+        /// Print stable JSON metadata for scripting.
         #[arg(long)]
         json: bool,
     },
@@ -639,6 +655,12 @@ async fn main() -> Result<()> {
             CronAction::List { all, json } => {
                 let root = profiles.select(cli.profile.as_deref())?;
                 cron_list::list(&root, all, json)?;
+            }
+        },
+        Action::Mcp { action } => match action {
+            McpAction::List { json } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                mcp_list::list(&root, json)?;
             }
         },
         Action::Skills { action } => match action {

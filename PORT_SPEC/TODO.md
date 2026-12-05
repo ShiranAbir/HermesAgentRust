@@ -186,6 +186,7 @@ Track the port against Nous Research Hermes Agent at
   permission and lifecycle behavior and the opt-in external Python bridge.
   - [x] List bounded profile-local skill metadata through the native CLI.
   - [x] Filter the local catalog by source and profile skill enablement.
+  - [x] List configured MCP servers from the selected profile without contacting them.
 - [ ] **Client rewrites.** Port the TUI, dashboard, and desktop shell using the
   agreed Rust stack. Verify shared sessions, input, accessibility, terminal
   behavior, and recovery through normal entry points.
