@@ -1,15 +1,17 @@
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fmt;
 use std::future::Future;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::ApiMode;
 use crate::model::{ChatModel, Completions, Messages, Responses};
 use crate::profiles;
-use crate::tools::Tools;
+use crate::tools::{Tools, Toolset};
+use crate::workspace::Workspace;
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use axum::body::Bytes;
@@ -21,9 +23,12 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream;
 use hermes_config::model::ModelConfig;
+use hermes_config::toolsets::platform_toolsets;
+use hermes_contracts::ToolCall;
 use hermes_contracts::{Message, TokenUsage, TurnEvent};
 use hermes_runtime::{
-    AdapterError, CommittedTurn, Session, TurnError, TurnInput, TurnLimits, run_turn,
+    AdapterError, ApprovalDecision, CommittedTurn, Session, ToolDispatcher, ToolPreparation,
+    TurnError, TurnInput, TurnLimits, run_turn,
 };
 use hermes_sqlite::{SessionNotFound, SqliteSession};
 use messages::{ChatRequestError, ChatTurn, coerce_request_bool, parse_chat_messages};
@@ -36,6 +41,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 mod messages;
+mod tool_progress;
 
 const MAX_REQUEST_BYTES: usize = 10_000_000;
 const DEFAULT_HOST: &str = "127.0.0.1";
@@ -324,7 +330,75 @@ struct PreparedGatewayTurn {
     session_id: String,
     session: ClientHistory,
     model: ChatModel,
-    tools: Tools,
+    tools: GatewayTools,
+    max_model_calls: usize,
+}
+
+/// Wall-clock bound for one gateway turn, including every tool round.
+const TURN_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Call arguments by ID, shared with the SSE writer for tool progress labels.
+type CallLog = Arc<Mutex<HashMap<String, ToolCall>>>;
+
+/// The platform toolsets for `api_server` that this port implements. Upstream resolves
+/// `platform_toolsets.api_server` and falls back to `hermes-api-server`.
+fn gateway_tools(profile_root: &Path, source: &str) -> Result<Tools> {
+    let selected =
+        platform_toolsets(source, "api_server").context("read selected profile toolsets")?;
+    let enabled = |name: &str| {
+        selected.as_ref().is_none_or(|names| {
+            names.iter().any(|candidate| {
+                candidate == name
+                    || matches!(
+                        candidate.as_str(),
+                        "hermes-api-server" | "hermes" | "hermes-cli"
+                    )
+            })
+        })
+    };
+    let mut toolsets = Vec::new();
+    if enabled("todo") {
+        toolsets.push(Toolset::Todo);
+    }
+    // File tools resolve against the gateway's working directory, as upstream's do. A
+    // directory that overlaps the profile state cannot be a workspace, so only the
+    // other toolsets stay available.
+    let workspace = if enabled("file") {
+        env::current_dir()
+            .ok()
+            .and_then(|dir| Workspace::open(&dir, profile_root).ok())
+    } else {
+        None
+    };
+    Ok(Tools::new(false, &toolsets, workspace, profile_root))
+}
+
+/// Records each prepared call so the SSE writer can label progress events.
+struct GatewayTools {
+    inner: Tools,
+    calls: CallLog,
+}
+
+#[async_trait]
+impl ToolDispatcher for GatewayTools {
+    fn prepare(&self, call: &ToolCall) -> Result<ToolPreparation, AdapterError> {
+        if let Ok(mut calls) = self.calls.lock() {
+            calls.insert(call.id.clone(), call.clone());
+        }
+        self.inner.prepare(call)
+    }
+
+    async fn approve_external(
+        &self,
+        session: &hermes_contracts::SessionId,
+        call: &ToolCall,
+    ) -> ApprovalDecision {
+        self.inner.approve_external(session, call).await
+    }
+
+    async fn invoke(&self, call: &ToolCall, history: &[Message]) -> Result<String, AdapterError> {
+        self.inner.invoke(call, history).await
+    }
 }
 
 async fn prepare_gateway_turn(
@@ -345,8 +419,13 @@ async fn prepare_gateway_turn(
         profiles::read_soul(profile_root)?,
         turn.system_prompt.as_deref(),
     );
-    let tools = Tools::new(false, &[], None, profile_root);
+    let tools = gateway_tools(profile_root, &profiles::read_config(profile_root)?)?;
     let definitions = tools.definitions()?;
+    let max_model_calls = config.max_turns.unwrap_or(usize::MAX);
+    let tools = GatewayTools {
+        inner: tools,
+        calls: CallLog::default(),
+    };
     let mode = ApiMode::resolve(None, config.api_mode.as_deref(), &base_url)?;
     let (session, is_resume, stored_rows) = match requested_session {
         RequestedSession::Explicit(id) => {
@@ -425,6 +504,7 @@ async fn prepare_gateway_turn(
         },
         model,
         tools,
+        max_model_calls,
     })
 }
 
@@ -455,8 +535,8 @@ async fn run_gateway_turn(
         sender,
         CancellationToken::new(),
         TurnLimits {
-            max_model_calls: 1,
-            timeout: std::time::Duration::from_secs(60),
+            max_model_calls: prepared.max_model_calls,
+            timeout: TURN_TIMEOUT,
         },
     );
     let drain = async {
@@ -536,6 +616,8 @@ struct ChatCompletionSse {
     final_sent: bool,
     done_sent: bool,
     usage: TokenUsage,
+    calls: CallLog,
+    running: HashSet<String>,
 }
 
 impl ChatCompletionSse {
@@ -575,6 +657,41 @@ impl ChatCompletionSse {
                 Some(TurnEvent::Usage { counts }) => {
                     self.usage = merge_usage(self.usage, counts);
                 }
+                Some(TurnEvent::ToolStarted { id, name }) => {
+                    let call = self
+                        .calls
+                        .lock()
+                        .ok()
+                        .and_then(|calls| calls.get(&id).cloned());
+                    // Underscore tools stay off the wire, as upstream's `_on_tool_start` does.
+                    if name.starts_with('_') {
+                        continue;
+                    }
+                    let arguments = call.map_or(Value::Null, |call| call.arguments);
+                    let payload = tool_progress::running(&id, &name, &arguments);
+                    self.running.insert(id);
+                    return Some(
+                        Event::default()
+                            .event("hermes.tool.progress")
+                            .data(payload.to_string()),
+                    );
+                }
+                Some(TurnEvent::ToolFinished { id }) => {
+                    if !self.running.remove(&id) {
+                        continue;
+                    }
+                    let name = self
+                        .calls
+                        .lock()
+                        .ok()
+                        .and_then(|calls| calls.get(&id).map(|call| call.name.clone()))
+                        .unwrap_or_default();
+                    return Some(
+                        Event::default()
+                            .event("hermes.tool.progress")
+                            .data(tool_progress::completed(&id, &name).to_string()),
+                    );
+                }
                 Some(_) => {}
                 None => {
                     let task_result = if let Some(task) = self.task.task.as_mut() {
@@ -608,6 +725,7 @@ fn stream_gateway_turn(
     model: String,
 ) -> Response {
     let session_id = prepared.session_id;
+    let calls = Arc::clone(&prepared.tools.calls);
     let completion_id = format!(
         "chatcmpl-{}",
         hermes_contracts::SessionId::new_interactive()
@@ -628,8 +746,8 @@ fn stream_gateway_turn(
             sender,
             task_cancel,
             TurnLimits {
-                max_model_calls: 1,
-                timeout: Duration::from_secs(60),
+                max_model_calls: prepared.max_model_calls,
+                timeout: TURN_TIMEOUT,
             },
         )
         .await
@@ -648,6 +766,8 @@ fn stream_gateway_turn(
         final_sent: false,
         done_sent: false,
         usage: TokenUsage::default(),
+        calls,
+        running: HashSet::new(),
     };
     let body = stream::unfold(state, |mut state| async move {
         state
@@ -794,7 +914,8 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::{
-        ChatCompletionSse, GatewayStreamTask, TokenUsage, has_usable_api_key, resolve_model_name,
+        CallLog, ChatCompletionSse, GatewayStreamTask, HashSet, TokenUsage, has_usable_api_key,
+        resolve_model_name,
     };
 
     struct DropSignal(Option<oneshot::Sender<()>>);
@@ -870,6 +991,8 @@ mod tests {
             final_sent: false,
             done_sent: false,
             usage: TokenUsage::default(),
+            calls: CallLog::default(),
+            running: HashSet::new(),
         };
 
         assert!(stream.next_event().await.is_some());

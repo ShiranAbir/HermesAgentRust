@@ -147,7 +147,9 @@ Track the port against Nous Research Hermes Agent at
   - [x] Port gateway multi-message requests: system messages, client history,
     and validation errors.
   - [x] Port gateway implicit session IDs derived from the conversation fingerprint.
-  - [ ] Port gateway tool calls, idempotency keys and `X-Hermes-Session-Key`.
+  - [x] Port server-side tool execution for gateway chat turns, with the
+    profile model-call budget and `hermes.tool.progress` SSE events.
+  - [ ] Port gateway idempotency keys and `X-Hermes-Session-Key`.
 - [ ] **Plugins, skills, and integrations.** Port bundled tools and plugins,
   media, execution backends, MCP, skills, and discovery catalogs. Verify
   permission and lifecycle behavior and the opt-in external Python bridge.

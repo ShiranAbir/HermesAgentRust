@@ -726,8 +726,63 @@ object body or message entry returns 400 here while the pinned handler fails
 with an unhandled 500. Python `str` of an object or float uses sorted keys and
 Rust number formatting, so nested objects with unsorted keys and exponent
 floats can differ. Oversized bodies are not compared against the pinned 413
-shape. Tool calls and tool role messages, idempotency keys, `X-Hermes-Session-Key`, per-request model routing and the
+shape. Tool role messages in the request body, idempotency keys, `X-Hermes-Session-Key`, per-request model routing and the
 `hermes_notification_category` field remain open.
+
+## Gateway tool calls
+
+A gateway chat turn runs the model's tool calls server side through the same
+`run_turn` loop and `Tools` dispatcher as CLI turns. `_create_agent` in
+`gateway/platforms/api_server.py` enables `_get_platform_tools(config,
+"api_server")`, whose default is `hermes-api-server`. Rust implements the
+`todo` and `file` toolsets of that bundle: the file tools (`read_file`,
+`search_files`, `write_file`, `patch`) use the gateway process's working
+directory as their workspace, as upstream's file tools do. An explicit
+`platform_toolsets.api_server` list in the profile selects `todo`, `file` or a
+composite (`hermes-api-server`, `hermes`, `hermes-cli`); an empty list sends no
+tools. A working directory that overlaps the profile state cannot be a
+workspace, so only `todo` stays available. Other bundle tools (terminal, web,
+browser, skills, memory and the rest) are not ported.
+
+The turn budget is `agent.max_turns` from the profile (legacy root key as for
+the CLI) and is unlimited when absent, as `_current_max_iterations` is
+upstream; the CLI's default of 32 does not apply to the gateway. A turn is
+bounded by 600 seconds. Budget exhaustion and tool-loop errors return the
+existing 502 `model_error` (buffered) or an `error` finish chunk (SSE). Pinned
+Python returns 502 `agent_incomplete` or a 200 with `finish_reason` `length`
+and `hermes` extras; that shape remains open.
+
+Persistence uses the CLI boundaries: the user row, the assistant tool intent
+before execution, each tool result as it completes and the final assistant
+reply. Buffered responses return only the final text. Streams carry text
+deltas from every model round plus `event: hermes.tool.progress` frames
+(`tool`, `emoji`, `label`, `toolCallId`, `status` running then completed),
+matching `_on_tool_start` and `_on_tool_complete`; underscore tools and
+completions without a start are dropped. Labels follow `build_tool_preview`
+for the five implemented tools. `tests/compare_gateway_chat.py` drives the
+pinned handler's callbacks for seven calls and compares the Rust stream.
+
+Approvals use the existing profile settings with no prompt channel.
+Upstream's api_server routes dangerous-command approvals to
+`approval.request` SSE events answered through `POST /v1/runs/{id}/approval`;
+the Rust gateway has neither. A workspace write therefore resolves like the
+CLI's single-query path: `HERMES_YOLO_MODE`, `approvals.mode: off` or
+`approvals.single_query_mode: approve` allow it, and otherwise the model gets
+the "no approval channel is available" tool error and the turn continues.
+Upstream does not gate ordinary file writes at all, so this is stricter.
+
+`crates/cli/tests/gateway_tools.rs` covers a tool call followed by text in
+Chat Completions, Anthropic Messages and Responses (buffered), a streamed
+Chat Completions turn, approval outcomes, the budget and toolset selection.
+
+Open gaps: idempotency keys and `X-Hermes-Session-Key`; `/v1/runs`,
+`approval.request` events and the approval endpoint; progress events for
+blocked or unknown tools (upstream emits running then completed for a call
+the approval layer refuses); previews for tools beyond the five implemented
+and the `display` settings; `platform_toolsets` composite and default-off
+resolution beyond the names above; MCP and plugin toolsets; the
+`tool_progress_events: false` opt-out; terminal working directory
+configuration.
 
 ## Gateway implicit session IDs
 
@@ -757,8 +812,8 @@ multi-message case against the pinned Python. Native tests are in
 `crates/cli/tests/gateway_implicit.rs`.
 
 Open gaps: the session authority generation lookup (`_implicit_chat_session`
-for deleted sessions), `/p/<profile>/` seed namespacing, idempotency keys,
-`X-Hermes-Session-Key` and tool calls. `chatcmpl-` completion IDs still embed
+for deleted sessions), `/p/<profile>/` seed namespacing, idempotency keys and
+`X-Hermes-Session-Key`. `chatcmpl-` completion IDs still embed
 the session ID rather than a random token.
 
 ## Provider token usage
