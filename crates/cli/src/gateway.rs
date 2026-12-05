@@ -136,13 +136,18 @@ impl GatewayState {
             env::var("API_SERVER_MODEL_NAME").ok().as_deref(),
         );
         let idempotency_scope = idempotency::scope(profile_name, api_key.trim());
+        // Unreadable config keeps upstream's default cap, as `_resolve_api_server_int` does.
+        let max_concurrent_runs = profiles::read_config(&profile_root)
+            .ok()
+            .and_then(|source| hermes_config::gateway::max_concurrent_runs(&source).ok())
+            .unwrap_or(hermes_config::gateway::DEFAULT_MAX_CONCURRENT_RUNS);
         Ok(Self {
             api_key: Arc::from(api_key.trim()),
             model_name: Arc::from(model_name),
             profile_root,
             idempotency_scope: Arc::from(idempotency_scope),
             approvals: Arc::new(ApprovalRegistry::default()),
-            runs: Arc::new(runs::RunRegistry::default()),
+            runs: Arc::new(runs::RunRegistry::with_limit(max_concurrent_runs)),
             idempotency: Arc::new(IdempotencyCache::new()),
         })
     }
@@ -518,6 +523,8 @@ struct PreparedGatewayTurn {
     session: ClientHistory,
     model: ChatModel,
     tools: GatewayTools,
+    /// The model the profile serves the turn with.
+    model_name: String,
     max_model_calls: usize,
     compaction: hermes_runtime::compaction::CompactionPolicy,
 }
@@ -527,6 +534,9 @@ const TURN_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Call arguments by ID, shared with the SSE writer for tool progress labels.
 type CallLog = Arc<Mutex<HashMap<String, ToolCall>>>;
+
+/// Tool results by call ID, shared with the run stream for `tool.completed` previews.
+type ResultLog = Arc<Mutex<HashMap<String, String>>>;
 
 /// The platform toolsets for `api_server` that this port implements. Upstream resolves
 /// `platform_toolsets.api_server` and falls back to `hermes-api-server`.
@@ -565,6 +575,7 @@ fn gateway_tools(profile_root: &Path, source: &str) -> Result<Tools> {
 struct GatewayTools {
     inner: Tools,
     calls: CallLog,
+    results: ResultLog,
     /// Present on a streamed turn, whose client can answer an approval prompt.
     approval: Option<StreamApprovals>,
 }
@@ -615,7 +626,11 @@ impl ToolDispatcher for GatewayTools {
     }
 
     async fn invoke(&self, call: &ToolCall, history: &[Message]) -> Result<String, AdapterError> {
-        self.inner.invoke(call, history).await
+        let result = self.inner.invoke(call, history).await?;
+        if let Ok(mut results) = self.results.lock() {
+            results.insert(call.id.clone(), result.clone());
+        }
+        Ok(result)
     }
 }
 
@@ -635,6 +650,7 @@ async fn prepare_gateway_turn(
     let model_name = config
         .model
         .context("model.default is required for the gateway")?;
+    let served_model = model_name.clone();
     let system_prompt = layer_system_prompt(
         profiles::read_soul(profile_root)?,
         turn.system_prompt.as_deref(),
@@ -645,6 +661,7 @@ async fn prepare_gateway_turn(
     let mut tools = GatewayTools {
         inner: tools,
         calls: CallLog::default(),
+        results: ResultLog::default(),
         approval: None,
     };
     let mode = ApiMode::resolve(None, config.api_mode.as_deref(), &base_url)?;
@@ -765,6 +782,7 @@ async fn prepare_gateway_turn(
         },
         model,
         tools,
+        model_name: served_model,
         max_model_calls,
         compaction,
     })

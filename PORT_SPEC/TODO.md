@@ -61,8 +61,12 @@ Track the port against Nous Research Hermes Agent at
         buffered turns resolve from `approvals.unattended_mode`.
       - [x] Port `/v1/runs` create, status, events (SSE with replay) and stop,
         including `approval.responded`.
+      - [x] Port the `/v1/runs` concurrency cap (`gateway.api_server.max_concurrent_runs`,
+        429), `tool.completed` previews and error flags, prepare-versus-model
+        error text, and `turn_exit_reason` / `runtime` fields.
       - [ ] Port the rest of `/v1/runs` (steer, clarify, resolve-unknown, durable
-        run store and idempotency, concurrency cap), `resolve_all`, and
+        run store and idempotency, cap on chat and responses turns),
+        `resolve_all`, and
         approvals on the Responses and session-chat surfaces.
     - [ ] Decide whether ordinary workspace writes should stay fail-closed.
       Upstream gates only `~/.ssh/config` and shell startup files, which Rust
