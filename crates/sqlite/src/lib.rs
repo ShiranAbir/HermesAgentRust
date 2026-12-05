@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use hermes_contracts::{Message, SessionId};
-use hermes_runtime::compaction::Compaction;
+use hermes_runtime::compaction::{Compaction, CompactionGuard};
 use hermes_runtime::{AdapterError, Session};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
@@ -876,6 +876,10 @@ CREATE TABLE IF NOT EXISTS compactions (
 );
 CREATE INDEX IF NOT EXISTS compactions_by_session
     ON compactions(session_id, sequence);
+CREATE TABLE IF NOT EXISTS compaction_guards (
+    session_id TEXT PRIMARY KEY NOT NULL,
+    payload TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS started_tools (
     session_id TEXT PRIMARY KEY NOT NULL,
     call_id TEXT NOT NULL
@@ -1107,6 +1111,41 @@ impl Session for SqliteSession {
             connect(&path)?.execute(
                 "INSERT INTO compactions(session_id, covered, payload) VALUES (?1, ?2, ?3)",
                 params![id, covered, payload],
+            )?;
+            Ok(())
+        })
+        .await?
+    }
+
+    async fn compaction_guard(&self) -> Result<Option<CompactionGuard>, AdapterError> {
+        let path = self.db_path.clone();
+        let id = self.id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let payload = connect(&path)?
+                .query_row(
+                    "SELECT payload FROM compaction_guards WHERE session_id = ?1",
+                    [id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            payload
+                .map(|payload| Ok(CompactionGuard::from_json(&serde_json::from_str(&payload)?)))
+                .transpose()
+        })
+        .await?
+    }
+
+    async fn save_compaction_guard(&mut self, guard: &CompactionGuard) -> Result<(), AdapterError> {
+        let path = self.db_path.clone();
+        let id = self.id.to_string();
+        let payload = guard.to_json().to_string();
+        let lock = Arc::clone(&self.lock);
+        tokio::task::spawn_blocking(move || {
+            let _lock = lock;
+            connect(&path)?.execute(
+                "INSERT INTO compaction_guards(session_id, payload) VALUES (?1, ?2) \
+                 ON CONFLICT(session_id) DO UPDATE SET payload = excluded.payload",
+                params![id, payload],
             )?;
             Ok(())
         })

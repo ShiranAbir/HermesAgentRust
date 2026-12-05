@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use hermes_contracts::{Message, ModelReply, SessionId, ToolCall};
-use hermes_runtime::compaction::{self, Compaction, CompactionPolicy};
+use hermes_contracts::{Message, ModelReply, SessionId, TokenUsage, ToolCall};
+use hermes_runtime::compaction::{self, Compaction, CompactionGuard, CompactionPolicy};
 use hermes_runtime::{
     AdapterError, Model, Session, TextOutput, ToolDispatcher, ToolPreparation, TurnInput,
     TurnLimits, run_turn,
@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 struct State {
     rows: Vec<Message>,
     compaction: Option<Compaction>,
+    guard: Option<CompactionGuard>,
 }
 
 struct Store(SessionId, Arc<Mutex<State>>);
@@ -47,6 +48,15 @@ impl Session for Store {
         Ok(())
     }
 
+    async fn compaction_guard(&self) -> Result<Option<CompactionGuard>, AdapterError> {
+        Ok(self.1.lock().unwrap().guard.clone())
+    }
+
+    async fn save_compaction_guard(&mut self, guard: &CompactionGuard) -> Result<(), AdapterError> {
+        self.1.lock().unwrap().guard = Some(guard.clone());
+        Ok(())
+    }
+
     async fn started_tool(&self) -> Result<Option<String>, AdapterError> {
         Ok(None)
     }
@@ -67,6 +77,7 @@ struct Script {
     reply: Option<ModelReply>,
     requests: Vec<Vec<Value>>,
     views: Vec<Vec<Message>>,
+    usage: Option<TokenUsage>,
 }
 
 impl Script {
@@ -76,6 +87,7 @@ impl Script {
             reply: Some(reply),
             requests: Vec::new(),
             views: Vec::new(),
+            usage: None,
         }
     }
 }
@@ -85,9 +97,12 @@ impl Model for Script {
     async fn reply(
         &mut self,
         messages: &[Message],
-        _: &mut TextOutput<'_>,
+        output: &mut TextOutput<'_>,
     ) -> Result<ModelReply, AdapterError> {
         self.views.push(messages.to_vec());
+        if let Some(usage) = self.usage {
+            output.report_usage(usage).await.unwrap();
+        }
         Ok(self.reply.take().expect("unexpected model request"))
     }
 
@@ -205,6 +220,7 @@ fn store(rows: Vec<Message>) -> (Store, Arc<Mutex<State>>) {
     let state = Arc::new(Mutex::new(State {
         rows,
         compaction: None,
+        guard: None,
     }));
     (
         Store(SessionId::new_interactive(), Arc::clone(&state)),
@@ -329,16 +345,231 @@ async fn resume_reads_the_compacted_history_without_summarizing_again() {
     assert_eq!(state.lock().unwrap().rows.len(), history().len() + 4);
 }
 
+fn now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64()
+}
+
+fn with_guard(state: &Arc<Mutex<State>>, guard: CompactionGuard) {
+    state.lock().unwrap().guard = Some(guard);
+}
+
+fn saved_guard(state: &Arc<Mutex<State>>) -> CompactionGuard {
+    state.lock().unwrap().guard.clone().expect("guard saved")
+}
+
 #[tokio::test]
-async fn unsummarizable_history_is_sent_unchanged_and_not_retried() {
-    let (mut session, state) = store(history());
+async fn failed_summary_inserts_the_deterministic_fallback_and_arms_the_cooldown() {
+    let rows = history();
+    let (mut session, state) = store(rows.clone());
     let mut model = Script::new(Some(Err("model refused".into())), text("fine"));
     turn(&mut session, &mut model, "next question", Some(policy()))
         .await
         .unwrap();
     assert_eq!(model.requests.len(), 1);
+    let view = &model.views[0];
+    assert!(view.len() < rows.len() + 1, "history shrinks");
+    let carrier = view
+        .iter()
+        .map(|message| format!("{message:?}"))
+        .find(|text| text.contains("REFERENCE ONLY"))
+        .expect("handoff row");
+    assert!(carrier.contains("deterministic fallback"), "{carrier}");
+    assert!(carrier.contains("Summary failure reason: model refused."));
+    assert!(carrier.contains("User asked: "));
+    assert!(carrier.contains("## Last Dropped Turns"));
+    assert_paired(view);
+    let stored = state.lock().unwrap();
+    assert_eq!(
+        stored.rows.len(),
+        rows.len() + 2,
+        "no stored row is removed"
+    );
+    assert!(stored.compaction.is_some());
+    drop(stored);
+    let guard = saved_guard(&state);
+    assert!(guard.cooldown_until > now() + 30.0);
+    assert_eq!(guard.cooldown_error.as_deref(), Some("model refused"));
+    assert_eq!(guard.fallback_streak, 1);
+    assert!(guard.verify_pending);
+    assert_eq!(guard.ineffective_count, 0);
+}
+
+#[tokio::test]
+async fn abort_on_summary_failure_keeps_the_history_unchanged() {
+    let (mut session, state) = store(history());
+    let mut model = Script::new(Some(Err("model refused".into())), text("fine"));
+    let aborting = CompactionPolicy {
+        abort_on_summary_failure: true,
+        ..policy()
+    };
+    turn(&mut session, &mut model, "next question", Some(aborting))
+        .await
+        .unwrap();
     assert_eq!(model.views[0].len(), history().len() + 1);
     assert!(state.lock().unwrap().compaction.is_none());
+    assert!(saved_guard(&state).cooldown_until > now());
+}
+
+#[tokio::test]
+async fn terminal_failures_and_empty_summaries_preserve_the_session() {
+    for error in [
+        Err("connection closed by peer".to_owned()),
+        Ok("  ".to_owned()),
+    ] {
+        let (mut session, state) = store(history());
+        let mut model = Script::new(Some(error), text("fine"));
+        turn(&mut session, &mut model, "next question", Some(policy()))
+            .await
+            .unwrap();
+        assert_eq!(model.views[0].len(), history().len() + 1);
+        assert!(state.lock().unwrap().compaction.is_none());
+        let guard = saved_guard(&state);
+        assert!(guard.cooldown_until > now());
+        assert_eq!(guard.fallback_streak, 0);
+    }
+}
+
+#[tokio::test]
+async fn a_live_cooldown_skips_the_summary_request() {
+    let (mut session, state) = store(history());
+    with_guard(
+        &state,
+        CompactionGuard {
+            cooldown_until: now() + 120.0,
+            cooldown_error: Some("model refused".into()),
+            ..CompactionGuard::default()
+        },
+    );
+    let mut model = Script::new(None, text("fine"));
+    turn(&mut session, &mut model, "next question", Some(policy()))
+        .await
+        .unwrap();
+    assert!(model.requests.is_empty());
+    assert_eq!(model.views[0].len(), history().len() + 1);
+}
+
+#[tokio::test]
+async fn an_expired_cooldown_allows_summarizing_and_success_clears_it() {
+    let (mut session, state) = store(history());
+    with_guard(
+        &state,
+        CompactionGuard {
+            cooldown_until: now() - 1.0,
+            timeout_failures: 2,
+            fallback_streak: 3,
+            ..CompactionGuard::default()
+        },
+    );
+    let mut model = Script::new(Some(Ok("SUMMARY BODY".into())), text("fine"));
+    turn(&mut session, &mut model, "next question", Some(policy()))
+        .await
+        .unwrap();
+    assert_eq!(model.requests.len(), 1);
+    let guard = saved_guard(&state);
+    assert_eq!(guard.cooldown_until, 0.0);
+    assert_eq!(guard.timeout_failures, 0);
+    assert_eq!(guard.fallback_streak, 0);
+}
+
+#[tokio::test]
+async fn a_tripped_breaker_blocks_until_the_recovery_probe() {
+    let (mut session, state) = store(history());
+    with_guard(
+        &state,
+        CompactionGuard {
+            ineffective_count: 2,
+            ..CompactionGuard::default()
+        },
+    );
+    let mut model = Script::new(None, text("fine"));
+    turn(&mut session, &mut model, "next question", Some(policy()))
+        .await
+        .unwrap();
+    assert!(model.requests.is_empty(), "blocked while tripped");
+    let guard = saved_guard(&state);
+    assert_eq!(guard.ineffective_count, 2);
+    assert!(
+        guard.recovery_deadline > now() + 200.0,
+        "window armed durably"
+    );
+
+    // Once the stored deadline has passed, one probe runs with the count lowered to one strike.
+    with_guard(
+        &state,
+        CompactionGuard {
+            ineffective_count: 2,
+            recovery_deadline: now() - 1.0,
+            ..CompactionGuard::default()
+        },
+    );
+    let mut probe = Script::new(Some(Ok("SUMMARY BODY".into())), text("fine"));
+    turn(&mut session, &mut probe, "again", Some(policy()))
+        .await
+        .unwrap();
+    assert_eq!(probe.requests.len(), 1);
+    let guard = saved_guard(&state);
+    assert_eq!(guard.ineffective_count, 1);
+    assert_eq!(guard.recovery_deadline, 0.0);
+}
+
+#[tokio::test]
+async fn real_prompt_usage_judges_the_compaction() {
+    let threshold = policy().threshold_tokens();
+    // Still over the trigger after compaction: one strike.
+    let (mut session, state) = store(history());
+    let mut model = Script::new(Some(Ok("SUMMARY BODY".into())), text("fine"));
+    model.usage = Some(TokenUsage {
+        input_tokens: threshold + 1,
+        ..TokenUsage::default()
+    });
+    turn(&mut session, &mut model, "next question", Some(policy()))
+        .await
+        .unwrap();
+    let guard = saved_guard(&state);
+    assert_eq!(guard.ineffective_count, 1);
+    assert!(!guard.verify_pending);
+
+    // A real reading under the trigger clears the strikes.
+    let (mut session, state) = store(history());
+    with_guard(
+        &state,
+        CompactionGuard {
+            ineffective_count: 1,
+            ..CompactionGuard::default()
+        },
+    );
+    let mut model = Script::new(Some(Ok("SUMMARY BODY".into())), text("fine"));
+    model.usage = Some(TokenUsage {
+        input_tokens: 100,
+        cache_read_tokens: 50,
+        ..TokenUsage::default()
+    });
+    turn(&mut session, &mut model, "next question", Some(policy()))
+        .await
+        .unwrap();
+    assert_eq!(saved_guard(&state).ineffective_count, 0);
+}
+
+#[tokio::test]
+async fn a_compaction_that_would_not_shrink_the_transcript_is_rejected() {
+    let (mut session, state) = store(history());
+    let huge = format!("SUMMARY BODY {}", "x".repeat(80_000));
+    let mut model = Script::new(Some(Ok(huge)), text("fine"));
+    turn(&mut session, &mut model, "next question", Some(policy()))
+        .await
+        .unwrap();
+    assert_eq!(
+        model.views[0].len(),
+        history().len() + 1,
+        "history unchanged"
+    );
+    assert!(state.lock().unwrap().compaction.is_none());
+    let guard = saved_guard(&state);
+    assert_eq!(guard.ineffective_count, 1);
+    assert!(!guard.verify_pending);
 }
 
 #[tokio::test]
