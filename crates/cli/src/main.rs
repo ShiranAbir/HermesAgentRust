@@ -2,6 +2,7 @@
 
 mod compaction;
 mod cron_list;
+mod cron_run;
 mod directory;
 mod fixture;
 mod gateway;
@@ -160,6 +161,36 @@ enum CompactionAction {
 
 #[derive(Subcommand)]
 enum CronAction {
+    /// Run the current occurrence of a prompt-only job once, without tools or delivery.
+    Run {
+        job: String,
+        /// Use a scripted model fixture instead of the configured provider.
+        #[arg(long)]
+        fixture: Option<PathBuf>,
+        /// Confirm the Python scheduler is stopped for this profile.
+        #[arg(long, required = true)]
+        confirm_python_scheduler_stopped: bool,
+    },
+    /// Inspect the Rust outcome for the current job occurrence.
+    Status {
+        job: String,
+        /// Inspect a specific RFC 3339 occurrence, even after the job changes or is deleted.
+        #[arg(long)]
+        occurrence: Option<String>,
+    },
+    /// Inspect an unfinished claim after interruption.
+    Claim { job: String },
+    /// Resolve a stopped claim after inspecting its session and effects.
+    Resolve {
+        job: String,
+        #[arg(long)]
+        token: String,
+        #[arg(long, value_enum)]
+        outcome: cron_run::Resolution,
+        /// Confirm the original execution has stopped.
+        #[arg(long, required = true)]
+        confirm_stopped: bool,
+    },
     /// List scheduled jobs from the selected profile's local cron store.
     List {
         /// Include disabled and completed jobs.
@@ -580,6 +611,31 @@ async fn main() -> Result<()> {
             gateway::run(profile_name.as_deref(), profile_root).await?;
         }
         Action::Cron { action } => match action {
+            CronAction::Run {
+                job,
+                fixture,
+                confirm_python_scheduler_stopped: _,
+            } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                cron_run::run(root, &job, fixture).await?;
+            }
+            CronAction::Status { job, occurrence } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                cron_run::status(root, &job, occurrence.as_deref()).await?;
+            }
+            CronAction::Claim { job } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                cron_run::claim(root, &job).await?;
+            }
+            CronAction::Resolve {
+                job,
+                token,
+                outcome,
+                confirm_stopped: _,
+            } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                cron_run::resolve(root, &job, &token, outcome).await?;
+            }
             CronAction::List { all, json } => {
                 let root = profiles.select(cli.profile.as_deref())?;
                 cron_list::list(&root, all, json)?;

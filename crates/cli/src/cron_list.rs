@@ -64,7 +64,7 @@ fn is_visible(job: &ListedJob, include_all: bool) -> bool {
     include_all || job.enabled || job.state == "paused"
 }
 
-fn read_jobs(profile_root: &Path) -> Result<Vec<Value>> {
+pub(crate) fn read_jobs(profile_root: &Path) -> Result<Vec<Value>> {
     let cron_dir = PathBuf::from(profile_root).join("cron");
     let dir_metadata = match fs::symlink_metadata(&cron_dir) {
         Ok(metadata) => metadata,
