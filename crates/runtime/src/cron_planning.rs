@@ -3,7 +3,7 @@
 use chrono::{DateTime, Duration, FixedOffset};
 use chrono_tz::Tz;
 
-use crate::cron_expression::CronExpression;
+use crate::cron_expression::{CronError, CronExpression};
 
 /// Plan the next interval from the last run, or from the supplied current time if absent.
 /// Arithmetic is elapsed time; the current time offset represents the profile timezone.
@@ -42,6 +42,28 @@ pub fn interval_grace_seconds(minutes: i64) -> i64 {
         .saturating_mul(60)
         .saturating_div(2)
         .clamp(120, 7200)
+}
+
+/// Resolve upstream's ordinary cron catch-up grace from the cadence at this explicit
+/// profile-local timestamp. Without a per-job override, half the next-occurrence gap
+/// is clamped to 120 seconds through two hours; schedules that cannot produce a
+/// cadence use the 120-second fallback. A cadence that crosses an unsupported local
+/// DST gap/fold returns an error rather than guessing. An override is already normalized
+/// seconds and receives only upstream's 120-second floor. This helper is pure and
+/// uncached; it does not reproduce the scheduler's per-expression cadence cache.
+pub fn cron_grace_seconds(
+    expression: &CronExpression,
+    anchor: DateTime<FixedOffset>,
+    zone: Tz,
+    override_seconds: Option<u64>,
+) -> Result<u64, CronError> {
+    if let Some(seconds) = override_seconds {
+        return Ok(seconds.max(120));
+    }
+    Ok(expression
+        .cadence_seconds(anchor, zone)?
+        .map(|period| (period / 2).clamp(120, 7200) as u64)
+        .unwrap_or(120))
 }
 
 /// Categorize a recurring dispatch after all scheduler-specific eligibility checks.
@@ -150,11 +172,11 @@ pub fn plan_due(now: DateTime<FixedOffset>, input: DueInput) -> DuePlan {
     }
 }
 
-/// Inputs for one already-normalized numeric cron occurrence. For nonmanual jobs,
+/// Inputs for one already-normalized cron occurrence. For nonmanual jobs,
 /// the caller must validate that `next_run` belongs to the expression and resolve eligibility,
-/// effective catch-up policy, and effective grace using upstream's cadence rules.
-/// In particular, cadence may depend on the profile timezone and upstream's cache;
-/// this API does not infer it from the next two job-zone occurrences.
+/// effective catch-up policy, and effective grace. `cron_grace_seconds` computes an
+/// uncached cadence in the supplied profile timezone; it cannot reproduce upstream's
+/// per-expression scheduler cache and can reject cadences across local DST gaps/folds.
 pub struct CronDueInput<'a> {
     pub expression: &'a CronExpression,
     pub zone: Tz,
