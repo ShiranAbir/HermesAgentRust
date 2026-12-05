@@ -7,6 +7,7 @@ use clap::ValueEnum;
 use hermes_contracts::{Message, SessionId, ToolCall};
 use hermes_runtime::{AdapterError, ApprovalDecision, ToolDispatcher, ToolEffect, ToolPreparation};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::{patch, read_file, search_files, todo, workspace::Workspace, write_file};
 
@@ -118,7 +119,17 @@ impl Tool {
     }
 }
 
-pub struct Tools(Vec<Tool>);
+pub struct Tools {
+    tools: Vec<Tool>,
+    unattended_platform: bool,
+}
+
+/// What a trusted prompt shows for one external call, and its grant identity.
+pub struct ExternalRequest {
+    pub tool: String,
+    pub description: String,
+    pub rule: String,
+}
 
 impl Tools {
     pub fn new(
@@ -147,15 +158,79 @@ impl Tools {
                 profile: profile.to_owned(),
             });
         }
-        Self(tools)
+        Self {
+            tools,
+            unattended_platform: false,
+        }
+    }
+
+    /// Resolve unanswerable approvals from `approvals.unattended_mode`, as upstream
+    /// does on the API server, instead of `approvals.single_query_mode`.
+    pub fn on_unattended_platform(mut self) -> Self {
+        self.unattended_platform = true;
+        self
+    }
+
+    /// The profile whose approval settings govern a workspace write.
+    pub fn profile_for_approval(&self, call: &ToolCall) -> Option<PathBuf> {
+        match self.selected(&call.name) {
+            Some(Tool::WriteFile { profile, .. } | Tool::Patch { profile, .. }) => {
+                Some(profile.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// Describe an approval-gated workspace write for a prompt. Content never
+    /// appears: only the path, or the digest of a multi-file patch.
+    pub fn external_request(&self, call: &ToolCall) -> Option<ExternalRequest> {
+        let tool = self.selected(&call.name)?;
+        let path = call
+            .arguments
+            .get("path")
+            .and_then(Value::as_str)
+            .filter(|path| !path.is_empty());
+        let (name, description, rule) = match (tool, path) {
+            (Tool::WriteFile { .. }, Some(path)) => (
+                "write_file",
+                format!("Write workspace file {path}"),
+                format!("path:{path}"),
+            ),
+            (Tool::Patch { .. }, Some(path)) => (
+                "patch",
+                format!("Edit workspace file {path}"),
+                format!("path:{path}"),
+            ),
+            (Tool::Patch { .. }, None) => {
+                let patch = call.arguments.get("patch").and_then(Value::as_str)?;
+                let digest = Sha256::digest(patch.as_bytes());
+                (
+                    "patch",
+                    format!("Apply a {}-byte multi-file patch", patch.len()),
+                    format!(
+                        "sha256:{}",
+                        digest
+                            .iter()
+                            .map(|byte| format!("{byte:02x}"))
+                            .collect::<String>()
+                    ),
+                )
+            }
+            _ => return None,
+        };
+        Some(ExternalRequest {
+            tool: name.to_owned(),
+            description,
+            rule,
+        })
     }
 
     pub fn definitions(&self) -> Result<Vec<Value>, serde_json::Error> {
-        self.0.iter().map(|tool| tool.definition()).collect()
+        self.tools.iter().map(|tool| tool.definition()).collect()
     }
 
     fn selected(&self, name: &str) -> Option<&Tool> {
-        self.0
+        self.tools
             .iter()
             .find(|tool| tool.name() == name || matches!(tool, Tool::TodoList) && name == "todo")
     }
@@ -200,7 +275,7 @@ impl ToolDispatcher for Tools {
     async fn approve_external(&self, _session: &SessionId, call: &ToolCall) -> ApprovalDecision {
         match self.selected(&call.name) {
             Some(Tool::WriteFile { profile, .. } | Tool::Patch { profile, .. }) => {
-                write_file::approval(profile.clone()).await
+                write_file::approval(profile.clone(), self.unattended_platform).await
             }
             _ => ApprovalDecision::Unavailable,
         }

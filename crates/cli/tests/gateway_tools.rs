@@ -342,7 +342,8 @@ async fn workspace_writes_follow_the_approval_settings_without_a_prompt() {
     for (config_tail, written) in [
         ("", false),
         ("approvals:\n  mode: off\n", true),
-        ("approvals:\n  single_query_mode: approve\n", true),
+        ("approvals:\n  unattended_mode: approve\n", true),
+        ("approvals:\n  single_query_mode: approve\n", false),
     ] {
         let workspace = tempdir().unwrap();
         let mode = &MODES[0];
@@ -442,4 +443,409 @@ async fn the_profile_budget_and_toolset_selection_apply() {
         .unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     assert!(task.await.unwrap()[0].get("tools").is_none());
+}
+
+fn stream_tool_call(id: &str, name: &str, arguments: &Value) -> Reply {
+    Reply {
+        content_type: "text/event-stream",
+        body: sse(&[
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":id,
+                "type":"function","function":{"name":name,
+                "arguments":arguments.to_string()}}]},"finish_reason":null}]}),
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+        ]),
+    }
+}
+
+fn stream_text(text: &str) -> Reply {
+    Reply {
+        content_type: "text/event-stream",
+        body: sse(&[
+            json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":null}]}),
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+        ]),
+    }
+}
+
+fn write_call(id: &str, path: &str) -> Reply {
+    stream_tool_call(
+        id,
+        "write_file",
+        &json!({"path": path, "content": "written"}),
+    )
+}
+
+async fn open_stream(base: &str) -> reqwest::Response {
+    client()
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth(KEY)
+        .json(&json!({"stream":true,"messages":[{"role":"user","content":"Write it"}]}))
+        .send()
+        .await
+        .unwrap()
+}
+
+/// Read until `needle` has arrived or the stream ends.
+async fn read_until(response: &mut reqwest::Response, seen: &mut String, needle: &str) {
+    while !seen.contains(needle) {
+        match response.chunk().await.unwrap() {
+            Some(chunk) => seen.push_str(&String::from_utf8_lossy(&chunk)),
+            None => return,
+        }
+    }
+}
+
+/// The prompt frame is complete once its choices have arrived.
+const PROMPT_COMPLETE: &str = "\"choices\":[\"once\"";
+
+async fn read_to_end(response: &mut reqwest::Response, seen: &mut String) {
+    while let Some(chunk) = response.chunk().await.unwrap() {
+        seen.push_str(&String::from_utf8_lossy(&chunk));
+    }
+}
+
+/// Every `approval.request` payload in what has been read so far.
+fn approval_events(seen: &str) -> Vec<Value> {
+    seen.split("\n\n")
+        .filter_map(|frame| frame.strip_prefix("event: approval.request\ndata: "))
+        .map(|data| serde_json::from_str(data).unwrap())
+        .collect()
+}
+
+async fn next_prompt(response: &mut reqwest::Response, seen: &mut String) -> Value {
+    read_until(response, seen, PROMPT_COMPLETE).await;
+    // The frame is only whole once its blank line has arrived.
+    read_until(response, seen, "}\n\n").await;
+    approval_events(seen).remove(0)
+}
+
+async fn post_answer(
+    base: &str,
+    run_id: &str,
+    key: Option<&str>,
+    body: Vec<u8>,
+) -> (reqwest::StatusCode, Value) {
+    let mut request = client()
+        .post(format!("{base}/v1/runs/{run_id}/approval"))
+        .header("Content-Type", "application/json")
+        .body(body);
+    if let Some(key) = key {
+        request = request.bearer_auth(key);
+    }
+    let response = request.send().await.unwrap();
+    let status = response.status();
+    (status, response.json().await.unwrap_or(Value::Null))
+}
+
+async fn answer(base: &str, event: &Value, choice: &str) -> (reqwest::StatusCode, Value) {
+    let body = json!({"choice": choice, "request_id": event["request_id"]});
+    post_answer(
+        base,
+        event["run_id"].as_str().unwrap(),
+        Some(KEY),
+        body.to_string().into_bytes(),
+    )
+    .await
+}
+
+struct Gateway {
+    workspace: tempfile::TempDir,
+    state: tempfile::TempDir,
+    base: String,
+    provider: tokio::task::JoinHandle<Vec<Value>>,
+    _child: ChildGuard,
+}
+
+async fn gateway_with(replies: Vec<Reply>, config_tail: &str) -> Gateway {
+    let workspace = tempdir().unwrap();
+    let state = tempdir().unwrap();
+    let (address, provider) = provider(replies).await;
+    let (child, base) = start_gateway(
+        state.path(),
+        workspace.path(),
+        config_tail,
+        MODES[0].name,
+        MODES[0].credential,
+        address,
+    );
+    Gateway {
+        workspace,
+        state,
+        base,
+        provider,
+        _child: child,
+    }
+}
+
+#[tokio::test]
+async fn streamed_write_prompts_and_a_one_time_answer_runs_it_once() {
+    let gateway = gateway_with(
+        vec![write_call("call_1", "out.txt"), stream_text("Done")],
+        "",
+    )
+    .await;
+    let base = &gateway.base;
+    let mut response = open_stream(base).await;
+    let mut seen = String::new();
+    let event = next_prompt(&mut response, &mut seen).await;
+    assert_eq!(event["event"], "approval.request");
+    assert_eq!(
+        event["choices"],
+        json!(["once", "session", "always", "deny"])
+    );
+    assert_eq!(event["allow_permanent"], true);
+    assert_eq!(event["timeout_s"], 300);
+    assert!(
+        event["run_id"].as_str().unwrap().starts_with("chatcmpl-"),
+        "{event}"
+    );
+    assert!(event["command"].as_str().unwrap().contains("out.txt"));
+    assert!(!gateway.workspace.path().join("out.txt").exists());
+
+    let (status, body) = answer(base, &event, "once").await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    assert_eq!(body["object"], "hermes.run.approval_response");
+    assert_eq!(body["choice"], "once");
+    assert_eq!(body["resolved"], 1);
+    assert_eq!(body["request_id"], event["request_id"]);
+    read_to_end(&mut response, &mut seen).await;
+    assert!(seen.contains("\"content\":\"Done\""), "{seen}");
+    assert_eq!(
+        std::fs::read_to_string(gateway.workspace.path().join("out.txt")).unwrap(),
+        "written"
+    );
+    // A finished run has no approval session left to answer.
+    let (status, body) = answer(base, &event, "once").await;
+    assert_eq!(status, reqwest::StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "approval_not_active");
+    gateway.provider.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_session_answer_covers_the_same_write_for_the_rest_of_the_turn() {
+    let gateway = gateway_with(
+        vec![
+            write_call("call_1", "out.txt"),
+            write_call("call_2", "out.txt"),
+            stream_text("Done"),
+        ],
+        "",
+    )
+    .await;
+    let mut response = open_stream(&gateway.base).await;
+    let mut seen = String::new();
+    let event = next_prompt(&mut response, &mut seen).await;
+    assert_eq!(
+        answer(&gateway.base, &event, "session").await.0,
+        reqwest::StatusCode::OK
+    );
+    read_to_end(&mut response, &mut seen).await;
+    assert_eq!(approval_events(&seen).len(), 1, "{seen}");
+    assert!(gateway.workspace.path().join("out.txt").exists());
+    let requests = gateway.provider.await.unwrap();
+    // The second call reached the tool: its result is not an approval refusal.
+    let results = requests[2].to_string();
+    assert_eq!(results.matches("bytes_written").count(), 2, "{results}");
+}
+
+#[tokio::test]
+async fn an_always_answer_persists_for_later_requests_in_the_profile() {
+    let gateway = gateway_with(
+        vec![
+            write_call("call_1", "out.txt"),
+            stream_text("One"),
+            write_call("call_2", "other.txt"),
+            stream_text("Two"),
+            write_call("call_3", "out.txt"),
+            stream_text("Three"),
+        ],
+        "",
+    )
+    .await;
+    let base = &gateway.base;
+    let mut response = open_stream(base).await;
+    let mut seen = String::new();
+    let event = next_prompt(&mut response, &mut seen).await;
+    assert_eq!(
+        answer(base, &event, "always").await.0,
+        reqwest::StatusCode::OK
+    );
+    read_to_end(&mut response, &mut seen).await;
+    assert!(gateway.workspace.path().join("out.txt").exists());
+    let list = Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .arg("--state-dir")
+        .arg(gateway.state.path())
+        .args(["--profile", "coder", "approvals", "list"])
+        .output()
+        .unwrap();
+    let listed = String::from_utf8_lossy(&list.stdout).into_owned();
+    assert!(listed.contains("path:out.txt"), "{listed}");
+
+    // Another file still prompts.
+    let mut response = open_stream(base).await;
+    let mut seen = String::new();
+    let event = next_prompt(&mut response, &mut seen).await;
+    assert!(event["command"].as_str().unwrap().contains("other.txt"));
+    assert_eq!(
+        answer(base, &event, "deny").await.0,
+        reqwest::StatusCode::OK
+    );
+    read_to_end(&mut response, &mut seen).await;
+
+    // The granted file does not, in a new request.
+    let mut response = open_stream(base).await;
+    let mut seen = String::new();
+    read_to_end(&mut response, &mut seen).await;
+    assert!(approval_events(&seen).is_empty(), "{seen}");
+    assert!(seen.contains("\"content\":\"Three\""), "{seen}");
+    gateway.provider.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_deny_answer_refuses_the_write_and_tells_the_model() {
+    let gateway = gateway_with(
+        vec![write_call("call_1", "out.txt"), stream_text("Understood")],
+        "",
+    )
+    .await;
+    let mut response = open_stream(&gateway.base).await;
+    let mut seen = String::new();
+    let event = next_prompt(&mut response, &mut seen).await;
+    let (status, body) = answer(&gateway.base, &event, "deny").await;
+    assert_eq!(status, reqwest::StatusCode::OK);
+    assert_eq!(body["choice"], "deny");
+    read_to_end(&mut response, &mut seen).await;
+    assert!(!gateway.workspace.path().join("out.txt").exists());
+    let requests = gateway.provider.await.unwrap();
+    assert!(
+        requests[1].to_string().contains("denied approval"),
+        "{}",
+        requests[1]
+    );
+}
+
+#[tokio::test]
+async fn an_unanswered_prompt_times_out_to_a_refusal() {
+    let gateway = gateway_with(
+        vec![write_call("call_1", "out.txt"), stream_text("Understood")],
+        "approvals:\n  timeout: 1\n",
+    )
+    .await;
+    let mut response = open_stream(&gateway.base).await;
+    let mut seen = String::new();
+    let event = next_prompt(&mut response, &mut seen).await;
+    assert_eq!(event["timeout_s"], 1);
+    read_to_end(&mut response, &mut seen).await;
+    assert!(!gateway.workspace.path().join("out.txt").exists());
+    let requests = gateway.provider.await.unwrap();
+    assert!(
+        requests[1].to_string().contains("approval deadline"),
+        "{}",
+        requests[1]
+    );
+    let (status, body) = answer(&gateway.base, &event, "once").await;
+    assert_eq!(status, reqwest::StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "approval_not_active");
+}
+
+#[tokio::test]
+async fn answers_must_be_authenticated_valid_and_bound_to_the_pending_request() {
+    let gateway = gateway_with(
+        vec![write_call("call_1", "out.txt"), stream_text("Done")],
+        "",
+    )
+    .await;
+    let base = &gateway.base;
+    let mut response = open_stream(base).await;
+    let mut seen = String::new();
+    let event = next_prompt(&mut response, &mut seen).await;
+    let run_id = event["run_id"].as_str().unwrap();
+    let good = json!({"choice": "once", "request_id": event["request_id"]})
+        .to_string()
+        .into_bytes();
+
+    for key in [None, Some("wrong-gateway-key-0000000000000")] {
+        let (status, body) = post_answer(base, run_id, key, good.clone()).await;
+        assert_eq!(status, reqwest::StatusCode::UNAUTHORIZED);
+        assert_eq!(body["error"]["code"], "gateway_auth_failed");
+    }
+    let (status, body) = post_answer(base, "chatcmpl-unknown", Some(KEY), good.clone()).await;
+    assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(body["error"]["code"], "run_not_found");
+    assert_eq!(body["error"]["message"], "Run not found: chatcmpl-unknown");
+
+    let (status, body) = post_answer(base, run_id, Some(KEY), b"{".to_vec()).await;
+    assert_eq!(status, reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["message"], "Invalid JSON");
+    for (payload, code) in [
+        (json!({"choice": "maybe"}), "invalid_approval_choice"),
+        (json!({}), "invalid_approval_choice"),
+        (
+            json!({"choice": "once", "request_id": " "}),
+            "invalid_approval_request",
+        ),
+        (
+            json!({"choice": "once", "request_id": "x".repeat(257)}),
+            "invalid_approval_request",
+        ),
+    ] {
+        let (status, body) =
+            post_answer(base, run_id, Some(KEY), payload.to_string().into_bytes()).await;
+        assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{payload}");
+        assert_eq!(body["error"]["code"], code, "{payload}");
+    }
+    let (_, body) = post_answer(base, run_id, Some(KEY), b"{\"choice\":\"x\"}".to_vec()).await;
+    assert_eq!(
+        body["error"]["message"],
+        "Invalid approval choice; expected one of: always, deny, once, session"
+    );
+
+    // An answer for another request does not resolve this one.
+    let (status, body) = post_answer(
+        base,
+        run_id,
+        Some(KEY),
+        json!({"choice": "once", "request_id": "not-this-request"})
+            .to_string()
+            .into_bytes(),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "approval_not_pending");
+    assert_eq!(
+        body["error"]["message"],
+        format!("Run has no pending approval: {run_id}")
+    );
+    assert!(!gateway.workspace.path().join("out.txt").exists());
+
+    // The prompt is still answerable, and the alias `approve` means once.
+    let (status, body) = post_answer(
+        base,
+        run_id,
+        Some(KEY),
+        json!({"choice": " Approve ", "request_id": event["request_id"]})
+            .to_string()
+            .into_bytes(),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    assert_eq!(body["choice"], "once");
+    read_to_end(&mut response, &mut seen).await;
+    assert!(gateway.workspace.path().join("out.txt").exists());
+    gateway.provider.await.unwrap();
+}
+
+#[tokio::test]
+async fn streamed_writes_skip_the_prompt_when_the_profile_turns_approvals_off() {
+    let gateway = gateway_with(
+        vec![write_call("call_1", "out.txt"), stream_text("Done")],
+        "approvals:\n  mode: off\n",
+    )
+    .await;
+    let mut response = open_stream(&gateway.base).await;
+    let mut seen = String::new();
+    read_to_end(&mut response, &mut seen).await;
+    assert!(approval_events(&seen).is_empty(), "{seen}");
+    assert!(gateway.workspace.path().join("out.txt").exists());
+    gateway.provider.await.unwrap();
 }

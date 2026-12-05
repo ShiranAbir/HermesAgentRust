@@ -372,8 +372,9 @@ the store, using the grant in another conversation of the same profile, scope
 limits, and immediate revocation. Compare the pinned Python tests in
 `tests/approval/test_approval_profile_config_paths.py`,
 `tests/approval/test_permanent_allowlist_live_reload.py`, and
-`tests/approval/test_permanent_allowlist_reconcile.py`. CLI and gateway prompt
-transports, production external tools, and tool-specific scope rules remain open.
+`tests/approval/test_permanent_allowlist_reconcile.py`. The gateway prompt
+transport is ported (see Gateway tool calls); the CLI prompt, other production
+external tools, and tool-specific scope rules remain open.
 
 `hermes --profile NAME approvals policy` reads the profile's `config.yaml` and
 reports the normalized approval mode, timeout, and unattended settings without
@@ -407,8 +408,9 @@ _check_approval_required_write`) and write ordinary workspace files without
 asking. Rust refuses ordinary writes unless a setting approves them, and
 hard-denies `.ssh` and the startup filenames regardless of settings. Rust words
 its own refusal. `hermes chat` has no interactive mode, so there is no terminal
-prompt to port, and cron, unattended-platform, gateway prompt transports and
-`command_allowlist` import remain open.
+prompt to port; the gateway prompts on streamed requests and resolves buffered
+ones from `approvals.unattended_mode`. Cron mode and `command_allowlist`
+import remain open.
 
 ```sh
 cargo test --locked -p hermes-cli --test write_approval
@@ -844,21 +846,62 @@ completions without a start are dropped. Labels follow `build_tool_preview`
 for the five implemented tools. `tests/compare_gateway_chat.py` drives the
 pinned handler's callbacks for seven calls and compares the Rust stream.
 
-Approvals use the existing profile settings with no prompt channel.
-Upstream's api_server routes dangerous-command approvals to
-`approval.request` SSE events answered through `POST /v1/runs/{id}/approval`;
-the Rust gateway has neither. A workspace write therefore resolves like the
-CLI's single-query path: `HERMES_YOLO_MODE`, `approvals.mode: off` or
-`approvals.single_query_mode: approve` allow it, and otherwise the model gets
-the "no approval channel is available" tool error and the turn continues.
-Upstream does not gate ordinary file writes at all, so this is stricter.
+Approvals follow upstream's gate (`approval/gate.py::_run_approval_gate`,
+`_presence`). `HERMES_YOLO_MODE` or `approvals.mode: off` approve first. On a
+streamed `POST /v1/chat/completions`, upstream registers the completion ID as a
+run (`_register_stream_approval`) and a tool call that needs approval emits
+`event: approval.request` with the flagged action (`command`, `description`,
+`pattern_key(s)`, `allow_session`, `allow_permanent`), `request_id`, `timeout_s`,
+the run envelope (`event`, `run_id` = the `chatcmpl-` completion ID, `timestamp`,
+`session_id`) and `choices` (`once`, `session`, `always`, `deny`; fewer when the
+scope is narrower, `_approval_event_choices`). The client answers with
+`POST /v1/runs/{run_id}/approval` and a bearer key (`_handle_run_approval`).
+Body: `choice` (`once`, `session`, `always`, `deny`; `approve`, `approved` and
+`allow` mean `once`; case and surrounding space ignored) and an optional
+`request_id`. Success is `{"object": "hermes.run.approval_response", "run_id",
+"choice", "request_id"?, "resolved": 1}`. Errors use the OpenAI envelope
+(`message`, `type`, `param`, `code`): 401 on a bad key, 404 `run_not_found` for
+a run the key's scope does not own, 400 `Invalid JSON`, 400
+`invalid_approval_request` (blank, non-string or over 256 characters),
+400 `invalid_approval_choice`, 409 `approval_not_active` once the stream ended
+and 409 `approval_not_pending` when nothing (or a different `request_id`) is
+pending. A `once` answer runs the call, `session` caches the tool and rule for
+the rest of that completion only (upstream keys it by completion ID, never the
+shared session), `always` also stores a permanent profile grant (listed by
+`hermes approvals list`), `deny` and silence refuse. The wait lasts
+`approvals.timeout` (default 300 seconds) and expiry refuses the call; the
+prompt is withdrawn if the client disconnects. Answers are bound to the run
+and its auth scope (profile and API key digest), and to the pending
+`request_id` when given.
+
+A buffered request, or a stream that cannot be answered, registers no notifier;
+upstream then treats `api_server` as an unattended platform and resolves from
+`approvals.unattended_mode` (`approve` or the default `deny`) instead of
+prompting. Rust follows this and no longer reads `single_query_mode` on the
+gateway, which belongs to `chat -q`. A refused call tells the model the "no
+approval channel is available" error and the turn continues. Upstream does not
+gate ordinary file writes, so Rust is stricter: its prompt covers workspace
+`write_file` and `patch`, with the rule `path:<path>` (or a digest of a V4A
+patch) as the session and permanent grant identity. The prompt shows only the
+path, never file content. Rust words its own refusals and 401 body.
+
+Only the answer route of `/v1/runs` is ported: `GET /v1/runs/{id}`, `/events`,
+`/stop`, `/steer`, `POST /v1/runs` and run clarification, and the
+`approval.responded` run event, stay open, as do `resolve_all` (one call
+prompts at a time), room grants, Responses and session-chat approval surfaces,
+and smart-denied, MCP and vault prompts.
 
 `crates/cli/tests/gateway_tools.rs` covers a tool call followed by text in
 Chat Completions, Anthropic Messages and Responses (buffered), a streamed
-Chat Completions turn, approval outcomes, the budget and toolset selection.
+Chat Completions turn, approval settings, streamed prompts answered once,
+for the session, always, denied and timed out, answer authentication, validation
+and request binding, the budget and toolset selection.
+`tests/compare_gateway_chat.py` also stages a pending approval in the pinned
+`_handle_run_approval` and compares status and body of twelve answers
+(unknown run, bad JSON, bad choice, bad or other request ID, alias, ended run)
+with Rust's.
 
-Open gaps: `/v1/runs`,
-`approval.request` events and the approval endpoint; progress events for
+Open gaps: the rest of `/v1/runs`; progress events for
 blocked or unknown tools (upstream emits running then completed for a call
 the approval layer refuses); previews for tools beyond the five implemented
 and the `display` settings; `platform_toolsets` composite and default-off

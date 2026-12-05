@@ -56,7 +56,12 @@ Track the port against Nous Research Hermes Agent at
     - [ ] Wire CLI and gateway prompt transports.
       - [ ] Add an interactive CLI prompt once `hermes chat` can run without
         `-q`; the Rust CLI has no terminal session to prompt today.
-      - [ ] Wire the gateway approval transport.
+      - [x] Wire the gateway approval transport: streamed chat turns emit
+        `approval.request` and take answers at `POST /v1/runs/{id}/approval`;
+        buffered turns resolve from `approvals.unattended_mode`.
+      - [ ] Port the rest of `/v1/runs` (create, status, events, stop, steer,
+        clarify, `approval.responded`), `resolve_all`, and approvals on the
+        Responses and session-chat surfaces.
     - [ ] Decide whether ordinary workspace writes should stay fail-closed.
       Upstream gates only `~/.ssh/config` and shell startup files, which Rust
       already hard-denies by path.

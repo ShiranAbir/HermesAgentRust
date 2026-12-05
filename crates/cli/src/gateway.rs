@@ -26,6 +26,7 @@ use hermes_config::model::ModelConfig;
 use hermes_config::toolsets::platform_toolsets;
 use hermes_contracts::ToolCall;
 use hermes_contracts::{Message, TokenUsage, TurnEvent};
+use hermes_runtime::approval::{ApprovalRequest, ApprovalScope, SessionApprovals};
 use hermes_runtime::{
     AdapterError, ApprovalDecision, CommittedTurn, Session, ToolDispatcher, ToolPreparation,
     TurnError, TurnInput, TurnLimits, run_turn,
@@ -40,10 +41,12 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+mod approval;
 mod idempotency;
 mod messages;
 mod tool_progress;
 
+use approval::{ApprovalRegistry, RunGuard, SsePrompt, StreamApprovals};
 use idempotency::IdempotencyCache;
 
 /// The logical route name folded into idempotency cache keys, as upstream's `route`.
@@ -110,6 +113,8 @@ struct GatewayState {
     profile_root: PathBuf,
     /// Digest of the profile and API key that namespaces idempotency keys.
     idempotency_scope: Arc<str>,
+    /// Streamed turns that can be answered at `/v1/runs/{id}/approval`.
+    approvals: Arc<ApprovalRegistry>,
     /// Per process, in memory, as upstream's `_idem_cache`.
     idempotency: Arc<IdempotencyCache<CompletedTurn>>,
 }
@@ -131,6 +136,7 @@ impl GatewayState {
             model_name: Arc::from(model_name),
             profile_root,
             idempotency_scope: Arc::from(idempotency_scope),
+            approvals: Arc::new(ApprovalRegistry::default()),
             idempotency: Arc::new(IdempotencyCache::new()),
         })
     }
@@ -195,6 +201,10 @@ fn router(state: GatewayState) -> Router {
             "/v1/chat/completions",
             post(chat_completions).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
         )
+        .route(
+            "/v1/runs/{run_id}/approval",
+            post(approval::answer).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
+        )
         .with_state(state)
 }
 
@@ -242,9 +252,35 @@ async fn chat_completions(
         .unwrap_or(state.model_name.as_ref())
         .to_owned();
     if streaming {
-        return match prepare_gateway_turn(&state.profile_root, session_id, true, &turn).await {
+        let completion_id = format!(
+            "chatcmpl-{}",
+            hermes_contracts::SessionId::new_interactive()
+        );
+        let (events, approval_events) = mpsc::unbounded_channel();
+        let stream = StreamSetup {
+            registry: Arc::clone(&state.approvals),
+            run_id: completion_id.clone(),
+            events,
+        };
+        return match prepare_gateway_turn(&state.profile_root, session_id, Some(stream), &turn)
+            .await
+        {
             Ok(prepared) => {
-                let mut response = stream_gateway_turn(prepared, turn.user_message, model_label);
+                state
+                    .approvals
+                    .register(&completion_id, &state.idempotency_scope);
+                let guard = RunGuard {
+                    registry: Arc::clone(&state.approvals),
+                    run_id: completion_id.clone(),
+                };
+                let mut response = stream_gateway_turn(
+                    prepared,
+                    turn.user_message,
+                    model_label,
+                    completion_id,
+                    approval_events,
+                    guard,
+                );
                 echo_session_key(&mut response, session_key);
                 response
             }
@@ -469,13 +505,22 @@ fn gateway_tools(profile_root: &Path, source: &str) -> Result<Tools> {
     } else {
         None
     };
-    Ok(Tools::new(false, &toolsets, workspace, profile_root))
+    Ok(Tools::new(false, &toolsets, workspace, profile_root).on_unattended_platform())
 }
 
 /// Records each prepared call so the SSE writer can label progress events.
 struct GatewayTools {
     inner: Tools,
     calls: CallLog,
+    /// Present on a streamed turn, whose client can answer an approval prompt.
+    approval: Option<StreamApprovals>,
+}
+
+/// What a streamed request hands to its turn so a tool call can prompt its client.
+struct StreamSetup {
+    registry: Arc<ApprovalRegistry>,
+    run_id: String,
+    events: mpsc::UnboundedSender<Value>,
 }
 
 #[async_trait]
@@ -492,7 +537,28 @@ impl ToolDispatcher for GatewayTools {
         session: &hermes_contracts::SessionId,
         call: &ToolCall,
     ) -> ApprovalDecision {
-        self.inner.approve_external(session, call).await
+        let Some(stream) = &self.approval else {
+            return self.inner.approve_external(session, call).await;
+        };
+        let Some(profile) = self.inner.profile_for_approval(call) else {
+            return ApprovalDecision::Unavailable;
+        };
+        // Upstream checks yolo and `approvals.mode: off` before it prompts anyone.
+        if crate::write_file::bypasses_prompt(profile).await {
+            return ApprovalDecision::Approved;
+        }
+        let Some(request) = self.inner.external_request(call) else {
+            return ApprovalDecision::Unavailable;
+        };
+        let question = ApprovalRequest {
+            tool_name: &request.tool,
+            description: &request.description,
+            scope: ApprovalScope::Permanent(&request.rule),
+        };
+        stream
+            .approvals
+            .decide(session, &question, Some(&stream.prompt))
+            .await
     }
 
     async fn invoke(&self, call: &ToolCall, history: &[Message]) -> Result<String, AdapterError> {
@@ -503,9 +569,10 @@ impl ToolDispatcher for GatewayTools {
 async fn prepare_gateway_turn(
     profile_root: &Path,
     requested_session: RequestedSession,
-    streaming: bool,
+    stream: Option<StreamSetup>,
     turn: &ChatTurn,
 ) -> Result<PreparedGatewayTurn> {
+    let streaming = stream.is_some();
     let config = ModelConfig::parse(&profiles::read_config(profile_root)?)
         .context("read selected profile model settings")?;
     let base_url = config
@@ -521,9 +588,10 @@ async fn prepare_gateway_turn(
     let tools = gateway_tools(profile_root, &profiles::read_config(profile_root)?)?;
     let definitions = tools.definitions()?;
     let max_model_calls = config.max_turns.unwrap_or(usize::MAX);
-    let tools = GatewayTools {
+    let mut tools = GatewayTools {
         inner: tools,
         calls: CallLog::default(),
+        approval: None,
     };
     let mode = ApiMode::resolve(None, config.api_mode.as_deref(), &base_url)?;
     let (session, is_resume, stored_rows) = match requested_session {
@@ -591,6 +659,27 @@ async fn prepare_gateway_turn(
             .with_reasoning(config.reasoning),
         ),
     };
+    if let Some(stream) = stream {
+        let grants = hermes_sqlite::SqliteApprovalGrants::open(profile_root.to_path_buf())
+            .await
+            .map_err(anyhow::Error::from_boxed)
+            .context("open profile approval store")?;
+        let timeout = crate::write_file::prompt_timeout(profile_root.to_path_buf()).await;
+        tools.approval = Some(StreamApprovals {
+            approvals: SessionApprovals::with_shared_grants(
+                session.id().clone(),
+                timeout,
+                Arc::new(grants),
+            ),
+            prompt: SsePrompt {
+                registry: stream.registry,
+                run_id: stream.run_id,
+                session_id: session.id().to_string(),
+                timeout_seconds: timeout.as_secs(),
+                events: stream.events,
+            },
+        });
+    }
     // A resumed session supplies its own history; request history only seeds a fresh one.
     let prefix = if is_resume {
         Vec::new()
@@ -627,7 +716,7 @@ async fn run_gateway_turn(
     turn: &ChatTurn,
     requested_session: RequestedSession,
 ) -> Result<(String, String, TokenUsage)> {
-    let mut prepared = prepare_gateway_turn(profile_root, requested_session, false, turn).await?;
+    let mut prepared = prepare_gateway_turn(profile_root, requested_session, None, turn).await?;
     let (sender, mut receiver) = mpsc::channel(16);
     let turn = run_turn(
         &mut prepared.session,
@@ -721,6 +810,8 @@ struct ChatCompletionSse {
     usage: TokenUsage,
     calls: CallLog,
     running: HashSet<String>,
+    approval_events: mpsc::UnboundedReceiver<Value>,
+    _run: RunGuard,
 }
 
 impl ChatCompletionSse {
@@ -750,7 +841,17 @@ impl ChatCompletionSse {
         }
 
         loop {
-            match self.receiver.recv().await {
+            let received = tokio::select! {
+                event = self.receiver.recv() => event,
+                Some(payload) = self.approval_events.recv() => {
+                    return Some(
+                        Event::default()
+                            .event("approval.request")
+                            .data(payload.to_string()),
+                    );
+                }
+            };
+            match received {
                 Some(TurnEvent::Text { delta }) if !delta.is_empty() => {
                     return Some(
                         Event::default()
@@ -826,13 +927,12 @@ fn stream_gateway_turn(
     mut prepared: PreparedGatewayTurn,
     content: String,
     model: String,
+    completion_id: String,
+    approval_events: mpsc::UnboundedReceiver<Value>,
+    run: RunGuard,
 ) -> Response {
     let session_id = prepared.session_id;
     let calls = Arc::clone(&prepared.tools.calls);
-    let completion_id = format!(
-        "chatcmpl-{}",
-        hermes_contracts::SessionId::new_interactive()
-    );
     let created = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -872,6 +972,8 @@ fn stream_gateway_turn(
         usage: TokenUsage::default(),
         calls,
         running: HashSet::new(),
+        approval_events,
+        _run: run,
     };
     let body = stream::unfold(state, |mut state| async move {
         state
@@ -1097,6 +1199,11 @@ mod tests {
             usage: TokenUsage::default(),
             calls: CallLog::default(),
             running: HashSet::new(),
+            approval_events: mpsc::unbounded_channel().1,
+            _run: super::RunGuard {
+                registry: std::sync::Arc::default(),
+                run_id: "chatcmpl-test".to_owned(),
+            },
         };
 
         assert!(stream.next_event().await.is_some());
