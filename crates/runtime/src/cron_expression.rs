@@ -29,10 +29,14 @@ impl Field {
             let (base, step) = match part.split_once('/') {
                 Some((b, s)) => (
                     b,
-                    s.parse::<u32>()
-                        .ok()
-                        .filter(|n| *n > 0)
-                        .ok_or(CronError::InvalidExpression)?,
+                    if s.is_empty() || !s.bytes().all(|c| c.is_ascii_digit()) {
+                        return Err(CronError::InvalidExpression);
+                    } else {
+                        s.parse::<u32>()
+                            .ok()
+                            .filter(|n| *n > 0)
+                            .ok_or(CronError::InvalidExpression)?
+                    },
                 ),
                 None => (part, 1),
             };
@@ -45,7 +49,11 @@ impl Field {
                     .filter(|n| *n >= min && *n <= max)
                     .ok_or(CronError::InvalidExpression)
             };
-            if dow && base == "7" && part.contains('/') {
+            if dow
+                && part.contains('/')
+                && base.bytes().all(|c| c.is_ascii_digit())
+                && base.parse::<u32>() == Ok(7)
+            {
                 return Err(CronError::InvalidExpression);
             }
             let (start, end) = if base == "*" {
@@ -75,7 +83,7 @@ impl Field {
         values.dedup();
         Ok(Self {
             values,
-            wildcard: raw == "*",
+            wildcard: raw.split(',').any(|part| part == "*"),
         })
     }
     fn contains(&self, value: u32) -> bool {
@@ -115,18 +123,24 @@ impl CronExpression {
         })
     }
     fn next_wall(&self, base: NaiveDateTime) -> Result<NaiveDateTime, CronError> {
+        if !self.day.wildcard && !self.weekday.wildcard {
+            let day = self.next_wall_branch(base, true, false)?;
+            let weekday = self.next_wall_branch(base, false, true)?;
+            return Ok(day.min(weekday));
+        }
+        self.next_wall_branch(base, !self.day.wildcard, !self.weekday.wildcard)
+    }
+    fn next_wall_branch(
+        &self,
+        base: NaiveDateTime,
+        check_day: bool,
+        check_weekday: bool,
+    ) -> Result<NaiveDateTime, CronError> {
         let mut date = base.date();
         let limit = base.year().checked_add(50).ok_or(CronError::OutOfRange)?;
         while date.year() <= limit {
-            let day = self.day.contains(date.day());
-            let weekday = self.weekday.contains(date.weekday().num_days_from_sunday());
-            let matches_day = if self.day.wildcard {
-                weekday
-            } else if self.weekday.wildcard {
-                day
-            } else {
-                day || weekday
-            };
+            let matches_day = (!check_day || self.day.contains(date.day()))
+                && (!check_weekday || self.weekday.contains(date.weekday().num_days_from_sunday()));
             if self.month.contains(date.month()) && matches_day {
                 for &hour in &self.hour.values {
                     for &minute in &self.minute.values {
@@ -150,7 +164,11 @@ impl CronExpression {
         base: DateTime<FixedOffset>,
         zone: Tz,
     ) -> Result<DateTime<FixedOffset>, CronError> {
-        let mut wall = base.with_timezone(&zone).naive_local();
+        let utc = base.naive_utc();
+        let offset = zone.offset_from_utc_datetime(&utc).fix();
+        let mut wall = utc
+            .checked_add_offset(offset)
+            .ok_or(CronError::OutOfRange)?;
         for _ in 0..2 {
             wall = self.next_wall(wall)?;
             for candidate in candidates(zone, wall)? {

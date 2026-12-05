@@ -32,6 +32,8 @@ fn rejects_unsupported_or_invalid_expressions() {
         "0 0 * * 8",
         "0 0 * * 5-1",
         "0 0 * * 7/2",
+        "0 0 * * 07/2",
+        "*/+2 * * * *",
         "5-5 * * * *",
         "0 0 * * +1",
         "0 0 * * 1,,2",
@@ -42,4 +44,17 @@ fn rejects_unsupported_or_invalid_expressions() {
             "{expr}"
         );
     }
+}
+
+#[test]
+fn out_of_range_timezone_conversion_returns_error() {
+    use chrono::{DateTime, FixedOffset, Utc};
+    let base = DateTime::<Utc>::MAX_UTC.with_timezone(&FixedOffset::east_opt(0).unwrap());
+    let zone = "Asia/Tokyo".parse().unwrap();
+    assert_eq!(
+        CronExpression::parse("* * * * *")
+            .unwrap()
+            .next_after(base, zone),
+        Err(CronError::OutOfRange)
+    );
 }

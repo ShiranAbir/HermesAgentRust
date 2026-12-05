@@ -7,7 +7,7 @@ import json
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
-from croniter import croniter
+from croniter import croniter, CroniterBadDateError
 
 cases = [
     ('0 9 * * *', '2026-03-07T14:00:00+00:00', 'America/Toronto'),
@@ -22,6 +22,9 @@ cases = [
     ('0 9 * * 7', '2026-01-01T00:00:00+00:00', 'UTC'),
     ('0 0 1-31 * */2', '2026-01-01T00:00:00+00:00', 'UTC'),
     ('0 0 */2 * 0-6', '2026-01-01T00:00:00+00:00', 'UTC'),
+    ('0 0 *,1 * 1', '2026-01-01T00:00:00+00:00', 'UTC'),
+    ('0 0 1 * *,1', '2026-01-01T00:00:00+00:00', 'UTC'),
+    ('0 0 31 4 1', '2026-01-01T00:00:00+00:00', 'UTC'),
     ('0 0 31 4 *', '2026-01-01T00:00:00+00:00', 'UTC'),
 ]
 def calculate(expr, stamp, name):
@@ -40,6 +43,6 @@ def calculate(expr, stamp, name):
 out = []
 for expr, base, zone in cases:
     try: expected = calculate(expr, base, zone)
-    except Exception: expected = None
+    except CroniterBadDateError: expected = None
     out.append(dict(expr=expr, base=base, zone=zone, expected=expected))
 Path('crates/runtime/tests/fixtures/cron_expression.json').write_text(json.dumps(out, indent=2) + '\n')
