@@ -31,7 +31,12 @@ async fn concurrent_claims_have_one_winner_and_survive_reopen() {
     assert_eq!(reopened.get("job").await.unwrap(), Some(winners[0].clone()));
     assert!(reopened.try_claim("job", "next").await.unwrap().is_none());
     assert!(reopened.release(&winners[0]).await.unwrap());
-    let next = reopened.try_claim("job", "next").await.unwrap().unwrap();
+    let next = reopened
+        .try_claim("job", &winners[0].occurrence)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(next.token, winners[0].token);
     assert!(!reopened.release(&winners[0]).await.unwrap());
     assert_eq!(reopened.get("job").await.unwrap(), Some(next));
 }
