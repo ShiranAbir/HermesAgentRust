@@ -672,3 +672,14 @@ streamed replies.
 /path/to/hermes-upstream/.venv/bin/python tests/provider_usage_differential.py \
   /path/to/hermes --upstream /path/to/hermes-upstream
 ```
+
+## Gateway chat SSE
+
+Authenticated text chat can stream through a selected Chat Completions provider.
+The gateway emits the assistant role, text deltas, terminal chunk, and
+`[DONE]`, preserving the session header. The bounded event channel applies
+backpressure. A disconnect cancels the turn and bounds task cleanup. Loopback
+tests cover failure and same-session recovery. The pinned gateway comparison
+checks frame ordering, chunk shape, and session continuation. The terminal
+usage fields are zero in this slice. Provider usage in gateway responses,
+other streaming modes, and structured status events remain open.

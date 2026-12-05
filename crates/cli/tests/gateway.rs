@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
@@ -61,7 +61,7 @@ fn wait_for_gateway_address(child: &mut Child, stderr_path: &Path) -> String {
     let (sender, receiver) = mpsc::sync_channel(1);
     thread::spawn(move || {
         let mut line = String::new();
-        let result = BufReader::new(stdout).read_line(&mut line);
+        let result = std::io::BufReader::new(stdout).read_line(&mut line);
         let _ = sender.send((result, line));
     });
 
@@ -80,7 +80,7 @@ fn wait_for_gateway_address(child: &mut Child, stderr_path: &Path) -> String {
                 Err(wait_error) => wait_error.to_string(),
             };
             panic!(
-                "gateway emitted no listening address within {STARTUP_TIMEOUT:?} ({error}); status: {status}; stderr: {}",
+                "gateway did not bind within {STARTUP_TIMEOUT:?} ({error}); status: {status}; stderr: {}",
                 stderr_tail(stderr_path)
             );
         }
@@ -98,7 +98,7 @@ fn wait_for_gateway_address(child: &mut Child, stderr_path: &Path) -> String {
             .flatten()
             .map_or_else(|| "still running".to_owned(), |status| status.to_string());
         panic!(
-            "gateway exited or emitted unexpected startup output ({line:?}); status: {status}; stderr: {}",
+            "gateway emitted unexpected startup output ({line:?}); status: {status}; stderr: {}",
             stderr_tail(stderr_path)
         );
     };
@@ -110,27 +110,24 @@ async fn gateway_cli_serves_health_and_authenticated_profile_models_then_shuts_d
     const KEY: &str = "synthetic-gateway-key-32-characters";
 
     let state = tempdir().unwrap();
-    let state_dir = state.path().canonicalize().unwrap();
-    let profile = state_dir.join("profiles/coder");
+    let profile = state.path().join("profiles/coder");
     std::fs::create_dir_all(&profile).unwrap();
     std::fs::write(profile.join("config.yaml"), "{}\n").unwrap();
-    let stderr_path = state_dir.join("gateway.stderr");
-    let stderr = std::fs::File::create(&stderr_path).unwrap();
-    let mut child = ChildGuard(
-        hermes_command()
-            .env("API_SERVER_HOST", "127.0.0.1")
-            .env("API_SERVER_PORT", "0")
-            .env("API_SERVER_KEY", KEY)
-            .arg("--state-dir")
-            .arg(&state_dir)
-            .arg("--profile")
-            .arg("coder")
-            .arg("gateway")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::from(stderr))
-            .spawn()
-            .unwrap(),
-    );
+    let stderr_path = state.path().join("gateway.stderr");
+    let stderr_file = std::fs::File::create(&stderr_path).unwrap();
+    let mut command = hermes_command();
+    command
+        .env("API_SERVER_HOST", "127.0.0.1")
+        .env("API_SERVER_PORT", "0")
+        .env("API_SERVER_KEY", KEY)
+        .arg("--state-dir")
+        .arg(state.path())
+        .arg("--profile")
+        .arg("coder")
+        .arg("gateway")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(stderr_file));
+    let mut child = ChildGuard(command.spawn().unwrap());
     let base = wait_for_gateway_address(&mut child.0, &stderr_path);
 
     let client = reqwest::Client::builder()
@@ -211,10 +208,12 @@ async fn gateway_chat_completions_uses_profile_provider_and_commits_session() {
     let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let provider_addr = provider.local_addr().unwrap();
     let provider_task = tokio::spawn(async move {
-        for (expected, answer) in [
+        for (expected, answer, streaming, fail_stream) in [
             (
                 json!([{"role":"user","content":"Say hello"}]),
                 "Hello from provider",
+                false,
+                false,
             ),
             (
                 json!([
@@ -223,6 +222,49 @@ async fn gateway_chat_completions_uses_profile_provider_and_commits_session() {
                     {"role":"user","content":"Follow up"}
                 ]),
                 "Follow-up answer",
+                false,
+                false,
+            ),
+            (
+                json!([
+                    {"role":"user","content":"Say hello"},
+                    {"role":"assistant","content":"Hello from provider"},
+                    {"role":"user","content":"Follow up"},
+                    {"role":"assistant","content":"Follow-up answer"},
+                    {"role":"user","content":"Stream me"}
+                ]),
+                "Stream answer",
+                true,
+                false,
+            ),
+            (
+                json!([
+                    {"role":"user","content":"Say hello"},
+                    {"role":"assistant","content":"Hello from provider"},
+                    {"role":"user","content":"Follow up"},
+                    {"role":"assistant","content":"Follow-up answer"},
+                    {"role":"user","content":"Stream me"},
+                    {"role":"assistant","content":"Stream answer"},
+                    {"role":"user","content":"Fail stream"}
+                ]),
+                "Ignored",
+                true,
+                true,
+            ),
+            (
+                json!([
+                    {"role":"user","content":"Say hello"},
+                    {"role":"assistant","content":"Hello from provider"},
+                    {"role":"user","content":"Follow up"},
+                    {"role":"assistant","content":"Follow-up answer"},
+                    {"role":"user","content":"Stream me"},
+                    {"role":"assistant","content":"Stream answer"},
+                    {"role":"user","content":"Fail stream"},
+                    {"role":"user","content":"After error"}
+                ]),
+                "Recovered",
+                false,
+                false,
             ),
         ] {
             let (mut stream, _) = provider.accept().await.unwrap();
@@ -257,44 +299,64 @@ async fn gateway_chat_completions_uses_profile_provider_and_commits_session() {
                 serde_json::from_slice(&bytes[header_end..header_end + length]).unwrap();
             assert_eq!(request["model"], "profile-model");
             assert_eq!(request["messages"], expected);
-            assert_eq!(request["stream"], false);
+            assert_eq!(request["stream"], streaming);
             assert!(request.get("tools").is_none());
-            let body = serde_json::json!({"choices":[{"message":{"role":"assistant","content":answer},"finish_reason":"stop"}]}).to_string();
+            let body = if streaming && fail_stream {
+                format!(
+                    "data: {}\n\ndata: not-json\n\n",
+                    json!({"choices":[{"index":0,"delta":{"content":"Partial "},"finish_reason":null}]})
+                )
+            } else if streaming {
+                [
+                    json!({"choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}),
+                    json!({"choices":[{"index":0,"delta":{"content":"Stream "},"finish_reason":null}]}),
+                    json!({"choices":[{"index":0,"delta":{"content":"answer"},"finish_reason":null}]}),
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                ]
+                .iter()
+                .map(|frame| format!("data: {frame}\n\n"))
+                .chain(std::iter::once("data: [DONE]\n\n".to_owned()))
+                .collect::<String>()
+            } else {
+                serde_json::json!({"choices":[{"message":{"role":"assistant","content":answer},"finish_reason":"stop"}]}).to_string()
+            };
+            let content_type = if streaming {
+                "text/event-stream"
+            } else {
+                "application/json"
+            };
             let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
             );
             stream.write_all(response.as_bytes()).await.unwrap();
         }
     });
 
     let state = tempdir().unwrap();
-    let state_dir = state.path().canonicalize().unwrap();
-    let profile = state_dir.join("profiles/coder");
+    let profile = state.path().join("profiles/coder");
     std::fs::create_dir_all(&profile).unwrap();
     std::fs::write(
         profile.join("config.yaml"),
         format!("model:\n  default: profile-model\n  base_url: http://{provider_addr}/v1/\n"),
     )
     .unwrap();
-    let stderr_path = state_dir.join("gateway.stderr");
-    let stderr = std::fs::File::create(&stderr_path).unwrap();
-    let mut child = ChildGuard(
-        hermes_command()
-            .env("API_SERVER_HOST", "127.0.0.1")
-            .env("API_SERVER_PORT", "0")
-            .env("API_SERVER_KEY", KEY)
-            .env("HERMES_CHAT_COMPLETIONS_API_KEY", "provider-secret")
-            .arg("--state-dir")
-            .arg(&state_dir)
-            .arg("--profile")
-            .arg("coder")
-            .arg("gateway")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::from(stderr))
-            .spawn()
-            .unwrap(),
-    );
+    let stderr_path = state.path().join("gateway.stderr");
+    let stderr_file = std::fs::File::create(&stderr_path).unwrap();
+    let mut command = hermes_command();
+    command
+        .env("API_SERVER_HOST", "127.0.0.1")
+        .env("API_SERVER_PORT", "0")
+        .env("API_SERVER_KEY", KEY)
+        .env("HERMES_CHAT_COMPLETIONS_API_KEY", "provider-secret")
+        .arg("--state-dir")
+        .arg(state.path())
+        .arg("--profile")
+        .arg("coder")
+        .arg("gateway")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(stderr_file));
+    let mut child = ChildGuard(command.spawn().unwrap());
     let base = wait_for_gateway_address(&mut child.0, &stderr_path);
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
@@ -334,26 +396,6 @@ async fn gateway_chat_completions_uses_profile_provider_and_commits_session() {
         .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))
         .unwrap();
     assert_eq!(empty_count, 0);
-    let streaming = client
-        .post(&url)
-        .bearer_auth(KEY)
-        .json(&json!({
-            "model":"profile-model",
-            "messages":[{"role":"user","content":"Say hello"}],
-            "stream":true
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(streaming.status(), reqwest::StatusCode::BAD_REQUEST);
-    assert_eq!(
-        streaming.json::<Value>().await.unwrap()["error"]["type"],
-        "invalid_request_error"
-    );
-    let after_stream_count: i64 = empty_db
-        .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(after_stream_count, 0);
     let response = client
         .post(&url)
         .bearer_auth(KEY)
@@ -402,6 +444,108 @@ async fn gateway_chat_completions_uses_profile_provider_and_commits_session() {
         continued_body["choices"][0]["message"]["content"],
         "Follow-up answer"
     );
+    let streamed = client
+        .post(&url)
+        .bearer_auth(KEY)
+        .header("X-Hermes-Session-Id", &session_id)
+        .json(&json!({
+            "model":"streamed-client-label",
+            "messages":[{"role":"user","content":"Stream me"}],
+            "stream":true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(streamed.status(), reqwest::StatusCode::OK);
+    assert!(
+        streamed.headers()[reqwest::header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("text/event-stream")
+    );
+    assert_eq!(
+        streamed
+            .headers()
+            .get("X-Hermes-Session-Id")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        session_id
+    );
+    let streamed_body = streamed.text().await.unwrap();
+    let data = streamed_body
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .collect::<Vec<_>>();
+    assert_eq!(data.last(), Some(&"[DONE]"));
+    let chunks = data[..data.len() - 1]
+        .iter()
+        .map(|data| serde_json::from_str::<Value>(data).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(chunks.len(), 4);
+    assert_eq!(
+        chunks[0]["choices"][0]["delta"],
+        json!({"role":"assistant"})
+    );
+    assert_eq!(
+        chunks[1]["choices"][0]["delta"],
+        json!({"content":"Stream "})
+    );
+    assert_eq!(
+        chunks[2]["choices"][0]["delta"],
+        json!({"content":"answer"})
+    );
+    assert_eq!(chunks[3]["choices"][0]["delta"], json!({}));
+    assert_eq!(chunks[3]["choices"][0]["finish_reason"], "stop");
+    assert_eq!(chunks[3]["usage"]["total_tokens"], 0);
+    assert!(
+        chunks
+            .iter()
+            .all(|chunk| chunk["model"] == "streamed-client-label")
+    );
+    let failed_stream = client
+        .post(&url)
+        .bearer_auth(KEY)
+        .header("X-Hermes-Session-Id", &session_id)
+        .json(&json!({
+            "messages":[{"role":"user","content":"Fail stream"}],
+            "stream":true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(failed_stream.status(), reqwest::StatusCode::OK);
+    let failed_body = failed_stream.text().await.unwrap();
+    let failed_data = failed_body
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .collect::<Vec<_>>();
+    assert_eq!(failed_data.last(), Some(&"[DONE]"));
+    let failed_chunks = failed_data[..failed_data.len() - 1]
+        .iter()
+        .map(|data| serde_json::from_str::<Value>(data).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        failed_chunks[1]["choices"][0]["delta"]["content"],
+        "Partial "
+    );
+    assert_eq!(
+        failed_chunks.last().unwrap()["choices"][0]["finish_reason"],
+        "error"
+    );
+    let recovered = client
+        .post(&url)
+        .bearer_auth(KEY)
+        .header("X-Hermes-Session-Id", &session_id)
+        .json(&json!({"messages":[{"role":"user","content":"After error"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(recovered.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        recovered.json::<Value>().await.unwrap()["choices"][0]["message"]["content"],
+        "Recovered"
+    );
     provider_task.await.unwrap();
     let database = rusqlite::Connection::open(profile.join("sessions.sqlite3")).unwrap();
     let messages = database
@@ -415,11 +559,16 @@ async fn gateway_chat_completions_uses_profile_provider_and_commits_session() {
         .iter()
         .map(|value| serde_json::from_str(value).unwrap())
         .collect();
-    assert_eq!(messages.len(), 4);
+    assert_eq!(messages.len(), 9);
     assert_eq!(messages[0]["content"], "Say hello");
     assert_eq!(messages[1]["content"], "Hello from provider");
     assert_eq!(messages[2]["content"], "Follow up");
     assert_eq!(messages[3]["content"], "Follow-up answer");
+    assert_eq!(messages[4]["content"], "Stream me");
+    assert_eq!(messages[5]["content"], "Stream answer");
+    assert_eq!(messages[6]["content"], "Fail stream");
+    assert_eq!(messages[7]["content"], "After error");
+    assert_eq!(messages[8]["content"], "Recovered");
 }
 
 #[test]
