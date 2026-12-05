@@ -33,7 +33,28 @@ pub struct SessionMetadata {
     pub parent_session_id: Option<SessionId>,
     pub started_at: Option<f64>,
     pub ended_at: Option<f64>,
+    pub title: Option<String>,
+    pub model: Option<String>,
+    pub end_reason: Option<String>,
+    pub input_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+    pub cache_read_tokens: Option<i64>,
+    pub cache_write_tokens: Option<i64>,
+    pub reasoning_tokens: Option<i64>,
 }
+
+/// Columns added to `session_metadata` after the lineage slice: (name, SQL type).
+const EXTRA_METADATA_COLUMNS: [(&str, &str); 9] = [
+    ("source", "TEXT"),
+    ("title", "TEXT"),
+    ("model", "TEXT"),
+    ("end_reason", "TEXT"),
+    ("input_tokens", "INTEGER"),
+    ("output_tokens", "INTEGER"),
+    ("cache_read_tokens", "INTEGER"),
+    ("cache_write_tokens", "INTEGER"),
+    ("reasoning_tokens", "INTEGER"),
+];
 
 /// Read the pinned Python Hermes SQLite session format without opening it for writes.
 /// Accept ordered text messages and fully completed adjacent tool-call batches.
@@ -133,29 +154,30 @@ fn read_python_sessions_with_metadata(
             io::Error::other("unsupported Python snapshot schema: sessions.id is missing").into(),
         );
     }
-    let parent_session_id = if session_columns.contains("parent_session_id") {
-        "parent_session_id"
-    } else {
-        "NULL"
+    let select = |name: &str| {
+        if session_columns.contains(name) {
+            name.to_owned()
+        } else {
+            "NULL".to_owned()
+        }
     };
-    let started_at = if session_columns.contains("started_at") {
-        "started_at"
-    } else {
-        "NULL"
-    };
-    let ended_at = if session_columns.contains("ended_at") {
-        "ended_at"
-    } else {
-        "NULL"
-    };
-    let source = if session_columns.contains("source") {
-        "source"
-    } else {
-        "NULL"
-    };
-    let session_sql = format!(
-        "SELECT {source}, {parent_session_id}, {started_at}, {ended_at} FROM sessions WHERE id = ?1"
-    );
+    let selected_columns = [
+        "source",
+        "parent_session_id",
+        "started_at",
+        "ended_at",
+        "title",
+        "model",
+        "end_reason",
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "cache_write_tokens",
+        "reasoning_tokens",
+    ]
+    .map(select)
+    .join(", ");
+    let session_sql = format!("SELECT {selected_columns} FROM sessions WHERE id = ?1");
     let mut session_rows = transaction.prepare(&session_sql)?;
     let mut selected = Vec::with_capacity(ids.len());
     for id in ids {
@@ -166,10 +188,27 @@ fn read_python_sessions_with_metadata(
                     row.get::<_, Option<String>>(1)?,
                     row.get::<_, Option<f64>>(2)?,
                     row.get::<_, Option<f64>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    [7, 8, 9, 10, 11]
+                        .map(|index| row.get::<_, Option<i64>>(index))
+                        .into_iter()
+                        .collect::<Result<Vec<_>, _>>()?,
                 ))
             })
             .optional()?;
-        let Some((source, parent_session_id, started_at, ended_at)) = raw else {
+        let Some((
+            source,
+            parent_session_id,
+            started_at,
+            ended_at,
+            title,
+            model,
+            end_reason,
+            tokens,
+        )) = raw
+        else {
             return Err(
                 io::Error::new(io::ErrorKind::NotFound, "Python session was not found").into(),
             );
@@ -187,6 +226,14 @@ fn read_python_sessions_with_metadata(
                 parent_session_id,
                 started_at,
                 ended_at,
+                title,
+                model,
+                end_reason,
+                input_tokens: tokens[0],
+                output_tokens: tokens[1],
+                cache_read_tokens: tokens[2],
+                cache_write_tokens: tokens[3],
+                reasoning_tokens: tokens[4],
             },
         ));
     }
@@ -435,8 +482,10 @@ fn import_python_sessions_impl(
     }
     {
         let mut insert_metadata = transaction.prepare(
-            "INSERT INTO session_metadata(session_id, source, parent_session_id, started_at, ended_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO session_metadata(session_id, source, parent_session_id, started_at, ended_at, \
+             title, model, end_reason, input_tokens, output_tokens, cache_read_tokens, \
+             cache_write_tokens, reasoning_tokens) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         )?;
         for (id, metadata, _) in &sessions {
             insert_metadata.execute(params![
@@ -445,6 +494,14 @@ fn import_python_sessions_impl(
                 metadata.parent_session_id.as_ref().map(SessionId::as_str),
                 metadata.started_at,
                 metadata.ended_at,
+                metadata.title.as_deref(),
+                metadata.model.as_deref(),
+                metadata.end_reason.as_deref(),
+                metadata.input_tokens,
+                metadata.output_tokens,
+                metadata.cache_read_tokens,
+                metadata.cache_write_tokens,
+                metadata.reasoning_tokens,
             ])?;
         }
     }
@@ -700,13 +757,18 @@ CREATE TABLE IF NOT EXISTS session_metadata (
 
 fn initialize_session_schema(transaction: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
     transaction.execute_batch(SESSION_SCHEMA)?;
-    let has_source: bool = transaction.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('session_metadata') WHERE name = 'source')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !has_source {
-        transaction.execute("ALTER TABLE session_metadata ADD COLUMN source TEXT", [])?;
+    for (name, sql_type) in EXTRA_METADATA_COLUMNS {
+        let present: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('session_metadata') WHERE name = ?1)",
+            [name],
+            |row| row.get(0),
+        )?;
+        if !present {
+            transaction.execute(
+                &format!("ALTER TABLE session_metadata ADD COLUMN {name} {sql_type}"),
+                [],
+            )?;
+        }
     }
     Ok(())
 }

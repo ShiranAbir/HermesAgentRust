@@ -594,3 +594,78 @@ fn failed_batch_insert_rolls_back_every_selected_session() {
         assert_eq!(count, 0);
     }
 }
+
+#[test]
+fn import_preserves_title_model_end_reason_and_token_counters() {
+    let temp = TempDir::new().unwrap();
+    let source = temp.path().join("python-snapshot.sqlite3");
+    create_snapshot(&source, &[(12, "user", Some("message"))]);
+    let connection = Connection::open(&source).unwrap();
+    connection
+        .execute_batch(
+            "ALTER TABLE sessions ADD COLUMN title TEXT;
+             ALTER TABLE sessions ADD COLUMN model TEXT;
+             ALTER TABLE sessions ADD COLUMN end_reason TEXT;
+             ALTER TABLE sessions ADD COLUMN input_tokens INTEGER DEFAULT 0;
+             ALTER TABLE sessions ADD COLUMN output_tokens INTEGER DEFAULT 0;
+             ALTER TABLE sessions ADD COLUMN cache_read_tokens INTEGER DEFAULT 0;
+             ALTER TABLE sessions ADD COLUMN cache_write_tokens INTEGER DEFAULT 0;
+             ALTER TABLE sessions ADD COLUMN reasoning_tokens INTEGER DEFAULT 0;
+             UPDATE sessions SET title = 'Título δ', model = 'm-1', end_reason = 'done',
+                 input_tokens = 11, output_tokens = 22, cache_read_tokens = 33,
+                 cache_write_tokens = 44, reasoning_tokens = 55;",
+        )
+        .unwrap();
+    drop(connection);
+    let id = SessionId::from_str("20260103_040506_ab12cd").unwrap();
+    let root = temp.path().join("rust-profile");
+    import_python_session(&source, &root, &id).unwrap();
+    let connection = Connection::open(root.join("sessions.sqlite3")).unwrap();
+    let row: (String, String, String, Vec<i64>) = connection
+        .query_row(
+            "SELECT title, model, end_reason, input_tokens, output_tokens, cache_read_tokens, \
+             cache_write_tokens, reasoning_tokens FROM session_metadata WHERE session_id = ?1",
+            [id.as_str()],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    (3..8).map(|i| row.get(i)).collect::<Result<_, _>>()?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        row,
+        (
+            "Título δ".into(),
+            "m-1".into(),
+            "done".into(),
+            vec![11, 22, 33, 44, 55]
+        )
+    );
+}
+
+#[test]
+fn legacy_destination_table_gains_new_metadata_columns() {
+    let temp = TempDir::new().unwrap();
+    let source = temp.path().join("python-snapshot.sqlite3");
+    create_snapshot(&source, &[(12, "user", Some("message"))]);
+    let root = temp.path().join("rust-profile");
+    std::fs::create_dir_all(&root).unwrap();
+    Connection::open(root.join("sessions.sqlite3"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE session_metadata (session_id TEXT PRIMARY KEY NOT NULL, source TEXT, \
+             parent_session_id TEXT, started_at REAL, ended_at REAL);",
+        )
+        .unwrap();
+    let id = SessionId::from_str("20260103_040506_ab12cd").unwrap();
+    import_python_session(&source, &root, &id).unwrap();
+    let connection = Connection::open(root.join("sessions.sqlite3")).unwrap();
+    let title: Option<String> = connection
+        .query_row("SELECT title FROM session_metadata", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(title, None);
+}
