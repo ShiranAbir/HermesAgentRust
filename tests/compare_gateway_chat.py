@@ -46,7 +46,7 @@ def select_route(self, body, **kwargs):
 async def run_agent(self, **kwargs):
     return ({"final_response": "Hello from provider", "completed": True,
              "session_id": kwargs["session_id"]},
-            {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0})
+            {"input_tokens": 15, "output_tokens": 5, "total_tokens": 20})
 
 async def run_idempotent(self, request, body, compute, **kwargs):
     return await compute(), None
@@ -60,7 +60,7 @@ def synthetic_stream(self, stream_q, on_done=None, **kwargs):
         stream_q.put_nowait("answer")
         return ({"final_response": "Stream answer", "completed": True,
                  "session_id": kwargs["session_id"]},
-                {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0})
+                    {"input_tokens": 15, "output_tokens": 5, "total_tokens": 20})
     task = asyncio.create_task(produce())
     def done(future):
         if on_done is not None:
@@ -119,13 +119,19 @@ class ProviderHandler(BaseHTTPRequestHandler):
                 {"choices": [{"index": 0, "delta": {"content": "Stream "}, "finish_reason": None}]},
                 {"choices": [{"index": 0, "delta": {"content": "answer"}, "finish_reason": None}]},
                 {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+                {"choices": [], "usage": {"prompt_tokens": 15, "completion_tokens": 5,
+                                             "total_tokens": 20,
+                                             "prompt_tokens_details": {"cached_tokens": 3}}},
             ]
             payload = ("".join(f"data: {json.dumps(frame)}\n\n" for frame in frames)
                        + "data: [DONE]\n\n").encode()
             content_type = "text/event-stream"
         else:
             payload = json.dumps({"choices": [{"message": {"role": "assistant", "content": ANSWER},
-                                              "finish_reason": "stop"}]}).encode()
+                                              "finish_reason": "stop"}],
+                                  "usage": {"prompt_tokens": 15, "completion_tokens": 5,
+                                            "total_tokens": 20,
+                                            "prompt_tokens_details": {"cached_tokens": 3}}}).encode()
             content_type = "application/json"
         self.send_response(200)
         self.send_header("Content-Type", content_type)
@@ -168,6 +174,7 @@ def normalize(result):
         "object": body["object"], "model": body["model"],
         "choice": {"index": choice["index"], "message": choice["message"],
                    "finish_reason": choice["finish_reason"]},
+        "usage": body["usage"],
     }
 
 
@@ -237,6 +244,9 @@ def compare(upstream, binary, root):
         check_equal("unauthorized chat completion", actual["unauthorized"][:2], expected["unauthorized"])
         check_equal("compatible chat completion response", normalize(actual["authorized"][:2]),
                     normalize(expected["authorized"]))
+        check_equal("buffered usage follows pinned normalized token payload",
+                    actual["authorized"][1]["usage"],
+                    {"prompt_tokens": 15, "completion_tokens": 5, "total_tokens": 20})
         check_equal("session header is returned and echoed on continuation",
                     (actual["authorized"][2] == actual["continued"][2],
                      expected["continued"][2] == "python-session-id"), (True, True))
@@ -244,6 +254,9 @@ def compare(upstream, binary, root):
                     normalize(expected["continued"]))
         check_equal("streamed text-only chunks match pinned handler",
                     normalize_stream(actual["streamed"]), normalize_stream(expected["streamed"]))
+        check_equal("stream usage follows pinned normalized token payload",
+                    json.loads(actual["streamed"][1][-2])["usage"],
+                    {"prompt_tokens": 15, "completion_tokens": 5, "total_tokens": 20})
         check_equal("streaming session header is returned and echoed",
                     (actual["streamed"][2] == actual["authorized"][2],
                      expected["streamed"][2] == "python-session-id"), (True, True))
