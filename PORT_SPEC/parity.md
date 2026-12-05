@@ -1338,3 +1338,11 @@ and grace permit it, or advances a positive interval in elapsed time and
 returns the result in the profile timezone. Checked arithmetic refuses
 unrepresentable instants. Pinned fixtures cover grace and DST boundaries.
 Store updates, scheduling, and naive timestamp recovery remain open.
+
+## Configured MCP server inventory
+
+The read-only `hermes mcp list` command reports server names, transport kind,
+filter counts, and enabled status from the selected profile. The pinned
+comparison covers explicit empty include filters and legacy disabled settings.
+URLs, commands, headers, and environment values stay out of the output.
+Connection, discovery, subprocess, and tool invocation paths remain open.
