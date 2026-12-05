@@ -24,6 +24,14 @@ pub struct Messages {
 }
 
 impl Messages {
+    pub(super) fn billing_route(&self) -> hermes_runtime::pricing::BillingRoute {
+        hermes_runtime::pricing::BillingRoute {
+            provider: String::new(),
+            model: self.model.clone(),
+            base_url: self.endpoint.as_str().to_owned(),
+        }
+    }
+
     pub fn with_system_prompt(
         base_url: &str,
         model: String,

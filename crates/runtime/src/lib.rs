@@ -4,6 +4,7 @@ pub mod approval;
 pub mod compaction;
 pub mod cron_expression;
 pub mod cron_planning;
+pub mod pricing;
 
 use std::collections::HashSet;
 use std::error::Error;
@@ -35,6 +36,11 @@ pub trait Model: Send {
     async fn summarize(&mut self, _messages: &[serde_json::Value]) -> Result<String, AdapterError> {
         Err("this model cannot summarize for context compaction".into())
     }
+
+    /// The route used to price this model's calls. Models without one record counters only.
+    fn billing_route(&self) -> Option<pricing::BillingRoute> {
+        None
+    }
 }
 
 /// Collects live text deltas while forwarding them to the turn renderer.
@@ -43,6 +49,8 @@ pub struct TextOutput<'a> {
     response: String,
     /// Provider-reported prompt size of this response (input plus cache tokens).
     prompt_tokens: Option<u64>,
+    /// Counters reported for this response, summed if an adapter reports more than once.
+    usage: Option<TokenUsage>,
 }
 
 impl TextOutput<'_> {
@@ -62,6 +70,24 @@ impl TextOutput<'_> {
                 .saturating_add(usage.cache_read_tokens)
                 .saturating_add(usage.cache_write_tokens),
         );
+        self.usage = Some(self.usage.map_or(usage, |total| {
+            TokenUsage {
+                input_tokens: total.input_tokens.saturating_add(usage.input_tokens),
+                output_tokens: total.output_tokens.saturating_add(usage.output_tokens),
+                cache_read_tokens: total
+                    .cache_read_tokens
+                    .saturating_add(usage.cache_read_tokens),
+                cache_write_tokens: total
+                    .cache_write_tokens
+                    .saturating_add(usage.cache_write_tokens),
+                reasoning_tokens: total
+                    .reasoning_tokens
+                    .saturating_add(usage.reasoning_tokens),
+                cache_write_1h_tokens: total
+                    .cache_write_1h_tokens
+                    .saturating_add(usage.cache_write_1h_tokens),
+            }
+        }));
         emit(self.events, TurnEvent::Usage { counts: usage }).await
     }
 }
@@ -140,6 +166,11 @@ pub trait Session: Send + Sync {
         &mut self,
         _guard: &compaction::CompactionGuard,
     ) -> Result<(), AdapterError> {
+        Ok(())
+    }
+    /// Add one model call's token counters and estimated cost to the session totals.
+    /// Accounting is best effort: a failure never fails the turn.
+    async fn record_usage(&mut self, _usage: &pricing::UsageRecord) -> Result<(), AdapterError> {
         Ok(())
     }
     async fn started_tool(&self) -> Result<Option<String>, AdapterError>;
@@ -414,6 +445,7 @@ pub async fn run_turn(
                 events: &events,
                 response: String::new(),
                 prompt_tokens: None,
+                usage: None,
             };
             let reply = model
                 .reply(&transcript, &mut output)
@@ -432,6 +464,7 @@ pub async fn run_turn(
                     Ok((
                         ModelStep::Text(output.response, reasoning),
                         output.prompt_tokens,
+                        output.usage,
                     ))
                 }
                 ModelReply::ToolCalls {
@@ -443,6 +476,7 @@ pub async fn run_turn(
                         output.push(content).await?;
                     }
                     let prompt_tokens = output.prompt_tokens;
+                    let usage = output.usage;
                     Ok((
                         ModelStep::Tools {
                             calls,
@@ -451,16 +485,22 @@ pub async fn run_turn(
                             reasoning,
                         },
                         prompt_tokens,
+                        usage,
                     ))
                 }
             }
         };
-        let (outcome, prompt_tokens) = tokio::select! {
+        let (outcome, prompt_tokens, usage) = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(TurnError::Cancelled),
             () = &mut deadline => return Err(TurnError::Deadline),
             result = step => result?,
         };
+        if let Some(usage) = usage {
+            let record = pricing::usage_record(model.billing_route().as_ref(), usage);
+            // Durable accounting must not fail an otherwise complete model call.
+            let _ = session.record_usage(&record).await;
+        }
         // The provider's real prompt size judges whether the last compaction was effective.
         if let (Some(policy), Some(prompt_tokens)) = (&limits.compaction, prompt_tokens) {
             guard.apply_real_prompt(prompt_tokens, policy.threshold_tokens());

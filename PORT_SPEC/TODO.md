@@ -137,7 +137,11 @@ Track the port against Nous Research Hermes Agent at
   - [x] Emit normalized token usage for completed buffered provider replies.
   - [x] Emit normalized token usage for successful provider streams.
   - [x] Include normalized cache-read and cache-write counters in usage events.
-  - [ ] Report cache tiers, pricing, and durable usage accounting.
+  - [x] Report the 1-hour cache tier and reasoning tokens, price each call from a
+    bundled official-docs subset, and accumulate durable per-session usage.
+  - [ ] Port the remaining pricing routes (live catalogs, Bedrock, Fireworks,
+    MiniMax, fast and served service tiers), `session_model_usage`, and gateway
+    durable accounting.
 - [ ] **Agent behavior.** Port prompts, context assembly and compaction, memory,
   budgets, delegation, and recovery. Compare replay, ordering, and persisted
   results at public entry points.

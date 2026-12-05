@@ -29,6 +29,14 @@ pub struct Responses {
 }
 
 impl Responses {
+    pub(super) fn billing_route(&self) -> hermes_runtime::pricing::BillingRoute {
+        hermes_runtime::pricing::BillingRoute {
+            provider: String::new(),
+            model: self.model.clone(),
+            base_url: self.endpoint.as_str().to_owned(),
+        }
+    }
+
     /// Apply the profile's `agent.reasoning_effort`.
     pub fn with_reasoning(mut self, reasoning: Option<ReasoningConfig>) -> Self {
         self.reasoning = reasoning;

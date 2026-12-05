@@ -16,6 +16,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use hermes_contracts::{Message, SessionId};
 use hermes_runtime::compaction::{Compaction, CompactionGuard};
+use hermes_runtime::pricing::UsageRecord;
 use hermes_runtime::{AdapterError, Session};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
@@ -76,7 +77,7 @@ type ImportedSession = (
 );
 
 /// Columns added to `session_metadata` after the lineage slice: (name, SQL type).
-const EXTRA_METADATA_COLUMNS: [(&str, &str); 9] = [
+const EXTRA_METADATA_COLUMNS: [(&str, &str); 18] = [
     ("source", "TEXT"),
     ("title", "TEXT"),
     ("model", "TEXT"),
@@ -86,6 +87,15 @@ const EXTRA_METADATA_COLUMNS: [(&str, &str); 9] = [
     ("cache_read_tokens", "INTEGER"),
     ("cache_write_tokens", "INTEGER"),
     ("reasoning_tokens", "INTEGER"),
+    ("estimated_cost_usd", "REAL"),
+    ("actual_cost_usd", "REAL"),
+    ("cost_status", "TEXT"),
+    ("cost_source", "TEXT"),
+    ("pricing_version", "TEXT"),
+    ("billing_provider", "TEXT"),
+    ("billing_base_url", "TEXT"),
+    ("billing_mode", "TEXT"),
+    ("api_call_count", "INTEGER"),
 ];
 
 /// Read the pinned Python Hermes SQLite session format without opening it for writes.
@@ -1152,6 +1162,23 @@ impl Session for SqliteSession {
         .await?
     }
 
+    async fn record_usage(&mut self, record: &UsageRecord) -> Result<(), AdapterError> {
+        let path = self.db_path.clone();
+        let id = self.id.to_string();
+        let record = record.clone();
+        let lock = Arc::clone(&self.lock);
+        tokio::task::spawn_blocking(move || {
+            let _lock = lock;
+            let mut connection = connect(&path)?;
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            apply_usage_delta(&transaction, &id, &record)?;
+            transaction.commit()?;
+            Ok(())
+        })
+        .await?
+    }
+
     async fn started_tool(&self) -> Result<Option<String>, AdapterError> {
         let path = self.db_path.clone();
         let id = self.id.to_string();
@@ -1193,7 +1220,142 @@ impl Session for SqliteSession {
     }
 }
 
+fn count(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+/// Port of upstream's incremental `update_token_counts` for the main loop: counters and
+/// cost add to the stored totals, and the route columns fill only while empty. The first
+/// accounted call of a session (no recorded API calls) replaces the requested route.
+fn apply_usage_delta(
+    transaction: &rusqlite::Transaction<'_>,
+    id: &str,
+    record: &UsageRecord,
+) -> rusqlite::Result<()> {
+    transaction.execute(
+        "INSERT INTO session_metadata(session_id) VALUES (?1) ON CONFLICT(session_id) DO NOTHING",
+        [id],
+    )?;
+    let (existing_model, existing_provider, calls): (Option<String>, Option<String>, Option<i64>) =
+        transaction.query_row(
+            "SELECT model, billing_provider, api_call_count FROM session_metadata \
+             WHERE session_id = ?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+    if calls.unwrap_or(0) == 0
+        && record.model.is_some()
+        && record.billing_provider.is_some()
+        && (existing_model != record.model || existing_provider != record.billing_provider)
+    {
+        transaction.execute(
+            "UPDATE session_metadata SET model = ?2, billing_provider = ?3, \
+             billing_base_url = ?4, billing_mode = ?5 WHERE session_id = ?1",
+            params![
+                id,
+                record.model,
+                record.billing_provider,
+                record.billing_base_url,
+                record.billing_mode
+            ],
+        )?;
+    }
+    let usage = &record.usage;
+    transaction.execute(
+        "UPDATE session_metadata SET \
+            input_tokens = COALESCE(input_tokens, 0) + ?2, \
+            output_tokens = COALESCE(output_tokens, 0) + ?3, \
+            cache_read_tokens = COALESCE(cache_read_tokens, 0) + ?4, \
+            cache_write_tokens = COALESCE(cache_write_tokens, 0) + ?5, \
+            reasoning_tokens = COALESCE(reasoning_tokens, 0) + ?6, \
+            estimated_cost_usd = COALESCE(estimated_cost_usd, 0) + COALESCE(?7, 0), \
+            cost_status = COALESCE(?8, cost_status), \
+            cost_source = COALESCE(?9, cost_source), \
+            pricing_version = COALESCE(?10, pricing_version), \
+            billing_provider = COALESCE(billing_provider, ?11), \
+            billing_base_url = COALESCE(billing_base_url, ?12), \
+            billing_mode = COALESCE(billing_mode, ?13), \
+            model = COALESCE(model, ?14), \
+            api_call_count = COALESCE(api_call_count, 0) + 1 \
+         WHERE session_id = ?1",
+        params![
+            id,
+            count(usage.input_tokens),
+            count(usage.output_tokens),
+            count(usage.cache_read_tokens),
+            count(usage.cache_write_tokens),
+            count(usage.reasoning_tokens),
+            record.estimated_cost_usd,
+            record.cost_status,
+            record.cost_source,
+            record.pricing_version,
+            record.billing_provider,
+            record.billing_base_url,
+            record.billing_mode,
+            record.model,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Durable per-session usage counters as stored in `session_metadata`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SessionUsageTotals {
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub reasoning_tokens: i64,
+    pub estimated_cost_usd: f64,
+    pub cost_status: Option<String>,
+    pub cost_source: Option<String>,
+    pub pricing_version: Option<String>,
+    pub billing_provider: Option<String>,
+    pub billing_mode: Option<String>,
+    pub model: Option<String>,
+    pub api_call_count: i64,
+}
+
 impl SqliteSession {
+    /// The accumulated usage counters of this session; zero when nothing was recorded.
+    pub async fn usage_totals(&self) -> Result<SessionUsageTotals, AdapterError> {
+        let path = self.db_path.clone();
+        let id = self.id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let connection = connect(&path)?;
+            let totals = connection
+                .query_row(
+                    "SELECT COALESCE(input_tokens, 0), COALESCE(output_tokens, 0), \
+                     COALESCE(cache_read_tokens, 0), COALESCE(cache_write_tokens, 0), \
+                     COALESCE(reasoning_tokens, 0), COALESCE(estimated_cost_usd, 0), \
+                     cost_status, cost_source, pricing_version, billing_provider, \
+                     billing_mode, model, COALESCE(api_call_count, 0) \
+                     FROM session_metadata WHERE session_id = ?1",
+                    [id],
+                    |row| {
+                        Ok(SessionUsageTotals {
+                            input_tokens: row.get(0)?,
+                            output_tokens: row.get(1)?,
+                            cache_read_tokens: row.get(2)?,
+                            cache_write_tokens: row.get(3)?,
+                            reasoning_tokens: row.get(4)?,
+                            estimated_cost_usd: row.get(5)?,
+                            cost_status: row.get(6)?,
+                            cost_source: row.get(7)?,
+                            pricing_version: row.get(8)?,
+                            billing_provider: row.get(9)?,
+                            billing_mode: row.get(10)?,
+                            model: row.get(11)?,
+                            api_call_count: row.get(12)?,
+                        })
+                    },
+                )
+                .optional()?;
+            Ok(totals.unwrap_or_default())
+        })
+        .await?
+    }
+
     async fn write_messages(
         &self,
         messages: &[Message],

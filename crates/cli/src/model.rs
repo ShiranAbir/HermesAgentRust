@@ -41,6 +41,14 @@ pub struct Completions {
 }
 
 impl Completions {
+    fn billing_route(&self) -> hermes_runtime::pricing::BillingRoute {
+        hermes_runtime::pricing::BillingRoute {
+            provider: String::new(),
+            model: self.model.clone(),
+            base_url: self.endpoint.as_str().to_owned(),
+        }
+    }
+
     pub fn with_system_prompt(
         base_url: &str,
         model: String,
@@ -325,12 +333,27 @@ pub(super) async fn report_normalized_usage(
             raw_input.saturating_sub(cache_read_tokens.saturating_add(cache_write_tokens))
         }
     };
+    // Hidden reasoning is already inside `output_tokens`; Python reads all three wire shapes.
+    let reasoning_tokens = first_nonzero(
+        usage,
+        &[
+            &["output_tokens_details", "reasoning_tokens"],
+            &["completion_tokens_details", "reasoning_tokens"],
+            &["output_tokens_details", "thinking_tokens"],
+        ],
+    );
+    // Anthropic (and Kimi's Messages wire) names the 1-hour cache write tier.
+    let cache_write_1h_tokens =
+        first_nonzero(usage, &[&["cache_creation", "ephemeral_1h_input_tokens"]])
+            .min(cache_write_tokens);
     output
         .report_usage(TokenUsage {
             input_tokens,
             output_tokens,
             cache_read_tokens,
             cache_write_tokens,
+            reasoning_tokens,
+            cache_write_1h_tokens,
         })
         .await
         .map_err(io::Error::other)?;
@@ -437,6 +460,15 @@ impl Model for ChatModel {
             Self::Completions(model) => model.summarize(messages).await,
             Self::Messages(model) => model.summarize(messages).await,
             Self::Responses(model) => model.summarize(messages).await,
+        }
+    }
+
+    fn billing_route(&self) -> Option<hermes_runtime::pricing::BillingRoute> {
+        match self {
+            Self::Fixture(_) => None,
+            Self::Completions(model) => Some(model.billing_route()),
+            Self::Messages(model) => Some(model.billing_route()),
+            Self::Responses(model) => Some(model.billing_route()),
         }
     }
 }
