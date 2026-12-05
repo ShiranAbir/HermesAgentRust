@@ -738,8 +738,11 @@ Buffered and streamed Chat Completions CLI turns load a bounded UTF-8
 message. The persona stays out of the stored transcript. Linked files and
 distribution profiles with a persona are refused. Pinned wire comparisons
 cover named-profile selection, streamed and buffered turns, and a missing
-persona. Distribution ownership rules, other providers, gateway, contextual
-truncation, legacy roster handling, and injection scanning remain open.
+persona. Anthropic Messages sends the persona in the top-level `system`
+field, while Responses uses `instructions`. Pinned comparisons cover
+buffered and streamed requests, tool replay, and no-persona cases. Distribution
+ownership rules, gateway, contextual truncation, legacy roster handling, and
+injection scanning remain open.
 
 ## Profile-local skill discovery
 

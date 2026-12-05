@@ -313,9 +313,9 @@ async fn main() -> Result<()> {
                     let api_mode =
                         ApiMode::resolve(api_mode, config.api_mode.as_deref(), &base_url)?;
                     let definitions = tools.definitions()?;
+                    let system_prompt = profiles::read_soul(&root)?;
                     match api_mode {
                         ApiMode::ChatCompletions => {
-                            let system_prompt = profiles::read_soul(&root)?;
                             ChatModel::Completions(Completions::with_system_prompt(
                                 &base_url,
                                 model,
@@ -324,18 +324,24 @@ async fn main() -> Result<()> {
                                 system_prompt,
                             )?)
                         }
-                        ApiMode::AnthropicMessages => ChatModel::Messages(Messages::new(
-                            &base_url,
-                            model,
-                            stream,
-                            definitions,
-                        )?),
-                        ApiMode::CodexResponses => ChatModel::Responses(Responses::new(
-                            &base_url,
-                            model,
-                            stream,
-                            definitions,
-                        )?),
+                        ApiMode::AnthropicMessages => {
+                            ChatModel::Messages(Messages::with_system_prompt(
+                                &base_url,
+                                model,
+                                stream,
+                                definitions,
+                                system_prompt,
+                            )?)
+                        }
+                        ApiMode::CodexResponses => {
+                            ChatModel::Responses(Responses::with_system_prompt(
+                                &base_url,
+                                model,
+                                stream,
+                                definitions,
+                                system_prompt,
+                            )?)
+                        }
                     }
                 }
             };

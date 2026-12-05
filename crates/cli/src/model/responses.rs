@@ -17,10 +17,21 @@ pub struct Responses {
     key: Option<String>,
     tools: Vec<Value>,
     stream: bool,
+    system_prompt: Option<String>,
 }
 
 impl Responses {
     pub fn new(base_url: &str, model: String, stream: bool, tools: Vec<Value>) -> Result<Self> {
+        Self::with_system_prompt(base_url, model, stream, tools, None)
+    }
+
+    pub fn with_system_prompt(
+        base_url: &str,
+        model: String,
+        stream: bool,
+        tools: Vec<Value>,
+        system_prompt: Option<String>,
+    ) -> Result<Self> {
         let (client, mut endpoint) = model_endpoint(base_url)?;
         ensure!(!model.trim().is_empty(), "model name is empty");
         endpoint
@@ -58,6 +69,7 @@ impl Responses {
             key,
             tools,
             stream,
+            system_prompt,
         })
     }
 
@@ -69,6 +81,9 @@ impl Responses {
         let tools_enabled = !self.tools.is_empty();
         let input = responses_input(history, tools_enabled)?;
         let mut body = json!({"model": self.model, "input": input, "store": false});
+        if let Some(prompt) = &self.system_prompt {
+            body["instructions"] = json!(prompt);
+        }
         if self.stream {
             body["stream"] = json!(true);
         }
