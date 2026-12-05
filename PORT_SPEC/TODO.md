@@ -59,9 +59,11 @@ Track the port against Nous Research Hermes Agent at
       - [x] Wire the gateway approval transport: streamed chat turns emit
         `approval.request` and take answers at `POST /v1/runs/{id}/approval`;
         buffered turns resolve from `approvals.unattended_mode`.
-      - [ ] Port the rest of `/v1/runs` (create, status, events, stop, steer,
-        clarify, `approval.responded`), `resolve_all`, and approvals on the
-        Responses and session-chat surfaces.
+      - [x] Port `/v1/runs` create, status, events (SSE with replay) and stop,
+        including `approval.responded`.
+      - [ ] Port the rest of `/v1/runs` (steer, clarify, resolve-unknown, durable
+        run store and idempotency, concurrency cap), `resolve_all`, and
+        approvals on the Responses and session-chat surfaces.
     - [ ] Decide whether ordinary workspace writes should stay fail-closed.
       Upstream gates only `~/.ssh/config` and shell startup files, which Rust
       already hard-denies by path.

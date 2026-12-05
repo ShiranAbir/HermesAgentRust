@@ -892,23 +892,61 @@ gate ordinary file writes, so Rust is stricter: its prompt covers workspace
 patch) as the session and permanent grant identity. The prompt shows only the
 path, never file content. Rust words its own refusals and 401 body.
 
-Only the answer route of `/v1/runs` is ported: `GET /v1/runs/{id}`, `/events`,
-`/stop`, `/steer`, `POST /v1/runs` and run clarification, and the
-`approval.responded` run event, stay open, as do `resolve_all` (one call
-prompts at a time), room grants, Responses and session-chat approval surfaces,
-and smart-denied, MCP and vault prompts.
+### `/v1/runs` lifecycle
+
+`POST /v1/runs`, `GET /v1/runs/{id}`, `GET /v1/runs/{id}/events` and
+`POST /v1/runs/{id}/stop` follow `gateway/platforms/api_server_runs.py`
+(`_handle_runs`, `_handle_get_run`, `_handle_run_events`, `_handle_stop_run`)
+with the same bearer auth and a run owned by the key and profile scope that
+started it (404 `run_not_found` otherwise). Create answers 202
+`{"run_id": "run_<hex>", "status": "started", "replayed": false}` and runs the
+turn in the background. It validates the `X-Hermes-Session-Key` header, JSON
+body (400 `Invalid JSON`), `Idempotency-Key` (1-255 visible ASCII, 400
+`invalid_idempotency_key`), `input` (string or message list; 400 `Missing
+'input' field` / `No user message found in input`), `author` (400
+`invalid_author`), `conversation_history` and `instructions`. A repeated key
+with the same body replays the run (202, `replayed: true`,
+`Idempotency-Replayed: true`); a different body is 409
+`idempotency_key_conflict`. Session is the body `session_id` (resumed if
+stored, created if not) or the run ID.
+
+Status is a `hermes.run` record (`run_id`, `status`, `created_at`,
+`updated_at`, `session_id`, `model`, `last_event`, then `output`, `usage`,
+`completed`, `partial`, `interrupted` or `error` once settled). Statuses are
+`queued`, `running`, `waiting_for_approval` (with the `approval` event),
+`stopping`, `completed`, `failed` and `cancelled`. Events are SSE frames
+`id: <seq>` plus a JSON `data:` carrying `event`, `run_id`, `timestamp` and
+`seq`: `message.delta`, `tool.started`, `tool.completed`, `approval.request`,
+`approval.responded`, and `run.completed`, `run.failed` or `run.cancelled`,
+bracketed by `: open` and `: stream closed` comments. Resume with
+`Last-Event-ID` or `?last_seq=`; a cursor older than the 1000-event backlog
+gets `replay.truncated`. Stop returns `{"run_id", "status": "stopping"}` and
+cancels the turn (including a pending approval), or the settled record.
+
+Open gaps: runs are in memory for this process only (no durable idempotency
+store, no `interrupted` restart recovery, no `max_concurrent_runs` 429);
+`/steer`, `/clarify`, `/resolve-unknown`, `resolve_all`, room grants,
+`previous_response_id` chains, model routing and request model overrides,
+`runtime` and `turn_exit_reason` fields, `message.interim`,
+`reasoning.available` and subagent events, `tool.completed` previews and
+tool error flags (always `false`), multimodal `input` parts, and the
+Responses and session-chat approval surfaces. `conversation_history` roles
+other than `user` and `assistant` are dropped. Prepare failures and model errors
+report the generic `The configured model request failed`.
 
 `crates/cli/tests/gateway_tools.rs` covers a tool call followed by text in
 Chat Completions, Anthropic Messages and Responses (buffered), a streamed
 Chat Completions turn, approval settings, streamed prompts answered once,
 for the session, always, denied and timed out, answer authentication, validation
 and request binding, the budget and toolset selection.
+`crates/cli/tests/gateway_runs.rs` covers run create, status, event replay and
+resume, approval park and resume, stop, idempotency and validation.
 `tests/compare_gateway_chat.py` also stages a pending approval in the pinned
 `_handle_run_approval` and compares status and body of twelve answers
 (unknown run, bad JSON, bad choice, bad or other request ID, alias, ended run)
 with Rust's.
 
-Open gaps: the rest of `/v1/runs`; progress events for
+Open gaps: progress events for
 blocked or unknown tools (upstream emits running then completed for a call
 the approval layer refuses); previews for tools beyond the five implemented
 and the `display` settings; `platform_toolsets` composite and default-off

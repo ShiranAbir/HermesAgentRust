@@ -44,6 +44,7 @@ use tokio_util::sync::CancellationToken;
 mod approval;
 mod idempotency;
 mod messages;
+mod runs;
 mod tool_progress;
 
 use approval::{ApprovalRegistry, RunGuard, SsePrompt, StreamApprovals};
@@ -86,6 +87,8 @@ enum RequestedSession {
     Explicit(hermes_contracts::SessionId),
     /// Derived from the conversation fingerprint when the header is absent.
     Implicit(hermes_contracts::SessionId),
+    /// A `/v1/runs` body `session_id`: resumed when stored, created otherwise.
+    Named(hermes_contracts::SessionId),
 }
 
 /// Mirror upstream `_derive_chat_session_id`: `api-` plus the first 16 hex digits of
@@ -115,6 +118,8 @@ struct GatewayState {
     idempotency_scope: Arc<str>,
     /// Streamed turns that can be answered at `/v1/runs/{id}/approval`.
     approvals: Arc<ApprovalRegistry>,
+    /// Durable-in-memory `/v1/runs` status and event streams.
+    runs: Arc<runs::RunRegistry>,
     /// Per process, in memory, as upstream's `_idem_cache`.
     idempotency: Arc<IdempotencyCache<CompletedTurn>>,
 }
@@ -137,6 +142,7 @@ impl GatewayState {
             profile_root,
             idempotency_scope: Arc::from(idempotency_scope),
             approvals: Arc::new(ApprovalRegistry::default()),
+            runs: Arc::new(runs::RunRegistry::default()),
             idempotency: Arc::new(IdempotencyCache::new()),
         })
     }
@@ -201,6 +207,13 @@ fn router(state: GatewayState) -> Router {
             "/v1/chat/completions",
             post(chat_completions).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
         )
+        .route(
+            "/v1/runs",
+            post(runs::create).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
+        )
+        .route("/v1/runs/{run_id}", get(runs::status))
+        .route("/v1/runs/{run_id}/events", get(runs::events))
+        .route("/v1/runs/{run_id}/stop", post(runs::stop))
         .route(
             "/v1/runs/{run_id}/approval",
             post(approval::answer).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
@@ -399,6 +412,10 @@ fn session_id_header(
     if value.is_empty() {
         return Ok(None);
     }
+    validate_session_id(value).map(Some)
+}
+
+fn validate_session_id(value: &str) -> Result<hermes_contracts::SessionId, &'static str> {
     let bytes = value.as_bytes();
     let drive_prefix = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
     if value.chars().count() > 256
@@ -416,7 +433,6 @@ fn session_id_header(
     value
         .to_owned()
         .parse::<hermes_contracts::SessionId>()
-        .map(Some)
         .map_err(|_| "Invalid session ID")
 }
 
@@ -638,6 +654,22 @@ async fn prepare_gateway_turn(
                 Ok(session) => (session, true, 0),
                 Err(error) if error.as_ref().downcast_ref::<SessionNotFound>().is_some() => {
                     return Err(anyhow::Error::new(RequestedSessionNotFound));
+                }
+                Err(error) => {
+                    return Err(anyhow::Error::from_boxed(error).context("open gateway session"));
+                }
+            }
+        }
+        RequestedSession::Named(id) => {
+            match SqliteSession::open(profile_root.to_path_buf(), id.clone(), true).await {
+                Ok(session) => (session, true, 0),
+                Err(error) if error.as_ref().downcast_ref::<SessionNotFound>().is_some() => {
+                    let session = SqliteSession::open(profile_root.to_path_buf(), id, false)
+                        .await
+                        .map_err(|error| {
+                            anyhow::Error::from_boxed(error).context("open gateway session")
+                        })?;
+                    (session, false, 0)
                 }
                 Err(error) => {
                     return Err(anyhow::Error::from_boxed(error).context("open gateway session"));
