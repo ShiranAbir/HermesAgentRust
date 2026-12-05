@@ -1,0 +1,107 @@
+//! Durable, explicit claims only; this module never dispatches cron jobs.
+use std::{fs, io, path::PathBuf};
+
+use hermes_runtime::AdapterError;
+use rusqlite::{OptionalExtension, params};
+
+use crate::connect;
+
+/// A persisted claim. The opaque token fences releases by earlier owners.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CronClaim {
+    pub job_id: String,
+    pub occurrence: String,
+    pub token: String,
+}
+
+/// Profile-scoped claim storage. A claim remains until explicitly released,
+/// including across process termination; it never expires automatically.
+#[derive(Clone)]
+pub struct SqliteCronClaims {
+    db_path: PathBuf,
+}
+
+impl SqliteCronClaims {
+    pub async fn open(root: PathBuf) -> Result<Self, AdapterError> {
+        tokio::task::spawn_blocking(move || {
+            fs::create_dir_all(&root)?;
+            let db_path = root.canonicalize()?.join("sessions.sqlite3");
+            connect(&db_path)?.execute_batch(
+                "CREATE TABLE IF NOT EXISTS cron_claims (
+                    job_id TEXT PRIMARY KEY NOT NULL CHECK(length(job_id) > 0),
+                    occurrence TEXT NOT NULL CHECK(length(occurrence) > 0),
+                    token TEXT NOT NULL CHECK(length(token) > 0)
+                );",
+            )?;
+            Ok(Self { db_path })
+        })
+        .await?
+    }
+
+    /// Atomically claim a job, returning None if any occurrence is already claimed.
+    /// The caller defines and normalizes occurrence identifiers and checks eligibility.
+    pub async fn try_claim(
+        &self,
+        job_id: &str,
+        occurrence: &str,
+    ) -> Result<Option<CronClaim>, AdapterError> {
+        if job_id.is_empty() || occurrence.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "job ID and occurrence must be nonempty",
+            )
+            .into());
+        }
+        let claim = CronClaim {
+            job_id: job_id.into(),
+            occurrence: occurrence.into(),
+            token: uuid::Uuid::new_v4().to_string(),
+        };
+        let path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let inserted = connect(&path)?.execute(
+                "INSERT INTO cron_claims(job_id, occurrence, token) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(job_id) DO NOTHING",
+                params![claim.job_id, claim.occurrence, claim.token],
+            )?;
+            Ok((inserted == 1).then_some(claim))
+        })
+        .await?
+    }
+
+    /// Inspect the durable claim for recovery after a restart.
+    pub async fn get(&self, job_id: &str) -> Result<Option<CronClaim>, AdapterError> {
+        let path = self.db_path.clone();
+        let job_id = job_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            Ok(connect(&path)?
+                .query_row(
+                    "SELECT job_id, occurrence, token FROM cron_claims WHERE job_id = ?1",
+                    [job_id],
+                    |row| {
+                        Ok(CronClaim {
+                            job_id: row.get(0)?,
+                            occurrence: row.get(1)?,
+                            token: row.get(2)?,
+                        })
+                    },
+                )
+                .optional()?)
+        })
+        .await?
+    }
+
+    /// Release only the exact claim observed by the caller. Returns false when stale.
+    /// Release is not proof of completion and does not record an occurrence ledger.
+    pub async fn release(&self, claim: &CronClaim) -> Result<bool, AdapterError> {
+        let path = self.db_path.clone();
+        let claim = claim.clone();
+        tokio::task::spawn_blocking(move || {
+            Ok(connect(&path)?.execute(
+                "DELETE FROM cron_claims WHERE job_id = ?1 AND occurrence = ?2 AND token = ?3",
+                params![claim.job_id, claim.occurrence, claim.token],
+            )? == 1)
+        })
+        .await?
+    }
+}
