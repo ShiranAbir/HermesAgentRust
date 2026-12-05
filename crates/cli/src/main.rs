@@ -10,6 +10,7 @@ mod profiles;
 mod read_file;
 mod redact;
 mod search_files;
+mod skills_list;
 mod todo;
 mod tools;
 mod workspace;
@@ -116,6 +117,11 @@ enum Action {
         #[command(subcommand)]
         action: CronAction,
     },
+    /// List profile-local SKILL.md metadata without executing skills.
+    Skills {
+        #[command(subcommand)]
+        action: SkillsAction,
+    },
 }
 
 #[derive(Subcommand)]
@@ -126,6 +132,16 @@ enum CronAction {
         #[arg(long)]
         all: bool,
         /// Print stable JSON fields for scripting.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SkillsAction {
+    /// List installed skills from the selected profile's skills directory.
+    List {
+        /// Print stable JSON metadata for scripting.
         #[arg(long)]
         json: bool,
     },
@@ -491,6 +507,12 @@ async fn main() -> Result<()> {
             CronAction::List { all, json } => {
                 let root = profiles.select(cli.profile.as_deref())?;
                 cron_list::list(&root, all, json)?;
+            }
+        },
+        Action::Skills { action } => match action {
+            SkillsAction::List { json } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                skills_list::list(&root, json)?;
             }
         },
     }

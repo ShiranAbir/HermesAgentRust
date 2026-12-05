@@ -28,6 +28,7 @@ hermes-runtime.workspace = true
 hermes-sqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+saphyr = { version = "0.4.1", default-features = false }
 saphyr-parser = "0.4.1"
 sha2.workspace = true
 subtle = "2.6"
