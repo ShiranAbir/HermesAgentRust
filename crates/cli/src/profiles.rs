@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -8,6 +8,94 @@ use tempfile::NamedTempFile;
 const DEFAULT: &str = "default";
 const ACTIVE_MARKER: &str = "active_profile";
 const CONFIG_MARKER: &str = "config.yaml";
+const SOUL_MARKER: &str = "SOUL.md";
+const DISTRIBUTION_MARKER: &str = "distribution.yaml";
+const MAX_SOUL_BYTES: u64 = 64 * 1024;
+
+/// Read the selected profile's user-authored persona, if one is present.
+/// Distribution profiles are intentionally unsupported until their manifest
+/// ownership rules can be parsed with the same semantics as Python.
+pub fn read_soul(root: &Path) -> Result<Option<String>> {
+    let root = match fs::canonicalize(root) {
+        Ok(root) => root,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("resolve selected profile directory"),
+    };
+    ensure!(root.is_dir(), "selected profile is not a directory");
+
+    let path = root.join(SOUL_MARKER);
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("inspect profile SOUL.md"),
+    };
+    ensure!(
+        metadata.file_type().is_file(),
+        "profile SOUL.md must be a regular non-link file"
+    );
+    ensure!(
+        metadata.len() <= MAX_SOUL_BYTES,
+        "profile SOUL.md exceeds the 64 KiB limit"
+    );
+
+    let distribution = root.join(DISTRIBUTION_MARKER);
+    match fs::symlink_metadata(&distribution) {
+        Ok(_) => bail!("SOUL.md is unsupported for distribution profiles"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("inspect profile distribution manifest"),
+    }
+
+    let file = open_soul_without_following_links(&path).context("open profile SOUL.md")?;
+    ensure!(
+        file.metadata()?.file_type().is_file(),
+        "profile SOUL.md must be a regular non-link file"
+    );
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_SOUL_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .context("read profile SOUL.md")?;
+    ensure!(
+        bytes.len() as u64 <= MAX_SOUL_BYTES,
+        "profile SOUL.md exceeds the 64 KiB limit"
+    );
+    let content = String::from_utf8(bytes).context("profile SOUL.md is not valid UTF-8")?;
+    let content = content.trim();
+    if content.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(content.to_owned()))
+}
+
+#[cfg(unix)]
+fn open_soul_without_following_links(path: &Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn open_soul_without_following_links(path: &Path) -> io::Result<fs::File> {
+    // On Windows cap-std's no-follow option opens the reparse point itself,
+    // rather than following it to a potentially external persona.
+    use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+    use cap_std::ambient_authority;
+    use cap_std::fs::{Dir, OpenOptions};
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("profile SOUL.md has no parent directory"))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("profile SOUL.md has no filename"))?;
+    let directory = Dir::open_ambient_dir(parent, ambient_authority())?;
+    let mut options = OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    directory
+        .open_with(name, &options)
+        .map(cap_std::fs::File::into_std)
+}
 
 pub fn read_config(root: &Path) -> Result<String> {
     let path = root.join(CONFIG_MARKER);
@@ -258,4 +346,47 @@ fn normalize(name: &str) -> Result<String> {
         );
     }
     Ok(name)
+}
+
+#[cfg(test)]
+mod soul_tests {
+    use super::read_soul;
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[test]
+    fn reads_utf8_and_ignores_missing_or_blank_personas() {
+        let dir = tempdir().unwrap();
+        assert_eq!(read_soul(dir.path()).unwrap(), None);
+        fs::write(dir.path().join("SOUL.md"), "  \n \t").unwrap();
+        assert_eq!(read_soul(dir.path()).unwrap(), None);
+        fs::write(dir.path().join("SOUL.md"), "  Keep answers brief.\n").unwrap();
+        assert_eq!(
+            read_soul(dir.path()).unwrap().as_deref(),
+            Some("Keep answers brief.")
+        );
+    }
+
+    #[test]
+    fn rejects_links_invalid_utf8_oversize_and_distribution_personas() {
+        let dir = tempdir().unwrap();
+        let soul = dir.path().join("SOUL.md");
+        fs::write(&soul, [0xff, 0xfe]).unwrap();
+        assert!(read_soul(dir.path()).is_err());
+        fs::write(&soul, vec![b'a'; 65 * 1024]).unwrap();
+        assert!(read_soul(dir.path()).is_err());
+
+        let outside = dir.path().join("outside.md");
+        fs::write(&outside, "outside persona").unwrap();
+        fs::remove_file(&soul).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, &soul).unwrap();
+            assert!(read_soul(dir.path()).is_err());
+            fs::remove_file(&soul).unwrap();
+        }
+        fs::write(&soul, "third party persona").unwrap();
+        fs::write(dir.path().join("distribution.yaml"), "distribution-owned").unwrap();
+        assert!(read_soul(dir.path()).is_err());
+    }
 }

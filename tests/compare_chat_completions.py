@@ -20,6 +20,7 @@ def main():
     parser.add_argument("--rust-binary", required=True, type=Path)
     parser.add_argument("--stream", action="store_true")
     parser.add_argument("--fixture-tools", action="store_true")
+    parser.add_argument("--soul", action="store_true", help="compare a profile-local SOUL.md persona")
     args = parser.parse_args()
     upstream = args.upstream.resolve(strict=True)
     check_equal("upstream HEAD", subprocess.check_output(
@@ -60,7 +61,8 @@ def main():
                 message = record["body"]["messages"][-1]
                 role = message["role"]
                 if role == "tool" or (role == "user" and message["content"] in questions):
-                    rust_db = root / "rust" / "sessions.sqlite3"
+                    rust_db = (root / "rust" / "profiles" / "persona" / "sessions.sqlite3"
+                               if args.soul else root / "rust" / "sessions.sqlite3")
                     database = rust_db if rust_db.exists() else home / "state.db"
                     try:
                         with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as db:
@@ -94,6 +96,16 @@ def main():
                 ))
                 write_hermes_home(home, server.base_url,
                                   extra_config=OFFLINE_CONFIG + NO_BACKGROUND_REVIEW)
+                soul_text = "Respond as a concise field researcher."
+                if args.soul:
+                    (home / "SOUL.md").write_text(soul_text + "\n", encoding="utf-8")
+                    rust_state = root / "rust"
+                    rust_profile = rust_state / "profiles" / "persona"
+                    rust_profile.mkdir(parents=True)
+                    (rust_profile / "config.yaml").write_text("{}\n", encoding="utf-8")
+                    (rust_profile / "SOUL.md").write_text(soul_text + "\n", encoding="utf-8")
+                    rust_state.mkdir(exist_ok=True)
+                    (rust_state / "SOUL.md").write_text("Wrong profile persona must not leak.\n", encoding="utf-8")
                 python = InProcessSession(server.base_url, home, "provider-parity")
                 try:
                     results = [python.turn(query)["final_response"] for query in questions]
@@ -106,6 +118,8 @@ def main():
                     output = subprocess.check_output([
                         str(binary), "--state-dir", str(root / "rust"), "chat", "-q", query,
                         "--model", "fake-model", "--base-url", server.base_url + "/", "--json",
+                        "--api-mode", "chat_completions",
+                        *( ["--profile", "persona"] if args.soul else [] ),
                         *session, *(["--stream"] if args.stream else []),
                         *(["--fixture-tools"] if args.fixture_tools else []),
                     ], text=True, timeout=30)
@@ -152,14 +166,32 @@ def main():
                         check_equal("advertised tool", actual["body"]["tools"][0]["function"]["name"],
                                     "fixture_echo")
                     check_equal("model request conversation", conversation(actual), conversation(expected))
+                    rust_system = [message for message in actual["body"]["messages"]
+                                   if message["role"] == "system"]
+                    python_system = [message for message in expected["body"]["messages"]
+                                     if message["role"] == "system"]
+                    if args.soul:
+                        check_equal("Rust leading system role", rust_system[0]["role"], "system")
+                        check_equal("Rust profile persona", rust_system[0]["content"], soul_text)
+                        check_equal("Python system role", bool(python_system), True)
+                        check_equal("Python persona in system prompt",
+                                    any(soul_text in message["content"] for message in python_system), True)
+                    else:
+                        check_equal("Rust without SOUL keeps prior wire roles", rust_system, [])
                 resumed = [("user", questions[0])]
                 if args.fixture_tools:
                     resumed.extend([("assistant", [(0, "fixture_echo", {"text": "Echo result"})]),
                                     ("tool", 0, "Echo result")])
                 resumed.extend([("assistant", answers[0]), ("user", questions[1])])
                 check_equal("resumed history", conversation(rust[-1]), resumed)
+                if args.soul:
+                    rust_db = root / "rust" / "profiles" / "persona" / "sessions.sqlite3"
+                    with sqlite3.connect(rust_db.as_uri() + "?mode=ro", uri=True) as db:
+                        roles = [json.loads(row[0])["role"] for row in db.execute("SELECT payload FROM messages")]
+                    check_equal("profile persona is absent from transcript", "system" in roles, False)
 
-    print("OpenAI-compatible text turns and resume agree with pinned Python upstream.")
+    suffix = " with profile SOUL.md" if args.soul else " without SOUL.md"
+    print(f"OpenAI-compatible text turns and resume agree with pinned Python upstream{suffix}.")
 
 
 if __name__ == "__main__":

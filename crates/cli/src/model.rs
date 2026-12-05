@@ -37,10 +37,21 @@ pub struct Completions {
     key: Option<String>,
     stream: bool,
     tools: Vec<Value>,
+    system_prompt: Option<String>,
 }
 
 impl Completions {
     pub fn new(base_url: &str, model: String, stream: bool, tools: Vec<Value>) -> Result<Self> {
+        Self::with_system_prompt(base_url, model, stream, tools, None)
+    }
+
+    pub fn with_system_prompt(
+        base_url: &str,
+        model: String,
+        stream: bool,
+        tools: Vec<Value>,
+        system_prompt: Option<String>,
+    ) -> Result<Self> {
         let (client, mut endpoint) = model_endpoint(base_url)?;
         ensure!(!model.trim().is_empty(), "model name is empty");
         endpoint
@@ -59,6 +70,7 @@ impl Completions {
             key,
             stream,
             tools,
+            system_prompt,
         })
     }
 
@@ -68,36 +80,39 @@ impl Completions {
         output: &mut TextOutput<'_>,
     ) -> Result<ModelReply, AdapterError> {
         let tools_enabled = !self.tools.is_empty();
-        let messages = history
-            .iter()
-            .map(|message| {
-                Ok(match message {
-                    Message::User { content } => json!({"role": "user", "content": content}),
-                    Message::Assistant { content } => {
-                        json!({"role": "assistant", "content": content})
-                    }
-                    Message::AssistantToolCalls { calls, content } if tools_enabled => {
-                        let calls: Vec<_> = calls.iter().map(|call| json!({
-                            "id": call.id, "type": "function",
-                            "function": {"name": call.name, "arguments": call.arguments.to_string()}
-                        })).collect();
-                        json!({"role": "assistant", "content": content, "tool_calls": calls})
-                    }
-                    Message::Tool {
-                        tool_call_id,
-                        content,
-                        ..
-                    } if tools_enabled => {
-                        json!({"role": "tool", "tool_call_id": tool_call_id, "content": content})
-                    }
-                    _ => {
-                        return Err(io::Error::other(
-                            "enable a toolset to replay a tool session",
-                        ));
-                    }
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut messages =
+            Vec::with_capacity(history.len() + usize::from(self.system_prompt.is_some()));
+        if let Some(prompt) = &self.system_prompt {
+            messages.push(json!({"role": "system", "content": prompt}));
+        }
+        for message in history {
+            let wire_message = match message {
+                Message::User { content } => json!({"role": "user", "content": content}),
+                Message::Assistant { content } => {
+                    json!({"role": "assistant", "content": content})
+                }
+                Message::AssistantToolCalls { calls, content } if tools_enabled => {
+                    let calls: Vec<_> = calls.iter().map(|call| json!({
+                        "id": call.id, "type": "function",
+                        "function": {"name": call.name, "arguments": call.arguments.to_string()}
+                    })).collect();
+                    json!({"role": "assistant", "content": content, "tool_calls": calls})
+                }
+                Message::Tool {
+                    tool_call_id,
+                    content,
+                    ..
+                } if tools_enabled => {
+                    json!({"role": "tool", "tool_call_id": tool_call_id, "content": content})
+                }
+                _ => {
+                    return Err(
+                        io::Error::other("enable a toolset to replay a tool session").into(),
+                    );
+                }
+            };
+            messages.push(wire_message);
+        }
         let mut body = json!({"model": self.model, "messages": messages, "stream": self.stream});
         if tools_enabled {
             body["tools"] = json!(self.tools);

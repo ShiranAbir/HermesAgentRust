@@ -729,3 +729,13 @@ bytes, and continued refusal of a blind overwrite. Size errors remain errors.
 and regular-file presence for `.env` and `SOUL.md`. It does not open those
 two files. The pinned comparison checks the shared output fields. Provider
 labels, service status, skills, aliases, and distributions remain open.
+
+## Profile persona prompt
+
+Buffered and streamed Chat Completions CLI turns load a bounded UTF-8
+`SOUL.md` from the selected profile and send it as the leading system
+message. The persona stays out of the stored transcript. Linked files and
+distribution profiles with a persona are refused. Pinned wire comparisons
+cover named-profile selection, streamed and buffered turns, and a missing
+persona. Distribution ownership rules, other providers, gateway, contextual
+truncation, legacy roster handling, and injection scanning remain open.
