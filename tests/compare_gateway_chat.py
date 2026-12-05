@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import sqlite3
 import signal
 import subprocess
 import sys
@@ -23,6 +24,7 @@ PROMPT = "Say hello"
 ANSWER = "Hello from provider"
 STREAM_PROMPT = "Stream me"
 STREAM_MODEL = "streamed-client-label"
+SOUL = "Persona: answer clearly and briefly."
 REFERENCE = r"""
 import asyncio
 import json
@@ -189,9 +191,13 @@ class NativeProviderHandler(BaseHTTPRequestHandler):
         pass
 
 
-def request(base, token=None, *, session_id=None, prompt=PROMPT, model=MODEL, streaming=False):
-    payload = json.dumps({"model": model, "stream": streaming,
-                          "messages": [{"role": "user", "content": prompt}]}).encode()
+def request(base, token=None, *, session_id=None, prompt=PROMPT, model=MODEL,
+            streaming=False, system=None):
+    body = {"model": model, "stream": streaming,
+            "messages": [{"role": "user", "content": prompt}]}
+    if system is not None:
+        body["system"] = system
+    payload = json.dumps(body).encode()
     headers = {"Content-Type": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -246,6 +252,7 @@ def rust_gateway(binary, root, provider):
         f"model:\n  default: {MODEL}\n  base_url: http://127.0.0.1:{provider.server_port}/v1/\n",
         encoding="utf-8",
     )
+    (profile / "SOUL.md").write_text(SOUL, encoding="utf-8")
     env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT") if key in os.environ}
     env.update(API_SERVER_HOST="127.0.0.1", API_SERVER_PORT="0", API_SERVER_KEY=KEY,
                HERMES_CHAT_COMPLETIONS_API_KEY="synthetic-provider-key")
@@ -259,15 +266,16 @@ def rust_gateway(binary, root, provider):
             raise AssertionError(f"Rust gateway failed to bind: {process.stderr.read()}")
         base = line.strip().removeprefix("Gateway API listening at ")
         denied = request(base)
-        result = request(base, KEY)
+        result = request(base, KEY, system="attacker supplied system override")
         continued = request(base, KEY, session_id=result[2], prompt="Follow up")
         streamed = request(base, KEY, session_id=result[2], prompt=STREAM_PROMPT,
-                           model=STREAM_MODEL, streaming=True)
+                           model=STREAM_MODEL, streaming=True,
+                           system="attacker supplied system override")
         process.send_signal(signal.SIGINT)
         if process.wait(timeout=5) != 0:
             raise AssertionError("Rust gateway did not shut down cleanly")
         return {"unauthorized": denied, "authorized": result,
-                "continued": continued, "streamed": streamed}
+                "continued": continued, "streamed": streamed, "state": state}
     finally:
         if process.poll() is None:
             process.kill()
@@ -283,6 +291,7 @@ def rust_native_stream(binary, root, provider, mode, credential_name, credential
         f"  base_url: http://127.0.0.1:{provider.server_port}/v1/\n",
         encoding="utf-8",
     )
+    (profile / "SOUL.md").write_bytes(b"\xff")
     env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT") if key in os.environ}
     env.update(API_SERVER_HOST="127.0.0.1", API_SERVER_PORT="0", API_SERVER_KEY=KEY,
                **{credential_name: credential})
@@ -296,11 +305,13 @@ def rust_native_stream(binary, root, provider, mode, credential_name, credential
             raise AssertionError(f"Rust {mode} gateway failed to bind: {process.stderr.read()}")
         base = line.strip().removeprefix("Gateway API listening at ")
         denied = request(base, prompt=STREAM_PROMPT, model=STREAM_MODEL, streaming=True)
-        result = request(base, KEY, prompt=STREAM_PROMPT, model=STREAM_MODEL, streaming=True)
+        (profile / "SOUL.md").write_text(SOUL, encoding="utf-8")
+        result = request(base, KEY, prompt=STREAM_PROMPT, model=STREAM_MODEL,
+                         streaming=True, system="attacker supplied system override")
         process.send_signal(signal.SIGINT)
         if process.wait(timeout=5) != 0:
             raise AssertionError(f"Rust {mode} gateway did not shut down cleanly")
-        return {"unauthorized": denied, "streamed": result}
+        return {"unauthorized": denied, "streamed": result, "state": state}
     finally:
         if process.poll() is None:
             process.kill()
@@ -343,10 +354,12 @@ def compare(upstream, binary, root):
         check_equal("provider receives three configured-model requests", len(calls), 3)
         check_equal("configured provider path", calls[0]["path"], "/v1/chat/completions")
         check_equal("configured provider auth", calls[0]["authorization"], "Bearer synthetic-provider-key")
-        check_equal("first request body uses profile model and plain user text", calls[0]["body"], {
-            "model": MODEL, "messages": [{"role": "user", "content": PROMPT}], "stream": False,
+        check_equal("first request uses profile persona and plain user text", calls[0]["body"], {
+            "model": MODEL, "messages": [{"role": "system", "content": SOUL},
+                                          {"role": "user", "content": PROMPT}], "stream": False,
         })
         check_equal("continued request replays durable history", calls[1]["body"]["messages"], [
+            {"role": "system", "content": SOUL},
             {"role": "user", "content": PROMPT},
             {"role": "assistant", "content": ANSWER},
             {"role": "user", "content": "Follow up"},
@@ -354,6 +367,17 @@ def compare(upstream, binary, root):
         check_equal("streamed request sends configured model and stream flag",
                     (calls[2]["body"]["model"], calls[2]["body"]["stream"]),
                     (MODEL, True))
+        check_equal("profile SOUL overrides request-level system fields",
+                    calls[2]["body"]["messages"][0], {"role": "system", "content": SOUL})
+        with sqlite3.connect(actual["state"] / "profiles" / PROFILE / "sessions.sqlite3") as connection:
+            payloads = connection.execute(
+                "SELECT payload FROM messages WHERE session_id = ? ORDER BY sequence",
+                (actual["authorized"][2],),
+            ).fetchall()
+        history = [json.loads(payload) for (payload,) in payloads]
+        check_equal("profile SOUL is absent from durable conversation history",
+                    [message["role"] for message in history],
+                    ["user", "assistant", "user", "assistant", "user", "assistant"])
     finally:
         provider.shutdown()
         provider.server_close()
@@ -384,8 +408,22 @@ def compare(upstream, binary, root):
                         (path, credential if auth_header == "x-api-key" else f"Bearer {credential}"))
             check_equal(f"{mode} provider request is streaming and tool free",
                         (call["body"].get("stream"), "tools" not in call["body"]), (True, True))
+            persona_field = "system" if mode == "anthropic_messages" else "instructions"
+            check_equal(f"{mode} request uses profile SOUL instead of request override",
+                        call["body"].get(persona_field), SOUL)
             check_equal(f"{mode} unauthenticated request never reaches provider",
                         len(NativeProviderHandler.requests), 1)
+            state = actual["state"]
+            session_id = actual["streamed"][2]
+            database = state / "profiles" / PROFILE / "sessions.sqlite3"
+            with sqlite3.connect(database) as connection:
+                payloads = connection.execute(
+                    "SELECT payload FROM messages WHERE session_id = ? ORDER BY sequence",
+                    (session_id,),
+                ).fetchall()
+            history = [json.loads(payload) for (payload,) in payloads]
+            check_equal(f"{mode} profile SOUL is absent from durable conversation history",
+                        [message["role"] for message in history], ["user", "assistant"])
     finally:
         native_provider.shutdown()
         native_provider.server_close()

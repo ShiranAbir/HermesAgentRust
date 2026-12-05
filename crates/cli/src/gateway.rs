@@ -294,6 +294,7 @@ async fn prepare_gateway_turn(
     let model_name = config
         .model
         .context("model.default is required for the gateway")?;
+    let system_prompt = profiles::read_soul(profile_root)?;
     let tools = Tools::new(false, &[], None, profile_root);
     let definitions = tools.definitions()?;
     let mode = ApiMode::resolve(None, config.api_mode.as_deref(), &base_url)?;
@@ -309,23 +310,26 @@ async fn prepare_gateway_turn(
         }
     };
     let model = match mode {
-        ApiMode::ChatCompletions => ChatModel::Completions(Completions::new(
+        ApiMode::ChatCompletions => ChatModel::Completions(Completions::with_system_prompt(
             &base_url,
             model_name,
             streaming,
             definitions,
+            system_prompt,
         )?),
-        ApiMode::AnthropicMessages => ChatModel::Messages(Messages::new(
+        ApiMode::AnthropicMessages => ChatModel::Messages(Messages::with_system_prompt(
             &base_url,
             model_name,
             streaming,
             definitions,
+            system_prompt,
         )?),
-        ApiMode::CodexResponses => ChatModel::Responses(Responses::new(
+        ApiMode::CodexResponses => ChatModel::Responses(Responses::with_system_prompt(
             &base_url,
             model_name,
             streaming,
             definitions,
+            system_prompt,
         )?),
     };
     Ok(PreparedGatewayTurn {
