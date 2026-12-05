@@ -37,6 +37,8 @@ def compare(upstream, binary, root):
         "ambiguous.txt": b"  repeated\n\n    repeated\n",
         "whitespace.txt": b"x\n",
         "heavy.txt": heavy_indent + b"x\n" + heavy_indent + b"x",
+        "spacing.txt": b"let\tvalue  =\t1;\n",
+        "indent-space.txt": b"    a  b\n",
     }
     for directory in (workspace, reference):
         directory.mkdir()
@@ -73,6 +75,16 @@ def compare(upstream, binary, root):
             "old_string": "repeated",
             "new_string": "changed",
         }),
+        ("patch", {
+            "path": "spacing.txt",
+            "old_string": "let value = 1;",
+            "new_string": "let value = 2;",
+        }),
+        ("patch", {
+            "path": "indent-space.txt",
+            "old_string": " a b",
+            "new_string": " a c",
+        }),
     ]
     actual = run_rust(binary, root, workspace, [
         {"id": str(index), "name": name, "arguments": arguments}
@@ -97,7 +109,7 @@ def compare(upstream, binary, root):
             keys = ("content",)
         for key in keys:
             check_equal(f"edit {index} field {key}", actual[index].get(key), expected[index].get(key))
-    for index in (1, 4, 9, 10):
+    for index in (1, 4, 9, 10, 13, 14):
         check_equal(f"edit {index} diff", actual[index]["diff"].replace(str(workspace), "WORKSPACE"),
                     expected[index]["diff"].replace(str(reference), "WORKSPACE"))
     check_equal("redacts credentials in diff", "Synthetic123456789" in actual[8]["diff"], False)
@@ -123,7 +135,7 @@ def main():
     check_equal("upstream HEAD", run("git", "-C", upstream, "rev-parse", "HEAD"), UPSTREAM)
     with TemporaryDirectory(prefix="hermes-patch-file-parity-") as directory:
         compare(upstream, binary, Path(directory).resolve())
-    print("Twelve literal, line-trimmed, and baseline cases match pinned Python; the over-limit expansion is safely refused by Rust.")
+    print("Fourteen literal, line-trimmed, and whitespace-normalized cases match pinned Python; the over-limit expansion is safely refused by Rust.")
 
 
 if __name__ == "__main__":

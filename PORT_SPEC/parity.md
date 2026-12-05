@@ -697,3 +697,11 @@ lineage, timestamp preservation, and rollback. Other metadata remains open.
 comparison verifies effective pause state, labels, and disabled-job filtering
 with `--all`. Rust also supports JSON output and refuses linked cron paths.
 Scheduling, execution history, delivery, and write commands remain open.
+
+## Horizontal whitespace patch matching
+
+After literal and line-trimmed matching, the patch tool can match spaces and
+tabs as a single run. It maps matches back to original byte spans and preserves
+file indentation where the pinned matcher re-anchors it. The Rust implementation
+uses a forward scan and checks the output size before allocation. The pinned
+patch comparison covers whitespace runs, indentation, and unchanged bytes.
