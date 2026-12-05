@@ -29,6 +29,7 @@ pub struct SqliteSession {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionMetadata {
+    pub source: Option<String>,
     pub parent_session_id: Option<SessionId>,
     pub started_at: Option<f64>,
     pub ended_at: Option<f64>,
@@ -147,8 +148,14 @@ fn read_python_sessions_with_metadata(
     } else {
         "NULL"
     };
-    let session_sql =
-        format!("SELECT {parent_session_id}, {started_at}, {ended_at} FROM sessions WHERE id = ?1");
+    let source = if session_columns.contains("source") {
+        "source"
+    } else {
+        "NULL"
+    };
+    let session_sql = format!(
+        "SELECT {source}, {parent_session_id}, {started_at}, {ended_at} FROM sessions WHERE id = ?1"
+    );
     let mut session_rows = transaction.prepare(&session_sql)?;
     let mut selected = Vec::with_capacity(ids.len());
     for id in ids {
@@ -156,12 +163,13 @@ fn read_python_sessions_with_metadata(
             .query_row([id.as_str()], |row| {
                 Ok((
                     row.get::<_, Option<String>>(0)?,
-                    row.get::<_, Option<f64>>(1)?,
+                    row.get::<_, Option<String>>(1)?,
                     row.get::<_, Option<f64>>(2)?,
+                    row.get::<_, Option<f64>>(3)?,
                 ))
             })
             .optional()?;
-        let Some((parent_session_id, started_at, ended_at)) = raw else {
+        let Some((source, parent_session_id, started_at, ended_at)) = raw else {
             return Err(
                 io::Error::new(io::ErrorKind::NotFound, "Python session was not found").into(),
             );
@@ -175,6 +183,7 @@ fn read_python_sessions_with_metadata(
         selected.push((
             id.clone(),
             SessionMetadata {
+                source,
                 parent_session_id,
                 started_at,
                 ended_at,
@@ -405,7 +414,7 @@ fn import_python_sessions_impl(
 
     let db_path = root.join("sessions.sqlite3");
     let mut connection = connect(&db_path)?;
-    let transaction = connection.transaction()?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     initialize_session_schema(&transaction)?;
     for (id, _, _) in &sessions {
         let exists: bool = transaction.query_row(
@@ -426,12 +435,13 @@ fn import_python_sessions_impl(
     }
     {
         let mut insert_metadata = transaction.prepare(
-            "INSERT INTO session_metadata(session_id, parent_session_id, started_at, ended_at) \
-             VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO session_metadata(session_id, source, parent_session_id, started_at, ended_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
         )?;
         for (id, metadata, _) in &sessions {
             insert_metadata.execute(params![
                 id.as_str(),
+                metadata.source.as_deref(),
                 metadata.parent_session_id.as_ref().map(SessionId::as_str),
                 metadata.started_at,
                 metadata.ended_at,
@@ -682,13 +692,23 @@ CREATE TABLE IF NOT EXISTS started_tools (
 );
 CREATE TABLE IF NOT EXISTS session_metadata (
     session_id TEXT PRIMARY KEY NOT NULL,
+    source TEXT,
     parent_session_id TEXT,
     started_at REAL,
     ended_at REAL
 );";
 
-fn initialize_session_schema(connection: &Connection) -> rusqlite::Result<()> {
-    connection.execute_batch(SESSION_SCHEMA)
+fn initialize_session_schema(transaction: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    transaction.execute_batch(SESSION_SCHEMA)?;
+    let has_source: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('session_metadata') WHERE name = 'source')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_source {
+        transaction.execute("ALTER TABLE session_metadata ADD COLUMN source TEXT", [])?;
+    }
+    Ok(())
 }
 
 fn prepare_profile_layout(root: &Path) -> io::Result<(PathBuf, PathBuf)> {
@@ -732,8 +752,11 @@ impl SqliteSession {
             let lock_name = session_lock_name(id.as_str());
             let lock_path = lock_dir.join(lock_name);
             let lock = acquire_lock_file(&lock_path)?;
-            let connection = connect(&db_path)?;
-            initialize_session_schema(&connection)?;
+            let mut connection = connect(&db_path)?;
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            initialize_session_schema(&transaction)?;
+            transaction.commit()?;
             let exists: bool = connection.query_row(
                 "SELECT EXISTS(SELECT 1 FROM messages WHERE session_id = ?1)",
                 [id.as_str()],
