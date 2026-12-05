@@ -756,3 +756,11 @@ Authenticated gateway chat uses the same profile persona reader in all three
 provider modes. The pinned gateway comparison verifies that unauthorized
 requests do not read the persona, request fields cannot override it, and the
 persona stays out of stored history.
+
+## Hard-wrapped patch anchors
+
+The hard-wrap fallback collapses ASCII whitespace runs and maps the result
+back to original byte spans. It refuses the fallback when unsupported Python
+whitespace appears, preventing a Unicode occurrence from hiding ambiguity.
+The pinned comparison checks original layout, rival anchors, and unchanged
+bytes after refusal. Unicode normalization and other fuzzy strategies remain open.

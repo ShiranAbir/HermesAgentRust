@@ -167,7 +167,10 @@ fn fuzzy_replacement(content: &str, edit: &Replacement<'_>) -> io::Result<Option
     {
         return Ok(Some(changed));
     }
-    build_escape_normalized_result(content, edit.old, edit.new, edit.all)
+    if let Some(changed) = build_escape_normalized_result(content, edit.old, edit.new, edit.all)? {
+        return Ok(Some(changed));
+    }
+    build_whitespace_collapsed_result(content, edit.old, edit.new, edit.all)
 }
 
 fn already_applied_result(content: &str, edit: &Replacement<'_>) -> Option<Value> {
@@ -243,16 +246,17 @@ fn original_boundary_for_normalized(
     target: usize,
     original: &mut usize,
     normalized: &mut usize,
+    is_whitespace: fn(char) -> bool,
 ) -> io::Result<usize> {
     while *normalized < target {
         let ch = content[*original..]
             .chars()
             .next()
             .ok_or_else(|| io::Error::other("invalid normalized match boundary"))?;
-        if matches!(ch, ' ' | '\t') {
+        if is_whitespace(ch) {
             *original += ch.len_utf8();
             while let Some(next) = content[*original..].chars().next() {
-                if !matches!(next, ' ' | '\t') {
+                if !is_whitespace(next) {
                     break;
                 }
                 *original += next.len_utf8();
@@ -270,10 +274,11 @@ fn original_boundary_for_normalized(
     }
 }
 
-fn visit_whitespace_normalized_matches(
+fn visit_collapsed_whitespace_matches(
     content: &str,
     normalized: &str,
     pattern: &str,
+    is_whitespace: fn(char) -> bool,
     mut visit: impl FnMut((usize, usize)) -> io::Result<bool>,
 ) -> io::Result<usize> {
     let mut original = 0;
@@ -286,9 +291,15 @@ fn visit_whitespace_normalized_matches(
             start,
             &mut original,
             &mut normalized_offset,
+            is_whitespace,
         )?;
-        let original_end =
-            original_boundary_for_normalized(content, end, &mut original, &mut normalized_offset)?;
+        let original_end = original_boundary_for_normalized(
+            content,
+            end,
+            &mut original,
+            &mut normalized_offset,
+            is_whitespace,
+        )?;
         count += 1;
         if !visit((original_start, original_end))? {
             break;
@@ -306,15 +317,22 @@ fn build_whitespace_normalized_result(
     replacement: &str,
     replace_all: bool,
 ) -> io::Result<Option<String>> {
-    let normalized = collapse_horizontal_whitespace(content);
-    let normalized_pattern = collapse_horizontal_whitespace(pattern);
+    let limit = usize::try_from(MAX_FILE_BYTES).unwrap_or(usize::MAX);
+    let Some(normalized) = collapse_whitespace(content, limit, is_horizontal_whitespace) else {
+        return Ok(None);
+    };
+    let Some(normalized_pattern) = collapse_whitespace(pattern, limit, is_horizontal_whitespace)
+    else {
+        return Ok(None);
+    };
     let mut removed = 0usize;
     let mut added = 0usize;
     let mut first = None;
-    let count = visit_whitespace_normalized_matches(
+    let count = visit_collapsed_whitespace_matches(
         content,
         &normalized,
         &normalized_pattern,
+        is_horizontal_whitespace,
         |(start, end)| {
             if !replace_all && first.is_some() {
                 return Ok(false);
@@ -352,10 +370,11 @@ fn build_whitespace_normalized_result(
     let mut output = String::with_capacity(output_size);
     let mut cursor = 0;
     if replace_all {
-        visit_whitespace_normalized_matches(
+        visit_collapsed_whitespace_matches(
             content,
             &normalized,
             &normalized_pattern,
+            is_horizontal_whitespace,
             |(start, end)| -> io::Result<bool> {
                 output.push_str(&content[cursor..start]);
                 let region = &content[start..end];
@@ -389,21 +408,39 @@ fn build_whitespace_normalized_result(
     Ok(Some(output))
 }
 
-fn collapse_horizontal_whitespace(text: &str) -> String {
-    let mut normalized = String::with_capacity(text.len());
+fn is_horizontal_whitespace(ch: char) -> bool {
+    matches!(ch, ' ' | '\t')
+}
+
+fn is_ascii_whitespace(ch: char) -> bool {
+    ch.is_ascii_whitespace() || ch == '\u{000b}'
+}
+
+fn collapse_whitespace(
+    text: &str,
+    limit: usize,
+    is_whitespace: fn(char) -> bool,
+) -> Option<String> {
+    let mut normalized = String::with_capacity(text.len().min(limit));
     let mut in_run = false;
     for ch in text.chars() {
-        if matches!(ch, ' ' | '\t') {
+        if is_whitespace(ch) {
             if !in_run {
+                if normalized.len() == limit {
+                    return None;
+                }
                 normalized.push(' ');
             }
             in_run = true;
         } else {
+            if normalized.len().checked_add(ch.len_utf8())? > limit {
+                return None;
+            }
             normalized.push(ch);
             in_run = false;
         }
     }
-    normalized
+    Some(normalized)
 }
 
 /// Python's escape-normalized strategy treats literal `\\n`, `\\t`, and
@@ -443,13 +480,8 @@ fn build_escape_normalized_result(
             .checked_add(end - start)
             .ok_or_else(file_size_error)?;
         let region = &content[start..end];
-        if new_has_newline_literal
-            && region.contains('\n')
-            && old_newline_literals > region.match_indices("\\n").count()
-        {
-            return Err(io::Error::other(
-                "Escape-drift detected: old_string contains more literal '\\\\n' sequences than the matched region of the file, which has real line breaks there instead. This is almost always a tool-call serialization artifact where a line break got escaped one extra time; new_string would write it as backslash + n. Re-read the file with read_file and pass old_string/new_string with actual line breaks, keeping only the '\\\\n' sequences that appear literally in the file.",
-            ));
+        if newline_literal_drift(new_has_newline_literal, old_newline_literals, region) {
+            return Err(newline_literal_drift_error());
         }
         has_matched_tab |= region.contains('\t');
         has_matched_cr |= region.contains('\r');
@@ -536,6 +568,157 @@ fn maybe_unescape_new_string(
         output = output.replace("\\r", "\r");
     }
     output
+}
+
+fn newline_literal_drift(new_has_literal: bool, old_count: usize, region: &str) -> bool {
+    new_has_literal && region.contains('\n') && old_count > region.match_indices("\\n").count()
+}
+
+fn newline_literal_drift_error() -> io::Error {
+    io::Error::other(
+        "Escape-drift detected: old_string contains more literal '\\\\n' sequences than the matched region of the file, which has real line breaks there instead. This is almost always a tool-call serialization artifact where a line break got escaped one extra time; new_string would write it as backslash + n. Re-read the file with read_file and pass old_string/new_string with actual line breaks, keeping only the '\\\\n' sequences that appear literally in the file.",
+    )
+}
+
+fn is_python_whitespace(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, '\u{001c}'..='\u{001f}')
+}
+
+fn contains_unsupported_python_whitespace(text: &str) -> bool {
+    text.chars()
+        .any(|ch| is_python_whitespace(ch) && !is_ascii_whitespace(ch))
+}
+
+/// Bounded ASCII-whitespace subset of Python's hard-wrap strategy. Unicode
+/// whitespace remains literal so this matcher cannot merge unsupported text.
+fn build_whitespace_collapsed_result(
+    content: &str,
+    old: &str,
+    new: &str,
+    replace_all: bool,
+) -> io::Result<Option<String>> {
+    if old.chars().next().is_some_and(is_python_whitespace)
+        || old.chars().last().is_some_and(is_python_whitespace)
+        || contains_unsupported_python_whitespace(old)
+        || contains_unsupported_python_whitespace(content)
+    {
+        return Ok(None);
+    }
+    let limit = usize::try_from(MAX_FILE_BYTES).unwrap_or(usize::MAX);
+    let Some(normalized) = collapse_whitespace(content, limit, is_ascii_whitespace) else {
+        return Ok(None);
+    };
+    let Some(normalized_pattern) = collapse_whitespace(old, limit, is_ascii_whitespace) else {
+        return Ok(None);
+    };
+    let new_has_newline_literal = new.contains("\\n");
+    let old_newline_literals = if new_has_newline_literal {
+        old.match_indices("\\n").count()
+    } else {
+        0
+    };
+    let mut removed = 0usize;
+    let mut has_matched_tab = false;
+    let mut has_matched_cr = false;
+    let mut first = None;
+    let count = visit_collapsed_whitespace_matches(
+        content,
+        &normalized,
+        &normalized_pattern,
+        is_ascii_whitespace,
+        |(start, end)| {
+            if !replace_all && first.is_some() {
+                return Ok(false);
+            }
+            let region = &content[start..end];
+            if newline_literal_drift(new_has_newline_literal, old_newline_literals, region) {
+                return Err(newline_literal_drift_error());
+            }
+            removed = removed
+                .checked_add(end - start)
+                .ok_or_else(file_size_error)?;
+            has_matched_tab |= region.contains('\t');
+            has_matched_cr |= region.contains('\r');
+            first.get_or_insert((start, end));
+            Ok(true)
+        },
+    )?;
+    if count == 0 {
+        return Ok(None);
+    }
+    if !replace_all && count > 1 {
+        return Err(ambiguous_match_error());
+    }
+    let effective_new = maybe_unescape_new_string(new, old, has_matched_tab, has_matched_cr);
+    let mut added = 0usize;
+    visit_collapsed_whitespace_matches(
+        content,
+        &normalized,
+        &normalized_pattern,
+        is_ascii_whitespace,
+        |(start, end)| {
+            let allow_reindent = !match_starts_mid_line(content, start, end);
+            added = added
+                .checked_add(replacement_size(
+                    &content[start..end],
+                    old,
+                    &effective_new,
+                    allow_reindent,
+                )?)
+                .ok_or_else(file_size_error)?;
+            Ok(true)
+        },
+    )?;
+    let output_size = content
+        .len()
+        .checked_sub(removed)
+        .and_then(|size| size.checked_add(added))
+        .ok_or_else(file_size_error)?;
+    ensure_file_size(output_size)?;
+
+    let mut output = String::with_capacity(output_size);
+    let mut cursor = 0;
+    if replace_all {
+        visit_collapsed_whitespace_matches(
+            content,
+            &normalized,
+            &normalized_pattern,
+            is_ascii_whitespace,
+            |(start, end)| {
+                output.push_str(&content[cursor..start]);
+                let allow_reindent = !match_starts_mid_line(content, start, end);
+                for_each_replacement_piece(
+                    &content[start..end],
+                    old,
+                    &effective_new,
+                    allow_reindent,
+                    |piece| {
+                        output.push_str(piece);
+                        Ok(())
+                    },
+                )?;
+                cursor = end;
+                Ok(true)
+            },
+        )?;
+    } else if let Some((start, end)) = first {
+        output.push_str(&content[..start]);
+        let allow_reindent = !match_starts_mid_line(content, start, end);
+        for_each_replacement_piece(
+            &content[start..end],
+            old,
+            &effective_new,
+            allow_reindent,
+            |piece| {
+                output.push_str(piece);
+                Ok(())
+            },
+        )?;
+        cursor = end;
+    }
+    output.push_str(&content[cursor..]);
+    debug_assert_eq!(output.len(), output_size);
+    Ok(Some(output))
 }
 
 fn spans_overlap(spans: &[(usize, usize)]) -> bool {
@@ -753,8 +936,9 @@ mod tests {
 
     use super::{
         build_escape_normalized_result, build_line_trimmed_result,
-        build_whitespace_normalized_result, file_size_error, is_file_size_error,
-        line_trimmed_matches, maybe_unescape_new_string, spans_overlap,
+        build_whitespace_collapsed_result, build_whitespace_normalized_result, collapse_whitespace,
+        file_size_error, is_ascii_whitespace, is_file_size_error, line_trimmed_matches,
+        maybe_unescape_new_string, spans_overlap,
     };
     use crate::read_file::MAX_FILE_BYTES;
 
@@ -867,6 +1051,67 @@ mod tests {
             .unwrap(),
             Some("call(2)\ncall(2)\n".to_owned())
         );
+    }
+
+    #[test]
+    fn whitespace_collapsed_matches_hard_wraps_and_preserves_unmatched_layout() {
+        let content = "prefix\r\n  soft-\r\n  wrap\tline  \r\nsuffix\r\n";
+        assert_eq!(
+            build_whitespace_collapsed_result(content, "soft- wrap line", "folded", false).unwrap(),
+            Some("prefix\r\n  folded  \r\nsuffix\r\n".to_owned())
+        );
+        assert_eq!(
+            build_whitespace_collapsed_result("hard\u{000b}wrap", "hard wrap", "joined", false)
+                .unwrap(),
+            Some("joined".to_owned())
+        );
+    }
+
+    #[test]
+    fn whitespace_collapsed_declines_boundary_whitespace_and_supports_replace_all() {
+        assert_eq!(
+            build_whitespace_collapsed_result("hard\nwrap", " hard wrap", "x", false).unwrap(),
+            None
+        );
+        assert_eq!(
+            build_whitespace_collapsed_result(
+                "wrap\ntext | wrap\ttext",
+                "wrap text",
+                "finished",
+                true,
+            )
+            .unwrap(),
+            Some("finished | finished".to_owned())
+        );
+        assert_eq!(
+            build_whitespace_collapsed_result("soft\u{00a0}wrap", "soft wrap", "joined", false)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            build_whitespace_collapsed_result(
+                "hard\nwrap | hard\n\u{00a0}wrap",
+                "hard wrap",
+                "joined",
+                false,
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            build_whitespace_collapsed_result("hard\nwrap", "\u{001c}hard wrap", "x", false)
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn whitespace_collapse_bounds_normalized_working_text() {
+        assert_eq!(
+            collapse_whitespace("a  \n b", 3, is_ascii_whitespace),
+            Some("a b".to_owned())
+        );
+        assert_eq!(collapse_whitespace("abc", 2, is_ascii_whitespace), None);
     }
 
     #[test]

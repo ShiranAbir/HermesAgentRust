@@ -46,6 +46,8 @@ def compare(upstream, binary, root):
         "cr-escape.txt": b"value:\r1",
         "already-applied.txt": b"prefix target value is here suffix\n",
         "already-ambiguous.txt": b"  foo\n\tfoo\nalready applied target text\n",
+        "hardwrap.txt": b"prefix\r\n  soft-\r\n  wrap\tline  \r\nsuffix\r\n",
+        "hardwrap-competitor.txt": "hard\nwrap | hard\n\u00a0wrap".encode(),
     }
     for directory in (workspace, reference):
         directory.mkdir()
@@ -129,6 +131,16 @@ def compare(upstream, binary, root):
             "new_string": "already applied target text",
         }),
         ("write_file", {"path": "already-ambiguous.txt", "content": "must stay blocked"}),
+        ("patch", {
+            "path": "hardwrap.txt",
+            "old_string": "soft- wrap line",
+            "new_string": "folded",
+        }),
+        ("patch", {
+            "path": "hardwrap-competitor.txt",
+            "old_string": "hard wrap",
+            "new_string": "joined content",
+        }),
     ]
     actual = run_rust(binary, root, workspace, [
         {"id": str(index), "name": name, "arguments": arguments}
@@ -165,7 +177,13 @@ def compare(upstream, binary, root):
     check_equal("ambiguous edit with applied target is a no-op", actual[22].get("no_change"), True)
     check_equal("ambiguous applied target reports success", actual[22].get("success"), True)
     check_equal("ambiguous no-op did not grant overwrite authority", actual[23].get("stale_write_blocked"), True)
-    for index in (1, 4, 9, 10, 13, 14, 15, 16):
+    check_equal("pinned Python finds a Unicode-whitespace competitor",
+                "Found 2 matches" in expected[25].get("error", ""), True)
+    check_equal("native fallback declines the ambiguous competitor", actual[25].get("success"), False)
+    check_equal("ambiguous competitor retained source bytes",
+                (workspace / "hardwrap-competitor.txt").read_bytes(),
+                original["hardwrap-competitor.txt"])
+    for index in (1, 4, 9, 10, 13, 14, 15, 16, 24):
         check_equal(f"edit {index} diff", actual[index]["diff"].replace(str(workspace), "WORKSPACE"),
                     expected[index]["diff"].replace(str(reference), "WORKSPACE"))
     check_equal("redacts credentials in diff", "Synthetic123456789" in actual[8]["diff"], False)
@@ -191,7 +209,7 @@ def main():
     check_equal("upstream HEAD", run("git", "-C", upstream, "rev-parse", "HEAD"), UPSTREAM)
     with TemporaryDirectory(prefix="hermes-patch-file-parity-") as directory:
         compare(upstream, binary, Path(directory).resolve())
-    print("Twenty-three patch, no-op, and write-baseline cases match pinned Python; no-op patches do not grant overwrite authority.")
+    print("Twenty-six patch, no-op, hard-wrap, and write-baseline cases match pinned Python; unsupported whitespace competitors are refused.")
 
 
 if __name__ == "__main__":
