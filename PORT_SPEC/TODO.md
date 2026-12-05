@@ -161,6 +161,7 @@ Track the port against Nous Research Hermes Agent at
   transport. Verify auth, framing, delivery, duplicate suppression, and restart.
   - [x] List cron jobs from the selected profile without activating scheduling.
   - [x] Expand standard named schedules such as `@daily` into five-field cron expressions.
+  - [x] Calculate uncached recurring cron grace for supported cadence cases.
   - [x] Recognize three-letter month and weekday names in supported cron expressions.
   - [x] Verify the stored occurrence of a supported numeric cron job before an explicit prompt-only run.
   - [x] Add persistent, explicitly released per-job claim groundwork; scheduler integration and Python recovery parity remain open.

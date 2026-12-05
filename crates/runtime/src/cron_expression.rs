@@ -4,6 +4,7 @@
 //! special day modifiers are rejected.
 use chrono::{
     DateTime, Datelike, Duration, FixedOffset, LocalResult, NaiveDateTime, Offset, TimeZone,
+    Timelike,
 };
 use chrono_tz::Tz;
 use thiserror::Error;
@@ -16,6 +17,8 @@ pub enum CronError {
     NoOccurrence,
     #[error("date or timezone is out of range")]
     OutOfRange,
+    #[error("cron cadence crosses an ambiguous or nonexistent local time")]
+    UnsupportedCadence,
 }
 
 #[derive(Debug, Clone)]
@@ -247,6 +250,74 @@ impl CronExpression {
         // Mirrors upstream's fallback after two wall candidates.
         wall = self.next_wall(wall)?;
         Ok(candidates(zone, wall)?[0])
+    }
+
+    fn matches_wall(&self, wall: NaiveDateTime) -> bool {
+        let day_matches = self.day.contains(wall.day());
+        let weekday_matches = self.weekday.contains(wall.weekday().num_days_from_sunday());
+        let date_matches = match (self.day.wildcard, self.weekday.wildcard) {
+            (false, false) => day_matches || weekday_matches,
+            (false, true) => day_matches,
+            (true, false) => weekday_matches,
+            (true, true) => true,
+        };
+        self.minute.contains(wall.minute())
+            && self.hour.contains(wall.hour())
+            && self.month.contains(wall.month())
+            && date_matches
+    }
+
+    /// Measure the next-two-occurrence wall gap used by croniter's grace heuristic.
+    /// DST gap/fold cases whose aware iteration differs from this parser are refused.
+    /// This is deliberately uncached; upstream's per-expression cache is scheduler state.
+    pub fn cadence_seconds(
+        &self,
+        base: DateTime<FixedOffset>,
+        zone: Tz,
+    ) -> Result<Option<i64>, CronError> {
+        let anchor_wall = base.with_timezone(&zone).naive_local();
+        if anchor_wall.second() == 0
+            && anchor_wall.nanosecond() == 0
+            && self.matches_wall(anchor_wall)
+            && let LocalResult::Ambiguous(early, late) = zone.from_local_datetime(&anchor_wall)
+            && base == early.fixed_offset()
+            && base != late.fixed_offset()
+        {
+            // croniter can return the later fold of this same wall slot next; the
+            // wall-only `next_wall` iteration cannot represent that extra occurrence.
+            return Err(CronError::UnsupportedCadence);
+        }
+
+        let first = match self.next_after(base, zone) {
+            Ok(next) => next,
+            Err(CronError::NoOccurrence) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let second = match self.next_after(first, zone) {
+            Ok(next) => next,
+            Err(CronError::NoOccurrence) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let local_wall = |occurrence: DateTime<FixedOffset>| {
+            let raw_wall = occurrence.naive_local();
+            match zone.from_local_datetime(&raw_wall) {
+                LocalResult::Single(_) => {
+                    let projected = occurrence.with_timezone(&zone).naive_local();
+                    if projected == raw_wall {
+                        Ok(raw_wall)
+                    } else {
+                        Err(CronError::UnsupportedCadence)
+                    }
+                }
+                LocalResult::Ambiguous(_, _) | LocalResult::None => {
+                    Err(CronError::UnsupportedCadence)
+                }
+            }
+        };
+        let first_wall = local_wall(first)?;
+        let second_wall = local_wall(second)?;
+        let gap = second_wall.signed_duration_since(first_wall).num_seconds();
+        Ok((gap > 0).then_some(gap))
     }
 }
 fn candidates(zone: Tz, wall: NaiveDateTime) -> Result<Vec<DateTime<FixedOffset>>, CronError> {

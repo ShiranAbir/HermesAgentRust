@@ -1315,3 +1315,11 @@ the latest eligible user turn being summarized. It uses the same redactor
 as summary input, bounds long snapshots, and preserves other summary sections.
 Synthetic-only histories do not generate a user snapshot. Pinned cases cover
 canonical and legacy headings, redaction, and bounded representations.
+
+## Uncached recurring cron grace
+
+The pure planner can compute half-period grace from two supported IANA-local
+occurrences and apply the Python floor, cap, and override rules. Transition
+cases that can diverge from the supported cadence calculation return an
+explicit error. Fixtures cover uncapped gaps, DST, and due-window boundaries.
+The upstream cadence cache and dispatch integration remain open.
