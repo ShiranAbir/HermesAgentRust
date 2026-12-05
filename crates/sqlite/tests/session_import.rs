@@ -672,3 +672,157 @@ fn legacy_destination_table_gains_new_metadata_columns() {
         .unwrap();
     assert_eq!(title, None);
 }
+
+const MESSAGE_METADATA_COLUMNS: &str = "ALTER TABLE messages ADD COLUMN timestamp REAL;
+     ALTER TABLE messages ADD COLUMN token_count INTEGER;
+     ALTER TABLE messages ADD COLUMN finish_reason TEXT;
+     ALTER TABLE messages ADD COLUMN reasoning TEXT;
+     ALTER TABLE messages ADD COLUMN reasoning_content TEXT;
+     ALTER TABLE messages ADD COLUMN reasoning_details TEXT;";
+
+type MessageMetadataRow = (
+    Option<f64>,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+fn imported_message_metadata(root: &std::path::Path) -> Vec<MessageMetadataRow> {
+    let connection = Connection::open(root.join("sessions.sqlite3")).unwrap();
+    let mut statement = connection
+        .prepare(
+            "SELECT timestamp, token_count, finish_reason, reasoning, reasoning_content, \
+             reasoning_details FROM messages ORDER BY sequence",
+        )
+        .unwrap();
+    statement
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+#[test]
+fn import_preserves_message_metadata_and_absent_values() {
+    let temp = TempDir::new().unwrap();
+    let source = temp.path().join("python-snapshot.sqlite3");
+    create_snapshot(
+        &source,
+        &[(1, "user", Some("q")), (2, "assistant", Some("a"))],
+    );
+    let connection = Connection::open(&source).unwrap();
+    connection.execute_batch(MESSAGE_METADATA_COLUMNS).unwrap();
+    connection
+        .execute_batch(
+            "UPDATE messages SET timestamp = 1700000000.25 WHERE id = 1;
+             UPDATE messages SET timestamp = 1700000001, token_count = 42,
+                 finish_reason = 'stop', reasoning = 'think δ', reasoning_content = 'rc',
+                 reasoning_details = '[{\"type\":\"summary\",\"text\":\"x\"}]' WHERE id = 2;",
+        )
+        .unwrap();
+    drop(connection);
+    let id = SessionId::from_str("20260103_040506_ab12cd").unwrap();
+    let root = temp.path().join("rust-profile");
+    import_python_session(&source, &root, &id).unwrap();
+    assert_eq!(
+        imported_message_metadata(&root),
+        vec![
+            (Some(1_700_000_000.25), None, None, None, None, None),
+            (
+                Some(1_700_000_001.0),
+                Some(42),
+                Some("stop".into()),
+                Some("think δ".into()),
+                Some("rc".into()),
+                Some("[{\"type\":\"summary\",\"text\":\"x\"}]".into()),
+            ),
+        ]
+    );
+}
+
+#[test]
+fn import_without_message_metadata_columns_stores_nulls() {
+    let temp = TempDir::new().unwrap();
+    let source = temp.path().join("python-snapshot.sqlite3");
+    create_snapshot(&source, &[(1, "user", Some("q"))]);
+    let id = SessionId::from_str("20260103_040506_ab12cd").unwrap();
+    let root = temp.path().join("rust-profile");
+    import_python_session(&source, &root, &id).unwrap();
+    assert_eq!(
+        imported_message_metadata(&root),
+        vec![(None, None, None, None, None, None)]
+    );
+}
+
+#[test]
+fn legacy_destination_messages_table_gains_metadata_columns() {
+    let temp = TempDir::new().unwrap();
+    let source = temp.path().join("python-snapshot.sqlite3");
+    create_snapshot(&source, &[(1, "user", Some("q"))]);
+    let root = temp.path().join("rust-profile");
+    std::fs::create_dir_all(&root).unwrap();
+    Connection::open(root.join("sessions.sqlite3"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE messages (sequence INTEGER PRIMARY KEY, session_id TEXT NOT NULL, \
+             payload TEXT NOT NULL);",
+        )
+        .unwrap();
+    let id = SessionId::from_str("20260103_040506_ab12cd").unwrap();
+    import_python_session(&source, &root, &id).unwrap();
+    assert_eq!(imported_message_metadata(&root).len(), 1);
+}
+
+#[test]
+fn malformed_message_metadata_is_rejected_without_writing() {
+    let cases = [
+        (
+            "timestamp = 'yesterday'",
+            "row 1: timestamp is not a finite number",
+        ),
+        (
+            "token_count = -3",
+            "row 1: token_count is not a non-negative integer",
+        ),
+        (
+            "token_count = 1.5",
+            "row 1: token_count is not a non-negative integer",
+        ),
+        ("finish_reason = x'41'", "row 1: finish_reason is not text"),
+        ("reasoning = x'00'", "row 1: reasoning is not text"),
+        (
+            "reasoning_details = '{broken'",
+            "row 1: reasoning_details is not valid JSON",
+        ),
+    ];
+    for (assignment, expected) in cases {
+        let temp = TempDir::new().unwrap();
+        let source = temp.path().join("python-snapshot.sqlite3");
+        create_snapshot(&source, &[(1, "user", Some("q"))]);
+        let connection = Connection::open(&source).unwrap();
+        connection.execute_batch(MESSAGE_METADATA_COLUMNS).unwrap();
+        connection
+            .execute_batch(&format!("UPDATE messages SET {assignment} WHERE id = 1;"))
+            .unwrap();
+        drop(connection);
+        let id = SessionId::from_str("20260103_040506_ab12cd").unwrap();
+        let root = temp.path().join("rust-profile");
+        let error = import_python_session(&source, &root, &id).unwrap_err();
+        assert!(
+            error.to_string().contains(expected),
+            "{assignment}: {error}"
+        );
+        assert!(!root.join("sessions.sqlite3").exists(), "{assignment}");
+    }
+}
