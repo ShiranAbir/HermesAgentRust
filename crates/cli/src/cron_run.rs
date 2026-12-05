@@ -2,10 +2,12 @@
 use std::{path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Timelike, Utc};
+use chrono_tz::Tz;
 use clap::ValueEnum;
 use hermes_config::model::ModelConfig;
 use hermes_contracts::SessionId;
+use hermes_runtime::cron_expression::CronExpression;
 use hermes_runtime::{TurnInput, TurnLimits, run_turn};
 use hermes_sqlite::{CronOutcome, SqliteCronClaims, SqliteSession};
 use serde_json::Value;
@@ -48,7 +50,7 @@ fn occurrence(value: &Value) -> Result<String> {
         .to_rfc3339())
 }
 
-fn job(root: &std::path::Path, id: &str) -> Result<Job> {
+fn job(root: &std::path::Path, id: &str, profile_timezone: Option<&str>) -> Result<Job> {
     let value = lookup(root, id)?;
     let object = value.as_object().context("invalid job")?;
     // Refuse unknown fields instead of silently dropping execution instructions.
@@ -73,6 +75,7 @@ fn job(root: &std::path::Path, id: &str) -> Result<Job> {
         "last_status",
         "last_run_silent",
         "deliver",
+        "timezone",
     ];
     for (key, value) in object {
         ensure!(
@@ -147,6 +150,17 @@ fn job(root: &std::path::Path, id: &str) -> Result<Job> {
         .get("kind")
         .and_then(Value::as_str)
         .context("schedule requires kind")?;
+    let next = object
+        .get("next_run_at")
+        .and_then(Value::as_str)
+        .context("job requires next_run_at")?;
+    let instant = DateTime::parse_from_rfc3339(next)
+        .context("next_run_at must include an offset")?
+        .with_timezone(&Utc);
+    ensure!(
+        kind == "cron" || object.get("timezone").is_none_or(Value::is_null),
+        "job timezone is only supported for cron schedules"
+    );
     match kind {
         "once" => ensure!(
             schedule
@@ -169,7 +183,47 @@ fn job(root: &std::path::Path, id: &str) -> Result<Job> {
                 "interval minutes must be positive"
             );
         }
-        _ => bail!("only one-shot and interval jobs are supported"),
+        "cron" => {
+            ensure!(
+                schedule
+                    .keys()
+                    .all(|k| matches!(k.as_str(), "kind" | "expr" | "display")),
+                "unsupported cron schedule field"
+            );
+            let expression = schedule
+                .get("expr")
+                .and_then(Value::as_str)
+                .context("cron schedule requires expr")?;
+            let expression = CronExpression::parse(expression)
+                .context("unsupported or invalid numeric cron expression")?;
+            let job_timezone = match object.get("timezone") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(zone)) if zone.trim().is_empty() => None,
+                Some(Value::String(zone)) => Some(zone.as_str()),
+                _ => bail!("invalid job timezone"),
+            };
+            let zone_name = job_timezone
+                .or(profile_timezone)
+                .context("cron occurrence verification requires an explicit IANA timezone")?;
+            let zone: Tz = zone_name
+                .parse()
+                .context("cron timezone must be a valid IANA timezone")?;
+            ensure!(
+                instant.second() == 0 && instant.nanosecond() == 0,
+                "cron occurrence must be minute-aligned"
+            );
+            let base = instant
+                .checked_sub_signed(ChronoDuration::minutes(1))
+                .context("cron occurrence is out of range")?;
+            let expected = expression
+                .next_after(base.into(), zone)
+                .context("cannot verify cron occurrence")?;
+            ensure!(
+                expected.with_timezone(&Utc) == instant,
+                "stored next_run_at does not match the cron expression and timezone"
+            );
+        }
+        _ => bail!("only one-shot, interval, and supported numeric cron jobs are supported"),
     }
     if let Some(repeat) = object.get("repeat").filter(|v| !v.is_null()) {
         let repeat = repeat.as_object().context("invalid repeat")?;
@@ -178,7 +232,7 @@ fn job(root: &std::path::Path, id: &str) -> Result<Job> {
             .and_then(Value::as_u64)
             .context("invalid repeat state")?;
         ensure!(
-            repeat.len() == 2 && (kind == "interval" || completed == 0),
+            repeat.len() == 2 && (kind == "interval" || kind == "cron" || completed == 0),
             "unsupported repeat state"
         );
         let times = repeat.get("times").context("invalid repeat times")?;
@@ -190,13 +244,6 @@ fn job(root: &std::path::Path, id: &str) -> Result<Job> {
     if let Some(display) = schedule.get("display") {
         ensure!(display.is_string(), "invalid schedule display");
     }
-    let next = object
-        .get("next_run_at")
-        .and_then(Value::as_str)
-        .context("job requires next_run_at")?;
-    let instant = DateTime::parse_from_rfc3339(next)
-        .context("next_run_at must include an offset")?
-        .with_timezone(&Utc);
     if kind == "once" {
         let run_at = schedule
             .get("run_at")
@@ -225,9 +272,9 @@ fn adapter(error: hermes_runtime::AdapterError) -> anyhow::Error {
 }
 
 pub async fn run(root: PathBuf, id: &str, fixture: Option<PathBuf>) -> Result<()> {
-    let job = job(&root, id)?;
     let config = ModelConfig::parse(&profiles::read_config(&root)?)
         .context("read profile model settings")?;
+    let job = job(&root, id, config.timezone.as_deref())?;
     let tools = Tools::new(false, &[], None, &root);
     let mut model =
         if let Some(path) = fixture {

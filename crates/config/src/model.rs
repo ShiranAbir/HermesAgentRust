@@ -28,6 +28,8 @@ pub struct ModelConfig {
     pub model: Option<String>,
     pub base_url: Option<String>,
     pub api_mode: Option<String>,
+    /// Profile wall-clock timezone used by cron schedules, when explicitly configured.
+    pub timezone: Option<String>,
     /// Selected-profile turn budget, where `usize::MAX` represents unlimited.
     pub max_turns: Option<usize>,
     /// `None` keeps the transport default (enabled, medium).
@@ -104,6 +106,7 @@ impl ModelConfig {
             model: model_name,
             base_url,
             api_mode: model_setting("api_mode"),
+            timezone: field(&root, "timezone").and_then(text),
             max_turns,
             reasoning,
             compression: parse_compression(&root),

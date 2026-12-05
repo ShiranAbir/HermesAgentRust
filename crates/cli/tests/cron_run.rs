@@ -250,6 +250,147 @@ fn python_created_job_defaults_run_and_overrides_fail_closed() {
 }
 
 #[test]
+fn numeric_cron_occurrence_is_verified_before_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("config.yaml"), "timezone: UTC\n").unwrap();
+    let mut job = one_shot();
+    job["schedule"] = json!({"kind":"cron", "expr":"0 12 * * *"});
+    job["next_run_at"] = json!("2030-01-01T12:00:00Z");
+    prepare(root, job.clone());
+    let fixture = root.join("fixture.json");
+    let args = [
+        "cron",
+        "run",
+        "job",
+        "--fixture",
+        fixture.to_str().unwrap(),
+        "--confirm-python-scheduler-stopped",
+    ];
+    let run = cli(root, &args);
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "done\n");
+
+    for (expr, next_run, timezone) in [
+        ("0 13 * * *", "2030-01-01T12:00:00Z", Some("UTC")),
+        ("0 12 * * *", "2030-01-01T12:00:30Z", Some("UTC")),
+        ("0 12 * * MON", "2030-01-01T12:00:00Z", Some("UTC")),
+        ("0 12 * * *", "2030-01-01T12:00:00Z", None),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        if timezone.is_some() {
+            fs::write(root.join("config.yaml"), "timezone: UTC\n").unwrap();
+        }
+        let mut invalid = one_shot();
+        invalid["schedule"] = json!({"kind":"cron", "expr":expr});
+        invalid["next_run_at"] = json!(next_run);
+        if let Some(timezone) = timezone {
+            invalid["timezone"] = json!(timezone);
+        }
+        prepare(root, invalid);
+        let fixture = root.join("fixture.json");
+        let result = cli(
+            root,
+            &[
+                "cron",
+                "run",
+                "job",
+                "--fixture",
+                fixture.to_str().unwrap(),
+                "--confirm-python-scheduler-stopped",
+            ],
+        );
+        assert!(!result.status.success());
+        assert!(!root.join("sessions.sqlite3").exists());
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("config.yaml"), "timezone: UTC\n").unwrap();
+    let mut malformed_zone = one_shot();
+    malformed_zone["schedule"] = json!({"kind":"cron", "expr":"0 12 * * *"});
+    malformed_zone["next_run_at"] = json!("2030-01-01T12:00:00Z");
+    malformed_zone["timezone"] = json!(42);
+    prepare(root, malformed_zone);
+    let fixture = root.join("fixture.json");
+    let result = cli(
+        root,
+        &[
+            "cron",
+            "run",
+            "job",
+            "--fixture",
+            fixture.to_str().unwrap(),
+            "--confirm-python-scheduler-stopped",
+        ],
+    );
+    assert!(!result.status.success());
+    assert!(!root.join("sessions.sqlite3").exists());
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut pinned = one_shot();
+    pinned["schedule"] = json!({"kind":"cron", "expr":"0 9 * * 1-5"});
+    pinned["timezone"] = json!("America/New_York");
+    pinned["next_run_at"] = json!("2030-01-07T09:00:00-05:00");
+    prepare(root, pinned);
+    let fixture = root.join("fixture.json");
+    let run = cli(
+        root,
+        &[
+            "cron",
+            "run",
+            "job",
+            "--fixture",
+            fixture.to_str().unwrap(),
+            "--confirm-python-scheduler-stopped",
+        ],
+    );
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+#[test]
+fn prior_success_unbounded_cron_occurrence_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("config.yaml"), "timezone: UTC\n").unwrap();
+    let mut job = one_shot();
+    job["schedule"] = json!({"kind":"cron", "expr":"0 12 * * *"});
+    job["next_run_at"] = json!("2030-01-02T12:00:00Z");
+    job["last_run_at"] = json!("2030-01-01T12:00:00Z");
+    job["repeat"] = json!({"times":null, "completed":2});
+    prepare(root, job.clone());
+    let before = fs::read(root.join("cron/jobs.json")).unwrap();
+    let fixture = root.join("fixture.json");
+    let result = cli(
+        root,
+        &[
+            "cron",
+            "run",
+            "job",
+            "--fixture",
+            fixture.to_str().unwrap(),
+            "--confirm-python-scheduler-stopped",
+        ],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(before, fs::read(root.join("cron/jobs.json")).unwrap());
+}
+
+#[test]
 fn status_can_inspect_historical_occurrence_and_disabled_job() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
