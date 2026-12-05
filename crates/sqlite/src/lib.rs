@@ -1353,6 +1353,72 @@ impl Session for SqliteSession {
     }
 }
 
+fn tool_call_total(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .map(|message| match message {
+            Message::AssistantToolCalls { calls, .. } => calls.len(),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// Port of upstream's `_bump_session_counters`: every appended message adds one to
+/// `message_count` and each assistant tool call adds one to `tool_call_count`, in the
+/// same transaction as the insert. A session without a metadata row gets one stamped
+/// with `started_at`; a row whose counters are NULL (older import) is recounted from
+/// the stored messages instead of being incremented from an unknown base.
+fn bump_session_counters(
+    transaction: &rusqlite::Transaction<'_>,
+    id: &str,
+    appended: i64,
+    appended_calls: i64,
+) -> Result<(), AdapterError> {
+    if appended == 0 {
+        return Ok(());
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |elapsed| elapsed.as_secs_f64());
+    transaction.execute(
+        "INSERT INTO session_metadata(session_id, started_at) VALUES (?1, ?2) \
+         ON CONFLICT(session_id) DO UPDATE SET started_at = COALESCE(started_at, ?2)",
+        params![id, now],
+    )?;
+    let stored: (Option<i64>, Option<i64>) = transaction.query_row(
+        "SELECT message_count, tool_call_count FROM session_metadata WHERE session_id = ?1",
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if let (Some(_), Some(_)) = stored {
+        transaction.execute(
+            "UPDATE session_metadata SET message_count = message_count + ?2, \
+             tool_call_count = tool_call_count + ?3 WHERE session_id = ?1",
+            params![id, appended, appended_calls],
+        )?;
+        return Ok(());
+    }
+    let mut statement =
+        transaction.prepare("SELECT payload FROM messages WHERE session_id = ?1")?;
+    let payloads = statement
+        .query_map([id], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let stored_messages = payloads
+        .iter()
+        .map(|payload| serde_json::from_str::<Message>(payload))
+        .collect::<Result<Vec<_>, _>>()?;
+    transaction.execute(
+        "UPDATE session_metadata SET message_count = ?2, tool_call_count = ?3 \
+         WHERE session_id = ?1",
+        params![
+            id,
+            count(stored_messages.len() as u64),
+            count(tool_call_total(&stored_messages) as u64)
+        ],
+    )?;
+    Ok(())
+}
+
 fn count(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
@@ -1498,6 +1564,8 @@ impl SqliteSession {
             .iter()
             .map(serde_json::to_string)
             .collect::<Result<Vec<_>, _>>()?;
+        let appended = count(messages.len() as u64);
+        let appended_calls = count(tool_call_total(messages) as u64);
         let path = self.db_path.clone();
         let id = self.id.to_string();
         let finished_call = finished_call.map(str::to_owned);
@@ -1523,6 +1591,7 @@ impl SqliteSession {
                     insert.execute(params![id, payload])?;
                 }
             }
+            bump_session_counters(&transaction, &id, appended, appended_calls)?;
             transaction.commit()?;
             Ok(())
         })

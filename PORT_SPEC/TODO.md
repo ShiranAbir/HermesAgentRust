@@ -137,6 +137,7 @@ Track the port against Nous Research Hermes Agent at
   - [x] Preserve Python session title, model, end reason, and token counters during atomic imports.
   - [x] Preserve Python message timestamps, token counts, finish reasons, and reasoning fields during atomic imports.
   - [x] Preserve Python session cost, billing, cwd/git, origin/chat identifier columns and derived message/tool-call counts during atomic imports.
+  - [x] Maintain `message_count`/`tool_call_count` atomically on every appended message (new and imported sessions), as upstream `_bump_session_counters` does.
   - [ ] Import multimodal content, sidecar-backed snapshots, mapping of preserved reasoning into replayed messages, and the remaining session columns (system prompt, model config, archive/pin flags, activity and compression state); migrate profile and configuration state.
 - [ ] **Model providers and routing.** Inventory every bundled provider and
   port authentication, adapters, streaming, mixed text and tools, retry and
