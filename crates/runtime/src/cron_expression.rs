@@ -57,12 +57,19 @@ impl Field {
                 return Err(CronError::InvalidExpression);
             }
             let (start, end) = if base == "*" {
-                (min, max)
+                (min, if dow && part.contains('/') { 6 } else { max })
             } else if let Some((a, b)) = base.split_once('-') {
                 (parse(a)?, parse(b)?)
             } else {
                 let a = parse(base)?;
-                (a, if part.contains('/') { max } else { a })
+                (
+                    a,
+                    if part.contains('/') {
+                        if dow { 6 } else { max }
+                    } else {
+                        a
+                    },
+                )
             };
             if base.contains('-') && start == end {
                 return Err(CronError::InvalidExpression);
