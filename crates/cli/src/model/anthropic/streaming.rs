@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use super::Block;
-use crate::model::{UsageMode, report_buffered_usage, response_events};
+use crate::model::{UsageMode, report_normalized_usage, response_events};
 
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -179,7 +179,7 @@ pub async fn complete(
                     }
                 };
                 let usage = (!usage.is_empty()).then_some(Value::Object(usage));
-                report_buffered_usage(output, usage.as_ref(), UsageMode::Anthropic).await?;
+                report_normalized_usage(output, usage.as_ref(), UsageMode::Anthropic).await?;
                 return Ok(reply);
             }
             Event::Error => return Err(io::Error::other("model returned a stream error").into()),

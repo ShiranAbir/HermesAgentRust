@@ -69,7 +69,16 @@ fn truncated_anthropic_tool_stream_cannot_dispatch_a_call() {
 fn successful_streams_report_usage_once_after_provider_completion() {
     use serde_json::{Value, json};
 
-    for (mode, path, credential_name, credential, frames, expected_input) in [
+    for (
+        mode,
+        path,
+        credential_name,
+        credential,
+        frames,
+        expected_input,
+        expected_read,
+        expected_write,
+    ) in [
         (
             "chat_completions",
             "/v1/chat/completions",
@@ -78,10 +87,12 @@ fn successful_streams_report_usage_once_after_provider_completion() {
             vec![
                 json!({"choices":[{"index":0,"delta":{"content":"Hello"},"finish_reason":null}]}),
                 json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
-                json!({"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":9,"prompt_tokens_details":{"cached_tokens":20}}}),
+                json!({"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":9,"prompt_tokens_details":{"cached_tokens":20,"cache_write_tokens":3}}}),
                 json!("[DONE]"),
             ],
-            80,
+            77,
+            20,
+            3,
         ),
         (
             "anthropic_messages",
@@ -89,13 +100,15 @@ fn successful_streams_report_usage_once_after_provider_completion() {
             "HERMES_ANTHROPIC_MESSAGES_API_KEY",
             "stream-anthropic-key",
             vec![
-                json!({"type":"message_start","message":{"role":"assistant","usage":{"input_tokens":80,"cache_read_input_tokens":20}}}),
+                json!({"type":"message_start","message":{"role":"assistant","usage":{"input_tokens":80,"cache_read_input_tokens":20,"cache_creation_input_tokens":4}}}),
                 json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"Hello"}}),
                 json!({"type":"content_block_stop","index":0}),
                 json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":9}}),
                 json!({"type":"message_stop"}),
             ],
             80,
+            20,
+            4,
         ),
         (
             "codex_responses",
@@ -104,9 +117,11 @@ fn successful_streams_report_usage_once_after_provider_completion() {
             "stream-responses-key",
             vec![
                 json!({"type":"response.output_text.delta","delta":"Hello"}),
-                json!({"type":"response.completed","response":{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Hello"}]}],"usage":{"input_tokens":100,"output_tokens":9,"input_tokens_details":{"cached_tokens":20}}}}),
+                json!({"type":"response.completed","response":{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Hello"}]}],"usage":{"input_tokens":100,"output_tokens":9,"input_tokens_details":{"cached_tokens":20,"cache_write_tokens":3}}}}),
             ],
-            80,
+            77,
+            20,
+            3,
         ),
     ] {
         let home = tempfile::tempdir().unwrap();
@@ -185,6 +200,14 @@ fn successful_streams_report_usage_once_after_provider_completion() {
             "mode={mode}"
         );
         assert_eq!(usage_events[0]["output_tokens"], 9, "mode={mode}");
+        assert_eq!(
+            usage_events[0]["cache_read_tokens"], expected_read,
+            "mode={mode}"
+        );
+        assert_eq!(
+            usage_events[0]["cache_write_tokens"], expected_write,
+            "mode={mode}"
+        );
         assert!(
             events
                 .iter()
@@ -197,30 +220,45 @@ fn successful_streams_report_usage_once_after_provider_completion() {
 fn buffered_provider_usage_is_emitted_once_in_normalized_json_events() {
     use serde_json::{Value, json};
 
-    for (mode, path, credential_name, credential, usage, expected_input) in [
+    for (
+        mode,
+        path,
+        credential_name,
+        credential,
+        usage,
+        expected_input,
+        expected_read,
+        expected_write,
+    ) in [
         (
             "chat_completions",
             "/v1/chat/completions",
             "HERMES_CHAT_COMPLETIONS_API_KEY",
             "test-chat-key",
-            json!({"prompt_tokens":100,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":20}}),
-            80,
+            json!({"prompt_tokens":100,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":20,"cache_write_tokens":3}}),
+            77,
+            20,
+            3,
         ),
         (
             "anthropic_messages",
             "/v1/messages",
             "HERMES_ANTHROPIC_MESSAGES_API_KEY",
             "test-anthropic-key",
-            json!({"input_tokens":80,"output_tokens":5,"cache_read_input_tokens":20}),
+            json!({"input_tokens":80,"output_tokens":5,"cache_read_input_tokens":20,"cache_creation_input_tokens":4}),
             80,
+            20,
+            4,
         ),
         (
             "codex_responses",
             "/v1/responses",
             "HERMES_RESPONSES_API_KEY",
             "test-responses-key",
-            json!({"input_tokens":100,"output_tokens":5,"input_tokens_details":{"cached_tokens":20}}),
-            80,
+            json!({"input_tokens":100,"output_tokens":5,"input_tokens_details":{"cached_tokens":20,"cache_write_tokens":3}}),
+            77,
+            20,
+            3,
         ),
     ] {
         let home = tempfile::tempdir().unwrap();
@@ -294,6 +332,14 @@ fn buffered_provider_usage_is_emitted_once_in_normalized_json_events() {
             "mode={mode}"
         );
         assert_eq!(usage_events[0]["output_tokens"], 5, "mode={mode}");
+        assert_eq!(
+            usage_events[0]["cache_read_tokens"], expected_read,
+            "mode={mode}"
+        );
+        assert_eq!(
+            usage_events[0]["cache_write_tokens"], expected_write,
+            "mode={mode}"
+        );
         assert!(
             events
                 .iter()

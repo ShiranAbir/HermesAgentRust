@@ -153,7 +153,12 @@ def check_case(binary: Path, normalize_usage, provider: str, usage: dict, api_mo
     if len(usage_events) != 1:
         raise AssertionError(f"{provider}: expected one usage event, got {usage_events!r}")
     actual = usage_events[0]
-    want = {"input_tokens": expected.input_tokens, "output_tokens": expected.output_tokens}
+    want = {
+        "input_tokens": expected.input_tokens,
+        "output_tokens": expected.output_tokens,
+        "cache_read_tokens": expected.cache_read_tokens,
+        "cache_write_tokens": expected.cache_write_tokens,
+    }
     got = {key: actual[key] for key in want}
     if got != want:
         raise AssertionError(f"{provider} {usage!r}: Rust {got!r} != pinned Python {want!r}")
@@ -172,7 +177,7 @@ def main() -> None:
     )
     check_case(
         args.rust_binary, normalize_usage, "anthropic_messages",
-        {"input_tokens": "80", "output_tokens": 5.9, "cache_read_input_tokens": "20"},
+        {"input_tokens": "80", "output_tokens": 5.9, "cache_read_input_tokens": "20", "cache_creation_input_tokens": 4},
     )
     check_case(
         args.rust_binary, normalize_usage, "codex_responses",
@@ -184,17 +189,17 @@ def main() -> None:
     )
     check_case(
         args.rust_binary, normalize_usage, "chat_completions",
-        {"prompt_tokens": "100", "completion_tokens": 5.9, "prompt_tokens_details": {"cached_tokens": "20"}},
+        {"prompt_tokens": "100", "completion_tokens": 5.9, "prompt_tokens_details": {"cached_tokens": "20", "cache_write_tokens": 3}},
         streaming=True,
     )
     check_case(
         args.rust_binary, normalize_usage, "anthropic_messages",
-        {"input_tokens": "80", "output_tokens": 5.9, "cache_read_input_tokens": "20"},
+        {"input_tokens": "80", "output_tokens": 5.9, "cache_read_input_tokens": "20", "cache_creation_input_tokens": 4},
         streaming=True,
     )
     check_case(
         args.rust_binary, normalize_usage, "codex_responses",
-        {"input_tokens": "100", "output_tokens": 5.9, "input_tokens_details": {"cached_tokens": "20"}},
+        {"input_tokens": "100", "output_tokens": 5.9, "input_tokens_details": {"cached_tokens": "20", "cache_write_tokens": 3}},
         streaming=True,
     )
 

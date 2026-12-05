@@ -8,7 +8,9 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use hermes_contracts::{EffectDisposition, Message, ModelReply, SessionId, ToolCall, TurnEvent};
+use hermes_contracts::{
+    EffectDisposition, Message, ModelReply, SessionId, TokenUsage, ToolCall, TurnEvent,
+};
 use tokio::sync::mpsc;
 use tokio::time::Sleep;
 use tokio_util::sync::CancellationToken;
@@ -41,20 +43,9 @@ impl TextOutput<'_> {
         Ok(())
     }
 
-    /// Report provider supplied token counts for one completed buffered response.
-    pub async fn report_usage(
-        &mut self,
-        input_tokens: u64,
-        output_tokens: u64,
-    ) -> Result<(), TurnError> {
-        emit(
-            self.events,
-            TurnEvent::Usage {
-                input_tokens,
-                output_tokens,
-            },
-        )
-        .await
+    /// Report provider supplied token counts for one completed response.
+    pub async fn report_usage(&mut self, usage: TokenUsage) -> Result<(), TurnError> {
+        emit(self.events, TurnEvent::Usage { counts: usage }).await
     }
 }
 

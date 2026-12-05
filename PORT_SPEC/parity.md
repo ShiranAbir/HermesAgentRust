@@ -649,10 +649,11 @@ configuration, environment interpolation, and model inference remain open.
 
 Completed buffered Chat Completions, Anthropic Messages, and OpenAI Responses
 calls emit a JSON `usage` runtime event with uncached `input_tokens` and
-`output_tokens`. Chat Completions and Responses subtract cache read and write
-counts from the supplied input count. Anthropic supplies the uncached input
-count directly. These events leave plain CLI output and stored transcripts
-unchanged.
+`output_tokens`. Usage events also include `cache_read_tokens` and
+`cache_write_tokens` from the provider's usage fields. Chat Completions and
+Responses subtract those counts from the supplied input count. Anthropic
+supplies the uncached input count directly. These events leave plain CLI
+output and stored transcripts unchanged.
 
 Successful streams also emit normalized usage when their providers supply it.
 Chat Completions can report usage in a frame with no choices. Anthropic
@@ -663,8 +664,9 @@ successful terminal response. Failed streams emit no usage event.
 The adapters compare counter normalization with the pinned Python
 `agent.usage_pricing.normalize_usage`, including integer strings, fractional
 counters, missing or invalid counters, and cached input. Rust caps counters
-at `u64::MAX`. Cache count reporting, pricing, and persistent accounting
-remain open. The script exercises buffered and streamed replies.
+at `u64::MAX`. Cache tiers, provider-specific billing adjustments, pricing,
+and persistent accounting remain open. The script exercises buffered and
+streamed replies.
 
 ```sh
 /path/to/hermes-upstream/.venv/bin/python tests/provider_usage_differential.py \
