@@ -147,7 +147,8 @@ Track the port against Nous Research Hermes Agent at
     protected head and token-budget tail with intact tool pairs, the upstream
     summary request, and a durable replacement history that resumes without
     removing stored rows.
-  - [ ] Finish context compaction: pre-summary tool-result pruning, summary
+  - [x] Project eligible old generic tool results before the compaction window is chosen.
+  - [ ] Finish context compaction: remaining tool-result pruning, summary
     sampling for oversized input, task-snapshot and anchor sections, the
     failure fallback and anti-thrash state.
   - [x] Send compaction summary requests through the Anthropic Messages and

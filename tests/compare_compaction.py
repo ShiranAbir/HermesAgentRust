@@ -83,6 +83,16 @@ def trailing_tool_round(rounds, size):
     return messages
 
 
+def generic_old_tool_result():
+    messages = [
+        user("lookup this item"),
+        call_message("lookup", [("old_lookup", "fixture_echo", {"text": "old"})]),
+        tool("old_lookup", "x" * 400),
+    ]
+    messages.extend(chat(50, 10))
+    return messages
+
+
 def unicode_chat():
     text = "Привет мир 你好世界 emoji \U0001F600 quote'\" back\\slash\ttab\nnewline "
     return [user(f"{index}: " + text * 120) if index % 2 == 0 else assistant(f"{index}: " + text * 120)
@@ -106,6 +116,7 @@ SCENARIOS = [
     ("plain chat protect_first_n 0", chat(50, 10), {"context_length": 20000, "protect_first_n": 0}),
     ("plain chat protect_last_n 4", chat(50, 10), {"context_length": 20000, "protect_last_n": 4}),
     ("tool batches", tool_flow(24, 18), {"context_length": 20000}),
+    ("generic old tool result", generic_old_tool_result(), {"context_length": 20000}),
     ("trailing tool round", trailing_tool_round(22, 18), {"context_length": 20000}),
     ("unicode and quoting", unicode_chat(), {"context_length": 20000}),
     ("no user turns", no_user_session(), {"context_length": 20000}),
@@ -252,7 +263,10 @@ def compare(name, messages, settings, module, binary, directory, summary_body):
     rs = run_rust(binary, directory, messages, settings)
     for key in ("threshold_tokens", "tail_token_budget", "estimated_tokens", "should_compact"):
         assert py[key] == rs[key], f"{name}: {key} Python {py[key]} != Rust {rs[key]}"
-    assert py["pruned_tool_results"] == 0, f"{name}: scenario must not exercise the unported tool-result prune"
+    if name == "generic old tool result":
+        assert py["pruned_tool_results"] > 0, f"{name}: did not exercise old tool-result pruning"
+    else:
+        assert py["pruned_tool_results"] == 0, f"{name}: unexpected tool-result pruning"
     py_window = py["window"]
     rs_window = [rs["window"]["start"], rs["window"]["end"]] if rs["window"] else None
     assert py_window == rs_window, f"{name}: window Python {py_window} != Rust {rs_window}"
@@ -278,8 +292,11 @@ def main():
         os.environ["HERMES_HOME"] = str(directory / "home")
         sys.path.insert(0, str(args.upstream))
         import agent.context_compressor as module
+        import tools.results as results
 
         module._today_for_prompt = lambda: TODAY
+        # This Rust port does not yet archive tool outputs; compare the deterministic projection itself.
+        results._archive_backend = lambda: None
         for name, messages, settings in SCENARIOS:
             py, _ = compare(name, messages, settings_for(settings), module, args.rust_binary, directory, SUMMARY_STUB)
             print(f"PASS {name}: threshold={py['threshold_tokens']} estimated={py['estimated_tokens']} "
