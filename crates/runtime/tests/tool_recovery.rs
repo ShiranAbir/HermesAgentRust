@@ -98,6 +98,7 @@ async fn retry_uses_persisted_intent_and_skips_recorded_results() {
     let limits = || TurnLimits {
         max_model_calls: 2,
         timeout: Duration::from_secs(5),
+        compaction: None,
     };
     let calls = ["first", "second"].map(|id| ToolCall {
         id: id.into(),

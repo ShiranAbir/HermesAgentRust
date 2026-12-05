@@ -100,6 +100,7 @@ async fn exhaustion_after_tool_result_preserves_durable_history_without_another_
         TurnLimits {
             max_model_calls: 1,
             timeout: Duration::from_secs(5),
+            compaction: None,
         },
     )
     .await;

@@ -12,7 +12,14 @@ use serde::Deserialize;
 #[derive(Deserialize)]
 struct Step {
     expected_messages: Option<Vec<Message>>,
-    reply: ModelReply,
+    #[serde(default)]
+    reply: Option<ModelReply>,
+    /// A compaction step: the summary text returned for one summarizer request.
+    #[serde(default)]
+    summary: Option<String>,
+    /// Exact `[system, typed turns..., user]` request this summary step must receive.
+    #[serde(default)]
+    expected_request: Option<Vec<serde_json::Value>>,
 }
 
 pub struct FixtureModel(VecDeque<Step>);
@@ -33,6 +40,9 @@ impl Model for FixtureModel {
         messages: &[Message],
         _output: &mut hermes_runtime::TextOutput<'_>,
     ) -> Result<ModelReply, AdapterError> {
+        if self.0.front().is_some_and(|step| step.summary.is_some()) {
+            return Err(io::Error::other("model fixture expected a summary request").into());
+        }
         let step = self.0.pop_front().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -44,6 +54,19 @@ impl Model for FixtureModel {
         {
             return Err(io::Error::other("transcript differs from model fixture").into());
         }
-        Ok(step.reply)
+        step.reply
+            .ok_or_else(|| io::Error::other("model fixture step has no reply").into())
+    }
+
+    async fn summarize(&mut self, messages: &[serde_json::Value]) -> Result<String, AdapterError> {
+        let Some(step) = self.0.pop_front().filter(|step| step.summary.is_some()) else {
+            return Err(io::Error::other("model fixture has no summary step").into());
+        };
+        if let Some(expected) = step.expected_request
+            && expected != messages
+        {
+            return Err(io::Error::other("summary request differs from model fixture").into());
+        }
+        Ok(step.summary.unwrap_or_default())
     }
 }

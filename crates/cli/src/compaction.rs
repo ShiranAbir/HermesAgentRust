@@ -1,0 +1,85 @@
+use std::io::{self, Write};
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
+use hermes_config::model::ModelConfig;
+use hermes_contracts::Message;
+use hermes_runtime::compaction::{self, CompactionPolicy};
+use serde_json::json;
+
+/// Build the runtime policy from `compression.*` and `model.context_length`.
+pub fn policy(config: &ModelConfig) -> CompactionPolicy {
+    let defaults = CompactionPolicy::default();
+    let compression = &config.compression;
+    CompactionPolicy {
+        enabled: compression.enabled.unwrap_or(true),
+        threshold_percent: compression.threshold.unwrap_or(defaults.threshold_percent),
+        threshold_tokens_cap: compression.threshold_tokens,
+        protect_first_n: compression
+            .protect_first_n
+            .unwrap_or(defaults.protect_first_n),
+        protect_last_n: compression
+            .protect_last_n
+            .unwrap_or(defaults.protect_last_n),
+        context_length: config.context_length.unwrap_or(defaults.context_length),
+        max_tokens: config.max_tokens,
+        today: chrono::Local::now().format("%Y-%m-%d").to_string(),
+        ..defaults
+    }
+}
+
+/// Settings accepted by `hermes compaction plan`, mirroring the upstream compressor arguments.
+pub struct PlanArgs {
+    pub messages: PathBuf,
+    pub context_length: u64,
+    pub threshold: f64,
+    pub threshold_tokens: Option<u64>,
+    pub max_tokens: Option<u64>,
+    pub protect_first_n: usize,
+    pub protect_last_n: usize,
+    pub today: String,
+}
+
+/// Print the trigger decision, kept window and summary request for a stored transcript.
+pub fn plan(args: PlanArgs) -> Result<()> {
+    let messages: Vec<Message> = serde_json::from_reader(io::BufReader::new(
+        std::fs::File::open(&args.messages).context("open messages")?,
+    ))
+    .context("parse messages")?;
+    let policy = CompactionPolicy {
+        threshold_percent: args.threshold,
+        threshold_tokens_cap: args.threshold_tokens,
+        protect_first_n: args.protect_first_n,
+        protect_last_n: args.protect_last_n,
+        context_length: args.context_length,
+        max_tokens: args.max_tokens,
+        today: args.today,
+        ..CompactionPolicy::default()
+    };
+    let window = compaction::plan_window(&messages, &policy);
+    let request = window
+        .as_ref()
+        .map(|window| compaction::build_summary_request(window, &policy))
+        .transpose()
+        .map_err(|error| anyhow::anyhow!("summary request: {error:?}"))?;
+    let report = json!({
+        "threshold_tokens": policy.threshold_tokens(),
+        "tail_token_budget": policy.tail_token_budget(),
+        "estimated_tokens": compaction::estimate_messages_tokens(&messages),
+        "should_compact": policy.should_compact(&messages),
+        "window": window.as_ref().map(|window| json!({
+            "start": window.start,
+            "end": window.end,
+            "tail_start": window.tail_start,
+            "previous_summary": window.previous_summary,
+        })),
+        "request": request,
+        "compacted": window.as_ref().map(|window| {
+            compaction::assemble(&messages, window, "SUMMARY BODY")
+        }),
+    });
+    let mut stdout = io::stdout().lock();
+    serde_json::to_writer(&mut stdout, &report)?;
+    writeln!(stdout)?;
+    Ok(())
+}

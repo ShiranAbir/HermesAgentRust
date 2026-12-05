@@ -70,6 +70,41 @@ impl Completions {
         })
     }
 
+    /// One non-streaming, tool-less summary call (`_call_summary_llm`: no `max_tokens`).
+    async fn summarize(&self, messages: &[Value]) -> Result<String, AdapterError> {
+        let body = json!({"model": self.model, "messages": messages});
+        let mut request = self.client.post(self.endpoint.clone()).json(&body);
+        if let Some(key) = &self.key {
+            request = request.bearer_auth(key);
+        }
+        let response = request.send().await.map_err(reqwest::Error::without_url)?;
+        if !response.status().is_success() {
+            return Err(
+                io::Error::other(format!("model HTTP status {}", response.status())).into(),
+            );
+        }
+        let body = read_response(response).await?;
+        let completion: Completion = serde_json::from_slice(&body)
+            .map_err(|_| io::Error::other("invalid model response"))?;
+        let choice = completion
+            .choices
+            .into_iter()
+            .next()
+            .ok_or_else(|| io::Error::other("model response has no choices"))?;
+        if choice
+            .finish_reason
+            .as_deref()
+            .is_some_and(|reason| reason.eq_ignore_ascii_case("length"))
+        {
+            return Err(io::Error::other("summary was truncated").into());
+        }
+        choice
+            .message
+            .content
+            .filter(|text| !text.trim().is_empty())
+            .ok_or_else(|| io::Error::other("summary response was empty").into())
+    }
+
     async fn complete(
         &self,
         history: &[Message],
@@ -393,6 +428,17 @@ impl Model for ChatModel {
             Self::Completions(model) => model.complete(messages, output).await,
             Self::Messages(model) => model.complete(messages, output).await,
             Self::Responses(model) => model.complete(messages, output).await,
+        }
+    }
+
+    async fn summarize(&mut self, messages: &[Value]) -> Result<String, AdapterError> {
+        match self {
+            Self::Fixture(model) => model.summarize(messages).await,
+            Self::Completions(model) => model.summarize(messages).await,
+            // Anthropic Messages and Responses compaction requests are not ported yet.
+            Self::Messages(_) | Self::Responses(_) => {
+                Err(io::Error::other("summary requests are not supported on this API mode").into())
+            }
         }
     }
 }

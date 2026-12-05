@@ -13,6 +13,16 @@ pub enum ReasoningConfig {
 
 const VALID_EFFORTS: [&str; 7] = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
 
+/// `compression.*` settings of the pinned `DEFAULT_CONFIG`; `None` keeps the upstream default.
+#[derive(Default)]
+pub struct CompressionConfig {
+    pub enabled: Option<bool>,
+    pub threshold: Option<f64>,
+    pub threshold_tokens: Option<u64>,
+    pub protect_first_n: Option<usize>,
+    pub protect_last_n: Option<usize>,
+}
+
 #[derive(Default)]
 pub struct ModelConfig {
     pub model: Option<String>,
@@ -22,6 +32,43 @@ pub struct ModelConfig {
     pub max_turns: Option<usize>,
     /// `None` keeps the transport default (enabled, medium).
     pub reasoning: Option<ReasoningConfig>,
+    pub compression: CompressionConfig,
+    /// `model.context_length`: the window used by the compaction trigger.
+    pub context_length: Option<u64>,
+    /// `model.max_tokens`: the output reservation subtracted from the window.
+    pub max_tokens: Option<u64>,
+}
+
+fn positive(node: &Yaml<'_>) -> Option<u64> {
+    match scalar(node)? {
+        Scalar::Integer(value) if value > 0 => u64::try_from(value).ok(),
+        _ => None,
+    }
+}
+
+fn parse_compression(root: &Yaml<'_>) -> CompressionConfig {
+    let Some(section) = field(root, "compression") else {
+        return CompressionConfig::default();
+    };
+    let number = |key| match field(section, key).and_then(scalar)? {
+        Scalar::FloatingPoint(value) => Some(value.into_inner()),
+        Scalar::Integer(value) => Some(value as f64),
+        _ => None,
+    };
+    let count = |key| match field(section, key).and_then(scalar)? {
+        Scalar::Integer(value) => usize::try_from(value).ok(),
+        _ => None,
+    };
+    CompressionConfig {
+        enabled: match field(section, "enabled").and_then(scalar) {
+            Some(Scalar::Boolean(value)) => Some(value),
+            _ => None,
+        },
+        threshold: number("threshold").filter(|value| value.is_finite()),
+        threshold_tokens: field(section, "threshold_tokens").and_then(positive),
+        protect_first_n: count("protect_first_n"),
+        protect_last_n: count("protect_last_n"),
+    }
 }
 
 impl ModelConfig {
@@ -59,6 +106,13 @@ impl ModelConfig {
             api_mode: model_setting("api_mode"),
             max_turns,
             reasoning,
+            compression: parse_compression(&root),
+            context_length: model
+                .and_then(|model| field(model, "context_length"))
+                .and_then(positive),
+            max_tokens: model
+                .and_then(|model| field(model, "max_tokens"))
+                .and_then(positive),
         })
     }
 }
@@ -205,6 +259,23 @@ mod tests {
             Some(usize::MAX)
         );
         assert_eq!(ModelConfig::parse("model: test").unwrap().max_turns, None);
+    }
+
+    #[test]
+    fn parses_compression_and_window_settings() {
+        let config = ModelConfig::parse(
+            "model: {default: m, context_length: 128000, max_tokens: 4096}\ncompression: {enabled: false, threshold: 0.6, threshold_tokens: 50000, protect_first_n: 2, protect_last_n: 5}",
+        )
+        .unwrap();
+        assert_eq!(config.context_length, Some(128_000));
+        assert_eq!(config.max_tokens, Some(4096));
+        assert_eq!(config.compression.enabled, Some(false));
+        assert_eq!(config.compression.threshold, Some(0.6));
+        assert_eq!(config.compression.threshold_tokens, Some(50_000));
+        assert_eq!(config.compression.protect_first_n, Some(2));
+        assert_eq!(config.compression.protect_last_n, Some(5));
+        let defaults = ModelConfig::parse("model: m").unwrap();
+        assert!(defaults.compression.enabled.is_none() && defaults.context_length.is_none());
     }
 
     #[test]

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod approval;
+pub mod compaction;
 
 use std::collections::HashSet;
 use std::error::Error;
@@ -26,6 +27,12 @@ pub trait Model: Send {
         messages: &[Message],
         output: &mut TextOutput<'_>,
     ) -> Result<ModelReply, AdapterError>;
+
+    /// Answer a context-compaction request: `[system, typed turns..., user]` wire messages sent
+    /// without tools. Models that cannot summarize keep the default and skip compaction.
+    async fn summarize(&mut self, _messages: &[serde_json::Value]) -> Result<String, AdapterError> {
+        Err("this model cannot summarize for context compaction".into())
+    }
 }
 
 /// Collects live text deltas while forwarding them to the turn renderer.
@@ -100,10 +107,21 @@ pub trait ToolDispatcher: Sync {
 
 /// A store provides one active writer lease per session.
 #[async_trait]
-pub trait Session: Sync {
+pub trait Session: Send + Sync {
     fn id(&self) -> &SessionId;
     async fn load(&self) -> Result<Vec<Message>, AdapterError>;
     async fn append(&mut self, messages: &[Message]) -> Result<(), AdapterError>;
+    /// The persisted compaction replacing the first stored rows in model history.
+    /// Stored rows are never removed; sessions without compaction support keep none.
+    async fn compaction(&self) -> Result<Option<compaction::Compaction>, AdapterError> {
+        Ok(None)
+    }
+    async fn save_compaction(
+        &mut self,
+        _compaction: &compaction::Compaction,
+    ) -> Result<(), AdapterError> {
+        Ok(())
+    }
     async fn started_tool(&self) -> Result<Option<String>, AdapterError>;
     /// Commit the start of an external invocation. Reject any existing start.
     async fn start_tool(&mut self, call_id: &str) -> Result<(), AdapterError>;
@@ -144,6 +162,8 @@ fn adapter(operation: &'static str) -> impl FnOnce(AdapterError) -> TurnError {
 pub struct TurnLimits {
     pub max_model_calls: usize,
     pub timeout: Duration,
+    /// Automatic context compaction; `None` sends the stored history unchanged.
+    pub compaction: Option<compaction::CompactionPolicy>,
 }
 
 pub enum TurnInput {
@@ -182,6 +202,15 @@ pub async fn run_turn(
         () = &mut deadline => return Err(TurnError::Deadline),
         result = session.load() => result.map_err(adapter("load session"))?,
     };
+    // Rows stay stored; a persisted compaction only changes what the model reads.
+    let mut stored_base = transcript.len();
+    let persisted = session
+        .compaction()
+        .await
+        .map_err(adapter("load compaction"))?;
+    transcript = compaction::apply(transcript, persisted.as_ref());
+    let mut view_base = transcript.len();
+    let mut compaction_tried = false;
     let last_user = transcript
         .iter()
         .rposition(|message| matches!(message, Message::User { .. }));
@@ -244,6 +273,40 @@ pub async fn run_turn(
     }
 
     for _ in 0..limits.max_model_calls {
+        if let Some(policy) = &limits.compaction
+            && !compaction_tried
+            && policy.should_compact(&transcript)
+        {
+            // One attempt per turn: a failed or ineffective compaction must not repeat every call.
+            compaction_tried = true;
+            if let Some(window) = compaction::plan_window(&transcript, policy)
+                && let Ok(request) = compaction::build_summary_request(&window, policy)
+            {
+                let summary = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Err(TurnError::Cancelled),
+                    () = &mut deadline => return Err(TurnError::Deadline),
+                    summary = model.summarize(&request) => summary,
+                };
+                if let Ok(summary) = summary
+                    && !summary.trim().is_empty()
+                {
+                    let replacement = compaction::assemble(&transcript, &window, &summary);
+                    let covered = stored_base + (transcript.len() - view_base);
+                    let record = compaction::Compaction {
+                        covered,
+                        messages: replacement.clone(),
+                    };
+                    session
+                        .save_compaction(&record)
+                        .await
+                        .map_err(adapter("save compaction"))?;
+                    transcript = replacement;
+                    stored_base = covered;
+                    view_base = transcript.len();
+                }
+            }
+        }
         let step = async {
             let mut output = TextOutput {
                 events: &events,

@@ -138,6 +138,14 @@ Track the port against Nous Research Hermes Agent at
   - [x] Send the selected profile’s SOUL.md in Chat Completions CLI turns.
   - [x] Send the selected profile’s SOUL.md in Anthropic Messages and Responses CLI turns.
   - [x] Configure the chat model-call budget through the selected profile or CLI.
+  - [x] Compact long Chat Completions history: the `compression.*` trigger, the
+    protected head and token-budget tail with intact tool pairs, the upstream
+    summary request, and a durable replacement history that resumes without
+    removing stored rows.
+  - [ ] Finish context compaction: pre-summary tool-result pruning, summary
+    sampling for oversized input, task-snapshot and anchor sections, the
+    failure fallback and anti-thrash state, and Anthropic Messages and
+    Responses summary requests.
 - [ ] **Gateway, scheduling, and protocols.** Port session ownership, messaging
   adapters, gateway APIs, stdio and WebSocket JSON-RPC, ACP, cron, and PTY
   transport. Verify auth, framing, delivery, duplicate suppression, and restart.
