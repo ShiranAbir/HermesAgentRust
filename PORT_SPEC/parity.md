@@ -1245,7 +1245,7 @@ differential test applies to this distinct storage contract.
 scheduling or delivery. It supports five numeric fields with wildcards, lists,
 ascending ranges, and steps, using IANA wall time and the pinned Python fold and
 gap behavior. Expressions with names, aliases, equal or descending ranges,
-weekday 7 with a step, seconds, years, and special day modifiers are rejected
+weekday 7 with a step, steps starting at the field maximum, seconds, years, and special day modifiers are rejected
 explicitly. An impossible schedule returns a separate no-occurrence error after
 50 years. The generated reference fixtures use croniter 6.2.4 and the pinned
 `cron/jobs.py::compute_next_run` wall-clock algorithm; timezone database versions

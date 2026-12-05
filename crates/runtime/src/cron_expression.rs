@@ -62,6 +62,9 @@ impl Field {
                 (parse(a)?, parse(b)?)
             } else {
                 let a = parse(base)?;
+                if part.contains('/') && a == if dow { 6 } else { max } {
+                    return Err(CronError::InvalidExpression);
+                }
                 (
                     a,
                     if part.contains('/') {
