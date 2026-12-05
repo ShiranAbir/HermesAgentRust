@@ -14,6 +14,13 @@ pub struct CronClaim {
     pub token: String,
 }
 
+/// Terminal outcome of an explicitly claimed occurrence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CronOutcome {
+    Succeeded,
+    Failed,
+}
+
 /// Profile-scoped claim storage. A claim remains until explicitly released,
 /// including across process termination; it never expires automatically.
 #[derive(Clone)]
@@ -31,6 +38,12 @@ impl SqliteCronClaims {
                     job_id TEXT PRIMARY KEY NOT NULL CHECK(length(job_id) > 0),
                     occurrence TEXT NOT NULL CHECK(length(occurrence) > 0),
                     token TEXT NOT NULL CHECK(length(token) > 0)
+                );
+                CREATE TABLE IF NOT EXISTS cron_outcomes (
+                    job_id TEXT NOT NULL,
+                    occurrence TEXT NOT NULL,
+                    outcome TEXT NOT NULL CHECK(outcome IN ('succeeded', 'failed')),
+                    PRIMARY KEY(job_id, occurrence)
                 );",
             )?;
             Ok(Self { db_path })
@@ -60,8 +73,10 @@ impl SqliteCronClaims {
         let path = self.db_path.clone();
         tokio::task::spawn_blocking(move || {
             let inserted = connect(&path)?.execute(
-                "INSERT INTO cron_claims(job_id, occurrence, token) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(job_id) DO NOTHING",
+                "INSERT INTO cron_claims(job_id, occurrence, token)
+                 SELECT ?1, ?2, ?3 WHERE NOT EXISTS (
+                     SELECT 1 FROM cron_outcomes WHERE job_id = ?1 AND occurrence = ?2
+                 ) ON CONFLICT(job_id) DO NOTHING",
                 params![claim.job_id, claim.occurrence, claim.token],
             )?;
             Ok((inserted == 1).then_some(claim))
@@ -101,6 +116,67 @@ impl SqliteCronClaims {
                 "DELETE FROM cron_claims WHERE job_id = ?1 AND occurrence = ?2 AND token = ?3",
                 params![claim.job_id, claim.occurrence, claim.token],
             )? == 1)
+        })
+        .await?
+    }
+    /// Atomically record a terminal outcome and release the exact claim. A stale
+    /// claim returns false and cannot alter the current owner or any outcome.
+    /// Both success and failure fence automatic replay of this occurrence.
+    pub async fn finish(
+        &self,
+        claim: &CronClaim,
+        outcome: CronOutcome,
+    ) -> Result<bool, AdapterError> {
+        let path = self.db_path.clone();
+        let claim = claim.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut connection = connect(&path)?;
+            let transaction = connection.transaction()?;
+            let removed = transaction.execute(
+                "DELETE FROM cron_claims WHERE job_id = ?1 AND occurrence = ?2 AND token = ?3",
+                params![claim.job_id, claim.occurrence, claim.token],
+            )?;
+            if removed == 1 {
+                let value = match outcome {
+                    CronOutcome::Succeeded => "succeeded",
+                    CronOutcome::Failed => "failed",
+                };
+                transaction.execute(
+                    "INSERT INTO cron_outcomes(job_id, occurrence, outcome) VALUES (?1, ?2, ?3)",
+                    params![claim.job_id, claim.occurrence, value],
+                )?;
+            }
+            transaction.commit()?;
+            Ok(removed == 1)
+        })
+        .await?
+    }
+
+    /// Inspect a terminal occurrence without changing its replay fence.
+    pub async fn outcome(
+        &self,
+        job_id: &str,
+        occurrence: &str,
+    ) -> Result<Option<CronOutcome>, AdapterError> {
+        let path = self.db_path.clone();
+        let job_id = job_id.to_owned();
+        let occurrence = occurrence.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let value: Option<String> = connect(&path)?
+                .query_row(
+                    "SELECT outcome FROM cron_outcomes WHERE job_id = ?1 AND occurrence = ?2",
+                    params![job_id, occurrence],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match value.as_deref() {
+                None => Ok(None),
+                Some("succeeded") => Ok(Some(CronOutcome::Succeeded)),
+                Some("failed") => Ok(Some(CronOutcome::Failed)),
+                Some(_) => {
+                    Err(io::Error::new(io::ErrorKind::InvalidData, "invalid cron outcome").into())
+                }
+            }
         })
         .await?
     }
