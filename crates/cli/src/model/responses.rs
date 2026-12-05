@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, env, io};
+use std::{
+    collections::{BTreeMap, HashSet},
+    env, io,
+};
 
 use anyhow::{Result, ensure};
 use futures_util::StreamExt;
@@ -76,7 +79,7 @@ impl Responses {
     ) -> Result<ModelReply, AdapterError> {
         let tools_enabled = !self.tools.is_empty();
         let input = responses_input(history, tools_enabled)?;
-        let mut body = json!({"model": self.model, "input": input, "store": false});
+        let mut body = json!({"model": self.model, "input": input, "store": false, "include": ["reasoning.encrypted_content"]});
         if let Some(prompt) = &self.system_prompt {
             body["instructions"] = json!(prompt);
         }
@@ -114,8 +117,10 @@ impl Responses {
         let usage = response.usage.clone();
         let mut text_parts = Vec::new();
         let mut calls = Vec::new();
-        for item in response.output {
+        let mut reasoning = Vec::new();
+        for (index, item) in response.output.into_iter().enumerate() {
             match item.kind.as_str() {
+                "reasoning" => reasoning.extend(capture_reasoning(&item, index)),
                 "message" if item.role.as_deref().is_none_or(|r| r == "assistant") => {
                     let parts: Vec<String> = item
                         .content
@@ -160,6 +165,7 @@ impl Responses {
             let reply = ModelReply::ToolCalls {
                 calls,
                 content: nonempty_text(text_parts),
+                reasoning,
             };
             report_normalized_usage(output, usage.as_ref(), UsageMode::Responses).await?;
             return Ok(reply);
@@ -175,6 +181,7 @@ impl Responses {
             .ok_or_else(|| io::Error::other("Responses API returned no text"))?;
         let reply = ModelReply::Text {
             chunks: vec![content],
+            reasoning,
         };
         report_normalized_usage(output, usage.as_ref(), UsageMode::Responses).await?;
         Ok(reply)
@@ -337,9 +344,11 @@ impl Responses {
             );
         }
         let mut calls = Vec::new();
+        let mut reasoning = Vec::new();
         let mut terminal_text = String::new();
-        for item in completed_items.into_values() {
+        for (index, item) in completed_items {
             match item.kind.as_str() {
+                "reasoning" => reasoning.extend(capture_reasoning(&item, index)),
                 "message" if item.role.as_deref().is_none_or(|r| r == "assistant") => {
                     let item_text = item
                         .content
@@ -394,6 +403,7 @@ impl Responses {
             let reply = ModelReply::ToolCalls {
                 calls,
                 content: None,
+                reasoning,
             };
             report_normalized_usage(output, usage.as_ref(), UsageMode::Responses).await?;
             return Ok(reply);
@@ -402,7 +412,10 @@ impl Responses {
             output.push(terminal_text).await?;
         }
         report_normalized_usage(output, usage.as_ref(), UsageMode::Responses).await?;
-        Ok(ModelReply::Text { chunks: Vec::new() })
+        Ok(ModelReply::Text {
+            chunks: Vec::new(),
+            reasoning,
+        })
     }
 }
 
@@ -426,15 +439,25 @@ fn nonempty_text(parts: Vec<String>) -> Option<String> {
 
 fn responses_input(history: &[Message], tools_enabled: bool) -> io::Result<Vec<Value>> {
     let mut input = Vec::new();
+    let mut seen = HashSet::new();
     for message in history {
         match message {
             Message::User { content } => {
                 input.push(json!({"type":"message","role":"user","content":content}))
             }
-            Message::Assistant { content } => {
+            Message::Assistant { content, reasoning } => {
+                let replayed = replay_reasoning(reasoning, &mut seen);
+                let follower = replayed.is_empty() || !content.trim().is_empty();
+                input.extend(replayed);
+                let content = if follower { content.as_str() } else { " " };
                 input.push(json!({"type":"message","role":"assistant","content":content}))
             }
-            Message::AssistantToolCalls { calls, content } if tools_enabled => {
+            Message::AssistantToolCalls {
+                calls,
+                content,
+                reasoning,
+            } if tools_enabled => {
+                input.extend(replay_reasoning(reasoning, &mut seen));
                 if let Some(content) = content.as_ref().filter(|s| !s.trim().is_empty()) {
                     input.push(json!({"type":"message","role":"assistant","content":content}));
                 }
@@ -459,6 +482,74 @@ fn responses_input(history: &[Message], tools_enabled: bool) -> io::Result<Vec<V
         }
     }
     Ok(input)
+}
+
+/// Mirrors `_capture_encrypted_item`: keep reasoning items that carry an
+/// encrypted blob (skipping transient `rs_tmp_` ids) with their output index.
+fn capture_reasoning(item: &OutputItem, index: usize) -> Option<Value> {
+    let encrypted = item
+        .encrypted_content
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())?;
+    if item
+        .id
+        .as_deref()
+        .is_some_and(|id| id.starts_with("rs_tmp_"))
+    {
+        return None;
+    }
+    let mut raw =
+        json!({"type": "reasoning", "encrypted_content": encrypted, "_codex_output_index": index});
+    if let Some(id) = item.id.as_deref().filter(|s| !s.trim().is_empty()) {
+        raw["id"] = json!(id);
+    }
+    if let Some(summary) = &item.summary {
+        raw["summary"] = summary
+            .iter()
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .map(|text| json!({"type": "summary_text", "text": text}))
+            .collect();
+    }
+    Some(raw)
+}
+
+/// Mirrors `_replay_reasoning_items` plus `_preflight_encrypted`: drop
+/// blob-less or duplicate-id items, strip `id` and Hermes provenance fields,
+/// and order by the captured output index.
+fn replay_reasoning(items: &[Value], seen: &mut HashSet<String>) -> Vec<Value> {
+    let mut wire = Vec::new();
+    for item in items {
+        let Some(encrypted) = item
+            .get("encrypted_content")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        else {
+            continue;
+        };
+        if let Some(id) = item
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            && !seen.insert(id.to_owned())
+        {
+            continue;
+        }
+        let index = item
+            .get("_codex_output_index")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let summary = item
+            .get("summary")
+            .filter(|v| v.is_array())
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+        wire.push((
+            index,
+            json!({"type":"reasoning","encrypted_content":encrypted,"summary":summary}),
+        ));
+    }
+    wire.sort_by_key(|(index, _)| *index);
+    wire.into_iter().map(|(_, item)| item).collect()
 }
 
 fn parse_tool_call(id: String, name: String, arguments: &str) -> io::Result<ToolCall> {
@@ -495,6 +586,8 @@ struct OutputItem {
     name: Option<String>,
     arguments: Option<String>,
     content: Option<Vec<OutputPart>>,
+    encrypted_content: Option<String>,
+    summary: Option<Vec<Value>>,
 }
 #[derive(Deserialize)]
 struct OutputPart {

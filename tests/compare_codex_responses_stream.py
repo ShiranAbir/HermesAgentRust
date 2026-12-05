@@ -20,22 +20,27 @@ TOOL = {"type": "function", "function": {
 }}
 SOUL = "Respond as a concise field researcher."
 EVENTS_TOOL = [
-    {"type": "response.output_item.added", "output_index": 0, "item": {
-        "type": "message", "id": "msg_a", "role": "assistant", "phase": "final_answer", "content": []}},
-    {"type": "response.output_text.delta", "output_index": 0, "item_id": "msg_a", "delta": "I will check."},
     {"type": "response.output_item.done", "output_index": 0, "item": {
+        "type": "reasoning", "id": "rs_1", "encrypted_content": "blob-one",
+        "summary": [{"type": "summary_text", "text": "plan"}]}},
+    {"type": "response.output_item.added", "output_index": 1, "item": {
+        "type": "message", "id": "msg_a", "role": "assistant", "phase": "final_answer", "content": []}},
+    {"type": "response.output_text.delta", "output_index": 1, "item_id": "msg_a", "delta": "I will check."},
+    {"type": "response.output_item.done", "output_index": 1, "item": {
         "type": "message", "id": "msg_a", "role": "assistant", "status": "completed", "phase": "final_answer",
         "content": [{"type": "output_text", "text": "I will check."}]}},
-    {"type": "response.output_item.added", "output_index": 1, "item": {
+    {"type": "response.output_item.added", "output_index": 2, "item": {
         "type": "function_call", "id": "fc_stream", "call_id": "call_stream", "name": "fixture_echo", "arguments": ""}},
-    {"type": "response.function_call_arguments.delta", "output_index": 1, "item_id": "fc_stream",
+    {"type": "response.function_call_arguments.delta", "output_index": 2, "item_id": "fc_stream",
      "delta": '{"text":"Echo result"}'},
-    {"type": "response.output_item.done", "output_index": 1, "item": {
+    {"type": "response.output_item.done", "output_index": 2, "item": {
         "type": "function_call", "id": "fc_stream", "call_id": "call_stream", "name": "fixture_echo",
         "arguments": '{"text":"Echo result"}', "status": "completed"}},
     {"type": "response.completed", "response": {"status": "completed", "output": None}},
 ]
 EVENTS_TEXT = [
+    {"type": "response.output_item.done", "output_index": 0, "item": {
+        "type": "reasoning", "id": "rs_2", "encrypted_content": "blob-two", "summary": []}},
     {"type": "response.output_text.delta", "delta": "Done."},
     {"type": "response.completed", "response": {"status": "completed", "output": None}},
 ]
@@ -72,12 +77,17 @@ assert first.finish_reason == "tool_calls"
 messages.append({"role":"assistant", "content":first.content, "tool_calls":[
     {"id":call.id, "type":"function", "function":{"name":call.name, "arguments":call.arguments}}
     for call in first.tool_calls
-]})
+], "codex_reasoning_items":first.provider_data["codex_reasoning_items"]})
 messages.extend({"role":"tool", "tool_call_id":call.id, "content":"Echo result"} for call in first.tool_calls)
 second_request = request_for(messages)
 second = normalize(events_text)
-print(json.dumps({"inputs":[first_request["input"], second_request["input"]],
-                  "instructions":[first_request["instructions"], second_request["instructions"]],
+messages.append({"role":"assistant", "content":second.content,
+                 "codex_reasoning_items":second.provider_data["codex_reasoning_items"]})
+messages.append({"role":"user", "content":"Again"})
+third_request = request_for(messages)
+print(json.dumps({"inputs":[first_request["input"], second_request["input"], third_request["input"]],
+                  "include":first_request["include"],
+                  "instructions":[first_request["instructions"], second_request["instructions"], third_request["instructions"]],
                   "tools":response_tools, "answer":second.content}))
 '''
 
@@ -91,6 +101,8 @@ def compare(upstream: Path, binary: Path, root: Path, with_soul: bool):
             request = json.loads(self.rfile.read(int(self.headers["content-length"])))
             requests.append(request)
             frames = EVENTS_TOOL if len(requests) == 1 else EVENTS_TEXT
+            if len(requests) == 3:
+                frames = EVENTS_TEXT[1:]
             payload = "".join(f"data: {json.dumps(frame)}\n\n" for frame in frames).encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -118,23 +130,27 @@ def compare(upstream: Path, binary: Path, root: Path, with_soul: bool):
             env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT") if key in os.environ}
             env["OPENAI_API_KEY"] = "ambient-key-must-not-win"
             env["HERMES_RESPONSES_API_KEY"] = "test-only-key"
-            result = subprocess.run([str(binary), "--state-dir", str(state), "chat", "-q", "Hi",
-                *profile_selection,
-                "--model", MODEL, "--base-url", base, "--api-mode", "codex_responses", "--fixture-tools", "--stream", "--json"],
-                env=env, text=True, capture_output=True, check=True)
+            def chat(query, *resume):
+                return subprocess.run([str(binary), "--state-dir", str(state), "chat", "-q", query,
+                    *resume, *profile_selection,
+                    "--model", MODEL, "--base-url", base, "--api-mode", "codex_responses", "--fixture-tools", "--stream", "--json"],
+                    env=env, text=True, capture_output=True, check=True)
+            session = json.loads(chat("Hi").stdout.splitlines()[-1])["session_id"]
+            result = chat("Again", "--resume", session)
         finally:
             server.shutdown()
             thread.join()
 
     expected = json.loads(subprocess.check_output([sys.executable, "-c", REFERENCE,
         json.dumps([MODEL, TOOL, EVENTS_TOOL, EVENTS_TEXT, SOUL if with_soul else None])], cwd=upstream, text=True))
-    check_equal("stream request flag", [request["stream"] for request in requests], [True, True])
+    check_equal("stream request flag", [request["stream"] for request in requests], [True] * 3)
     check_equal("streamed Responses input replay", [request["input"] for request in requests], expected["inputs"])
     if with_soul:
         check_equal("streamed Responses instructions", [request["instructions"] for request in requests], expected["instructions"])
     else:
         check_equal("streamed Responses keeps prior no-SOUL body",
-                    ["instructions" in request for request in requests], [False, False])
+                    ["instructions" in request for request in requests], [False] * 3)
+    check_equal("Responses include", [request["include"] for request in requests], [expected["include"]] * 3)
     check_equal("Responses function schemas", requests[0]["tools"], expected["tools"])
     check_equal("committed response", json.loads(result.stdout.splitlines()[-1])["response"], expected["answer"])
 
@@ -150,7 +166,7 @@ def main():
     check_equal("upstream HEAD", subprocess.check_output(["git", "-C", str(upstream), "rev-parse", "HEAD"], text=True).strip(), UPSTREAM)
     with TemporaryDirectory(prefix="hermes-responses-stream-parity-") as directory:
         compare(upstream, binary, Path(directory).resolve(), args.soul)
-    print("Streamed Responses text, function completion/replay, terminal handling, and schemas agree with pinned Python Hermes.")
+    print("Streamed Responses text, reasoning replay across resume, function completion/replay, terminal handling, and schemas agree with pinned Python Hermes.")
 
 
 if __name__ == "__main__":

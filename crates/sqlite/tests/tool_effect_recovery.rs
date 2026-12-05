@@ -126,6 +126,7 @@ async fn recovery_after_cancellation_or_failed_result_commit() {
         let mut model = ModelStep {
             expected: vec![user.clone()],
             reply: Some(ModelReply::ToolCalls {
+                reasoning: Vec::new(),
                 calls: calls.clone(),
                 content: Some("I will inspect the result first.".into()),
             }),
@@ -161,6 +162,7 @@ async fn recovery_after_cancellation_or_failed_result_commit() {
         let mut expected = vec![
             user,
             Message::AssistantToolCalls {
+                reasoning: Vec::new(),
                 calls,
                 content: Some("I will inspect the result first.".into()),
             },
@@ -188,6 +190,7 @@ async fn recovery_after_cancellation_or_failed_result_commit() {
             &mut ModelStep {
                 expected: expected.clone(),
                 reply: Some(ModelReply::Text {
+                    reasoning: Vec::new(),
                     chunks: vec!["done".into()],
                 }),
             },
@@ -208,6 +211,7 @@ async fn recovery_after_cancellation_or_failed_result_commit() {
         assert_eq!(fs::read_to_string(log).unwrap(), "started\nwaiting\n");
         assert_eq!(reopened.started_tool().await.unwrap(), None);
         expected.push(Message::Assistant {
+            reasoning: Vec::new(),
             content: "done".into(),
         });
         assert_eq!(reopened.load().await.unwrap(), expected);
@@ -252,6 +256,7 @@ async fn cancellation_during_approval_leaves_no_execution_checkpoint() {
         &mut ModelStep {
             expected: vec![user.clone()],
             reply: Some(ModelReply::ToolCalls {
+                reasoning: Vec::new(),
                 calls: calls.clone(),
                 content: None,
             }),
@@ -283,6 +288,7 @@ async fn cancellation_during_approval_leaves_no_execution_checkpoint() {
     let expected = vec![
         user,
         Message::AssistantToolCalls {
+            reasoning: Vec::new(),
             calls,
             content: None,
         },
@@ -294,6 +300,7 @@ async fn cancellation_during_approval_leaves_no_execution_checkpoint() {
         &mut ModelStep {
             expected,
             reply: Some(ModelReply::Text {
+                reasoning: Vec::new(),
                 chunks: vec!["blocked".into()],
             }),
         },
@@ -350,6 +357,7 @@ async fn scope_and_approval_refusals_precede_the_next_approved_call() {
     let expected = vec![
         user.clone(),
         Message::AssistantToolCalls {
+            reasoning: Vec::new(),
             calls: calls.clone(),
             content: None,
         },
@@ -363,6 +371,7 @@ async fn scope_and_approval_refusals_precede_the_next_approved_call() {
         &mut ModelStep {
             expected: vec![user],
             reply: Some(ModelReply::ToolCalls {
+                reasoning: Vec::new(),
                 calls,
                 content: None,
             }),
@@ -396,6 +405,7 @@ async fn scope_and_approval_refusals_precede_the_next_approved_call() {
         &mut ModelStep {
             expected,
             reply: Some(ModelReply::Text {
+                reasoning: Vec::new(),
                 chunks: vec!["done".into()],
             }),
         },

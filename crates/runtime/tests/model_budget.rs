@@ -56,6 +56,7 @@ impl Model for OneCallModel {
         self.0 += 1;
         assert_eq!(self.0, 1, "budget must stop before another model request");
         Ok(ModelReply::ToolCalls {
+            reasoning: Vec::new(),
             calls: vec![ToolCall {
                 id: "call_1".into(),
                 name: "echo".into(),
@@ -112,6 +113,7 @@ async fn exhaustion_after_tool_result_preserves_durable_history_without_another_
                 content: "question".into(),
             },
             Message::AssistantToolCalls {
+                reasoning: Vec::new(),
                 calls: vec![ToolCall {
                     id: "call_1".into(),
                     name: "echo".into(),

@@ -110,6 +110,7 @@ async fn retry_uses_persisted_intent_and_skips_recorded_results() {
         fail_second: true,
     };
     let mut model = Script(Some(ModelReply::ToolCalls {
+        reasoning: Vec::new(),
         calls: calls.to_vec(),
         content: None,
     }));
@@ -141,6 +142,7 @@ async fn retry_uses_persisted_intent_and_skips_recorded_results() {
     let result = run_turn(
         &mut reopened,
         &mut Script(Some(ModelReply::Text {
+            reasoning: Vec::new(),
             chunks: vec!["done".into()],
         })),
         &resumed,
