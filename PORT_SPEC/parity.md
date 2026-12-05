@@ -749,8 +749,10 @@ injection scanning remain open.
 `hermes skills list` reads bounded metadata from the selected profile’s
 `skills/` tree and supports JSON output. Local directory and file opens
 refuse links. The pinned catalog comparison checks shared name, description,
-and category fields. Other sources, filters, installation, and invocation
-remain open.
+and category fields. `--enabled-only` follows global and platform disable lists.
+The `all` and `local` sources expose profile-local results. The hub and builtin
+source flags return empty results until their catalogs are ported. Skill
+installation and invocation remain open.
 
 Authenticated gateway chat uses the same profile persona reader in all three
 provider modes. The pinned gateway comparison verifies that unauthorized
