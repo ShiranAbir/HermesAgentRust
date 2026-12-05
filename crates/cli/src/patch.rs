@@ -103,20 +103,19 @@ fn apply(
         content.replacen(edit.old, edit.new, count)
     } else {
         let spans = line_trimmed_matches(content, edit.old)?;
-        if spans.is_empty() {
-            return Err(io::Error::other(
-                "Could not find a match for old_string in the file",
-            ));
+        if !spans.is_empty() {
+            if spans_overlap(&spans) {
+                return Err(io::Error::other(
+                    "line_trimmed matches overlap; provide more context to identify a safe edit",
+                ));
+            }
+            if spans.len() > 1 && !edit.all {
+                return Err(ambiguous_match_error());
+            }
+            build_line_trimmed_result(content, edit.old, edit.new, &spans)?
+        } else {
+            build_whitespace_normalized_result(content, edit.old, edit.new, edit.all)?
         }
-        if spans_overlap(&spans) {
-            return Err(io::Error::other(
-                "line_trimmed matches overlap; provide more context to identify a safe edit",
-            ));
-        }
-        if spans.len() > 1 && !edit.all {
-            return Err(ambiguous_match_error());
-        }
-        build_line_trimmed_result(content, edit.old, edit.new, &spans)?
     };
     write_file::validate_text(&changed)?;
     write_file::validate_syntax(&edit.path, &changed)?;
@@ -188,6 +187,179 @@ fn line_trimmed_matches(content: &str, pattern: &str) -> io::Result<Vec<(usize, 
     Ok(matches)
 }
 
+/// Map the next normalized byte boundary back to the original content. Both
+/// strings are traversed monotonically, with a collapsed whitespace run mapped
+/// to its full original span. No per-character index table is retained.
+fn original_boundary_for_normalized(
+    content: &str,
+    target: usize,
+    original: &mut usize,
+    normalized: &mut usize,
+) -> io::Result<usize> {
+    while *normalized < target {
+        let ch = content[*original..]
+            .chars()
+            .next()
+            .ok_or_else(|| io::Error::other("invalid normalized match boundary"))?;
+        if matches!(ch, ' ' | '\t') {
+            *original += ch.len_utf8();
+            while let Some(next) = content[*original..].chars().next() {
+                if !matches!(next, ' ' | '\t') {
+                    break;
+                }
+                *original += next.len_utf8();
+            }
+            *normalized += 1;
+        } else {
+            *original += ch.len_utf8();
+            *normalized += ch.len_utf8();
+        }
+    }
+    if *normalized == target {
+        Ok(*original)
+    } else {
+        Err(io::Error::other("invalid normalized match boundary"))
+    }
+}
+
+fn visit_whitespace_normalized_matches(
+    content: &str,
+    normalized: &str,
+    pattern: &str,
+    mut visit: impl FnMut((usize, usize)) -> io::Result<bool>,
+) -> io::Result<usize> {
+    let mut original = 0;
+    let mut normalized_offset = 0;
+    let mut count = 0;
+    for (start, matched) in normalized.match_indices(pattern) {
+        let end = start + matched.len();
+        let original_start = original_boundary_for_normalized(
+            content,
+            start,
+            &mut original,
+            &mut normalized_offset,
+        )?;
+        let original_end =
+            original_boundary_for_normalized(content, end, &mut original, &mut normalized_offset)?;
+        count += 1;
+        if !visit((original_start, original_end))? {
+            break;
+        }
+    }
+    Ok(count)
+}
+
+/// Python's third precise strategy collapses runs of spaces/tabs to one space
+/// and then searches literally. Count/size first, then emit from a second
+/// monotone scan so even replace_all with a short anchor stores no span vector.
+fn build_whitespace_normalized_result(
+    content: &str,
+    pattern: &str,
+    replacement: &str,
+    replace_all: bool,
+) -> io::Result<String> {
+    let normalized = collapse_horizontal_whitespace(content);
+    let normalized_pattern = collapse_horizontal_whitespace(pattern);
+    let mut removed = 0usize;
+    let mut added = 0usize;
+    let mut first = None;
+    let count = visit_whitespace_normalized_matches(
+        content,
+        &normalized,
+        &normalized_pattern,
+        |(start, end)| {
+            if !replace_all && first.is_some() {
+                return Ok(false);
+            }
+            removed = removed
+                .checked_add(end - start)
+                .ok_or_else(file_size_error)?;
+            let region = &content[start..end];
+            let allow_reindent = !match_starts_mid_line(content, start, end);
+            added = added
+                .checked_add(replacement_size(
+                    region,
+                    pattern,
+                    replacement,
+                    allow_reindent,
+                )?)
+                .ok_or_else(file_size_error)?;
+            first.get_or_insert((start, end));
+            Ok(true)
+        },
+    )?;
+    if count == 0 {
+        return Err(io::Error::other(
+            "Could not find a match for old_string in the file",
+        ));
+    }
+    if !replace_all && count > 1 {
+        return Err(ambiguous_match_error());
+    }
+    let output_size = content
+        .len()
+        .checked_sub(removed)
+        .and_then(|size| size.checked_add(added))
+        .ok_or_else(file_size_error)?;
+    ensure_file_size(output_size)?;
+
+    let mut output = String::with_capacity(output_size);
+    let mut cursor = 0;
+    if replace_all {
+        visit_whitespace_normalized_matches(
+            content,
+            &normalized,
+            &normalized_pattern,
+            |(start, end)| -> io::Result<bool> {
+                output.push_str(&content[cursor..start]);
+                let region = &content[start..end];
+                let allow_reindent = !match_starts_mid_line(content, start, end);
+                for_each_replacement_piece(
+                    region,
+                    pattern,
+                    replacement,
+                    allow_reindent,
+                    |piece| {
+                        output.push_str(piece);
+                        Ok(())
+                    },
+                )?;
+                cursor = end;
+                Ok(true)
+            },
+        )?;
+    } else if let Some((start, end)) = first {
+        output.push_str(&content[..start]);
+        let region = &content[start..end];
+        let allow_reindent = !match_starts_mid_line(content, start, end);
+        for_each_replacement_piece(region, pattern, replacement, allow_reindent, |piece| {
+            output.push_str(piece);
+            Ok(())
+        })?;
+        cursor = end;
+    }
+    output.push_str(&content[cursor..]);
+    debug_assert_eq!(output.len(), output_size);
+    Ok(output)
+}
+
+fn collapse_horizontal_whitespace(text: &str) -> String {
+    let mut normalized = String::with_capacity(text.len());
+    let mut in_run = false;
+    for ch in text.chars() {
+        if matches!(ch, ' ' | '\t') {
+            if !in_run {
+                normalized.push(' ');
+            }
+            in_run = true;
+        } else {
+            normalized.push(ch);
+            in_run = false;
+        }
+    }
+    normalized
+}
+
 fn spans_overlap(spans: &[(usize, usize)]) -> bool {
     spans.windows(2).any(|pair| pair[0].1 > pair[1].0)
 }
@@ -234,13 +406,30 @@ fn indentation<'old, 'file>(
     }
 }
 
+fn match_starts_mid_line(content: &str, start: usize, end: usize) -> bool {
+    let mut first_line_start = start;
+    for line in content[start..end].split('\n') {
+        if !line.trim().is_empty() {
+            let line_start = content[..first_line_start]
+                .rfind('\n')
+                .map_or(0, |index| index + 1);
+            return !content[line_start..first_line_start]
+                .trim_matches([' ', '\t', '\r'])
+                .is_empty();
+        }
+        first_line_start += line.len() + 1;
+    }
+    false
+}
+
 fn for_each_replacement_piece(
     region: &str,
     old: &str,
     new: &str,
+    allow_reindent: bool,
     mut visit: impl FnMut(&str) -> io::Result<()>,
 ) -> io::Result<()> {
-    let plan = indentation(region, old);
+    let plan = allow_reindent.then(|| indentation(region, old)).flatten();
     for (index, line) in new.split('\n').enumerate() {
         if index > 0 {
             visit("\n")?;
@@ -260,9 +449,9 @@ fn for_each_replacement_piece(
     Ok(())
 }
 
-fn replacement_size(region: &str, old: &str, new: &str) -> io::Result<usize> {
+fn replacement_size(region: &str, old: &str, new: &str, allow_reindent: bool) -> io::Result<usize> {
     let mut length = 0usize;
-    for_each_replacement_piece(region, old, new, |piece| {
+    for_each_replacement_piece(region, old, new, allow_reindent, |piece| {
         length = length
             .checked_add(piece.len())
             .ok_or_else(file_size_error)?;
@@ -284,7 +473,7 @@ fn build_line_trimmed_result(
             .checked_add(start - cursor)
             .ok_or_else(file_size_error)?;
         ensure_file_size(output_size)?;
-        let replacement = replacement_size(&content[start..end], old, new)?;
+        let replacement = replacement_size(&content[start..end], old, new, true)?;
         output_size = output_size
             .checked_add(replacement)
             .ok_or_else(file_size_error)?;
@@ -301,7 +490,7 @@ fn build_line_trimmed_result(
     cursor = 0;
     for &(start, end) in spans {
         append_bounded(&mut output, &content[cursor..start], limit)?;
-        for_each_replacement_piece(&content[start..end], old, new, |piece| {
+        for_each_replacement_piece(&content[start..end], old, new, true, |piece| {
             append_bounded(&mut output, piece, limit)
         })?;
         cursor = end;
@@ -365,7 +554,10 @@ fn redact(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_line_trimmed_result, line_trimmed_matches, spans_overlap};
+    use super::{
+        build_line_trimmed_result, build_whitespace_normalized_result, line_trimmed_matches,
+        spans_overlap,
+    };
     use crate::read_file::MAX_FILE_BYTES;
 
     #[test]
@@ -404,6 +596,51 @@ mod tests {
         assert_eq!(spans.len(), 2);
         assert!(spans_overlap(&spans));
         assert!(!spans_overlap(&[(0, 2), (2, 4)]));
+    }
+
+    #[test]
+    fn whitespace_normalized_match_replaces_the_original_whitespace_span() {
+        let content = "let\tvalue  =\t1;\n";
+        let pattern = "let value = 1;";
+        assert_eq!(
+            build_whitespace_normalized_result(content, pattern, "let value = 2;", false).unwrap(),
+            "let value = 2;\n"
+        );
+    }
+
+    #[test]
+    fn whitespace_normalized_mapping_keeps_unicode_offsets_valid() {
+        let content = "π =\t1";
+        assert_eq!(
+            build_whitespace_normalized_result(content, "π = 1", "π = 2", false).unwrap(),
+            "π = 2"
+        );
+    }
+
+    #[test]
+    fn whitespace_normalized_match_maps_full_runs_at_both_boundaries() {
+        let content = "a\t  b";
+        assert_eq!(
+            build_whitespace_normalized_result(content, "a b", "x", false).unwrap(),
+            "x"
+        );
+        let content = "prefix foo \t  suffix";
+        assert_eq!(
+            build_whitespace_normalized_result(content, "foo ", "bar", false).unwrap(),
+            "prefix barsuffix"
+        );
+    }
+
+    #[test]
+    fn whitespace_normalized_replacement_reanchors_only_at_line_boundaries() {
+        assert_eq!(
+            build_whitespace_normalized_result("    a  b\n", " a b", " a c", false).unwrap(),
+            "    a c\n"
+        );
+        assert_eq!(
+            build_whitespace_normalized_result("prefix  a  b\n", " a b", " a c", false).unwrap(),
+            "prefix a c\n"
+        );
     }
 
     #[test]

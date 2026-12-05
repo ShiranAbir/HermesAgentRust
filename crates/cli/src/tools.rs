@@ -101,7 +101,7 @@ impl Tool {
             }),
             Self::Patch { .. } => json!({
                 "name": self.name(),
-                "description": "Replace a unique literal string in an existing UTF-8 workspace file and return a unified diff. Use replace_all to edit every matching location. Requires approval.",
+                "description": "Replace text in an existing UTF-8 workspace file, matching exact text first and then line-trimmed or collapsed spaces/tabs. Returns a unified diff. Use replace_all to edit every matching location. Requires approval.",
                 "parameters": {
                     "type": "object",
                     "properties": {
