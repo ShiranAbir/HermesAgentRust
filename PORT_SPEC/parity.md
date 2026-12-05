@@ -1201,3 +1201,16 @@ history. Compare the request bodies with:
 Other upstream strategies are recorded as open: `tail_mode: legacy`
 (0.20 x threshold tail), micro-compaction, native Responses compaction,
 external context engines and per-model `model_thresholds`.
+
+## Pure cron due planning primitives
+
+`hermes_runtime::cron_planning` provides deterministic, side-effect-free planning
+for normalized interval and one-shot occurrences. It computes elapsed-time interval
+advances, one-shot recovery grace, interval grace, and tentative due/missed plans.
+The caller supplies effective catch-up policy, eligibility after claim and occurrence
+checks, and any one-shot hold or outage extension. A plan is not authorization to
+execute: a scheduler must persist repairs and claims and enforce fencing atomically.
+Cron expressions, resolving naive timestamps and IANA timezone transitions, missing
+next-run recovery, store access, claims, ledger writes, execution and delivery remain
+unimplemented. Fixed-offset arithmetic cannot model a timezone transition. No scheduler
+is activated by these primitives.

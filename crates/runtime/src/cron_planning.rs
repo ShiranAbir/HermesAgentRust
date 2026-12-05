@@ -52,6 +52,101 @@ pub fn dispatch_lateness(lateness_seconds: f64, grace_seconds: i64) -> &'static 
     }
 }
 
+/// Schedule forms supported by the pure due planner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Schedule {
+    Interval { minutes: i64 },
+    Once,
+}
+
+/// Inputs already resolved by the scheduler after its store and claim checks.
+/// `eligible` must account for enabled/state/pause, claims, occurrence fencing,
+/// pending slots and one-shot dispatch limits. A false value cannot dispatch.
+#[derive(Debug, Clone, Copy)]
+pub struct DueInput {
+    pub schedule: Schedule,
+    pub next_run: DateTime<FixedOffset>,
+    pub eligible: bool,
+    pub manual: bool,
+    /// Effective catch-up policy, after applying per-job and profile settings.
+    pub catch_up: bool,
+    /// Effective interval grace override in seconds, if present.
+    pub grace_override_seconds: Option<u64>,
+    /// A qualifying dispatch hold or outage extends one-shot eligibility.
+    pub oneshot_grace_extended: bool,
+}
+
+/// A tentative decision, never a claim or authorization to execute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DuePlan {
+    Ineligible,
+    Future,
+    /// Invalid interval or time arithmetic; the scheduler must investigate.
+    NeedsRecovery,
+    /// An eligible occurrence, with an optional provisional interval advancement.
+    Due {
+        provisional_next: Option<DateTime<FixedOffset>>,
+    },
+    /// The scheduler should skip this occurrence and handle its ledger/retirement.
+    Missed {
+        provisional_next: Option<DateTime<FixedOffset>>,
+    },
+}
+
+/// Plan one already-normalized occurrence. Callers must still acquire durable claims,
+/// apply writes atomically and perform all execution-time fencing before dispatch.
+/// Cron expressions, malformed/naive timestamps, timezone transitions and recovery
+/// of missing next-run values are outside this planner's contract.
+pub fn plan_due(now: DateTime<FixedOffset>, input: DueInput) -> DuePlan {
+    if !input.eligible {
+        return DuePlan::Ineligible;
+    }
+    if matches!(input.schedule, Schedule::Interval { minutes } if minutes <= 0) {
+        return DuePlan::NeedsRecovery;
+    }
+    if input.next_run > now {
+        return DuePlan::Future;
+    }
+    let lateness = now.signed_duration_since(input.next_run);
+    match input.schedule {
+        Schedule::Once => {
+            if lateness > Duration::seconds(120) && !input.catch_up && !input.oneshot_grace_extended
+            {
+                DuePlan::Missed {
+                    provisional_next: None,
+                }
+            } else {
+                DuePlan::Due {
+                    provisional_next: None,
+                }
+            }
+        }
+        Schedule::Interval { minutes } => {
+            let grace = input
+                .grace_override_seconds
+                .map(|seconds| seconds.max(120).min(i64::MAX as u64) as i64)
+                .unwrap_or_else(|| interval_grace_seconds(minutes));
+            if input.manual || lateness <= Duration::try_seconds(grace).unwrap_or(Duration::MAX) {
+                return DuePlan::Due {
+                    provisional_next: None,
+                };
+            }
+            let Some(next) = next_interval(now, None, minutes) else {
+                return DuePlan::NeedsRecovery;
+            };
+            if input.catch_up {
+                DuePlan::Due {
+                    provisional_next: Some(next),
+                }
+            } else {
+                DuePlan::Missed {
+                    provisional_next: Some(next),
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -88,5 +183,122 @@ mod tests {
         assert_eq!(dispatch_lateness(300.0, 600), "on_time");
         assert_eq!(dispatch_lateness(600.0, 600), "late");
         assert_eq!(dispatch_lateness(601.0, 600), "catch_up");
+    }
+    #[test]
+    fn due_plans_interval_misses_and_manual_triggers() {
+        let now = time("2030-01-01T10:00:00Z");
+        let mut input = DueInput {
+            schedule: Schedule::Interval { minutes: 10 },
+            next_run: now - Duration::seconds(301),
+            eligible: true,
+            manual: false,
+            catch_up: false,
+            grace_override_seconds: None,
+            oneshot_grace_extended: false,
+        };
+        let next = Some(now + Duration::minutes(10));
+        assert_eq!(
+            plan_due(now, input),
+            DuePlan::Missed {
+                provisional_next: next
+            }
+        );
+        input.catch_up = true;
+        assert_eq!(
+            plan_due(now, input),
+            DuePlan::Due {
+                provisional_next: next
+            }
+        );
+        input.manual = true;
+        assert_eq!(
+            plan_due(now, input),
+            DuePlan::Due {
+                provisional_next: None
+            }
+        );
+        input.manual = false;
+        input.next_run = now - Duration::seconds(300);
+        assert_eq!(
+            plan_due(now, input),
+            DuePlan::Due {
+                provisional_next: None
+            }
+        );
+        input.next_run = now + Duration::seconds(1);
+        assert_eq!(plan_due(now, input), DuePlan::Future);
+        input.eligible = false;
+        assert_eq!(plan_due(now, input), DuePlan::Ineligible);
+    }
+
+    #[test]
+    fn due_plans_one_shot_grace_and_recovery_guards() {
+        let now = time("2030-01-01T10:00:00Z");
+        let mut input = DueInput {
+            schedule: Schedule::Once,
+            next_run: now - Duration::seconds(120),
+            eligible: true,
+            manual: false,
+            catch_up: false,
+            grace_override_seconds: None,
+            oneshot_grace_extended: false,
+        };
+        assert_eq!(
+            plan_due(now, input),
+            DuePlan::Due {
+                provisional_next: None
+            }
+        );
+        input.next_run -= Duration::seconds(1);
+        assert_eq!(
+            plan_due(now, input),
+            DuePlan::Missed {
+                provisional_next: None
+            }
+        );
+        input.oneshot_grace_extended = true;
+        assert_eq!(
+            plan_due(now, input),
+            DuePlan::Due {
+                provisional_next: None
+            }
+        );
+        input.oneshot_grace_extended = false;
+        input.catch_up = true;
+        assert_eq!(
+            plan_due(now, input),
+            DuePlan::Due {
+                provisional_next: None
+            }
+        );
+        input.schedule = Schedule::Interval { minutes: 0 };
+        assert_eq!(plan_due(now, input), DuePlan::NeedsRecovery);
+    }
+
+    #[test]
+    fn interval_override_is_floored_and_respects_subsecond_lateness() {
+        let now = time("2030-01-01T10:00:00Z");
+        let mut input = DueInput {
+            schedule: Schedule::Interval { minutes: 60 },
+            next_run: now - Duration::seconds(120),
+            eligible: true,
+            manual: false,
+            catch_up: false,
+            grace_override_seconds: Some(0),
+            oneshot_grace_extended: false,
+        };
+        assert_eq!(
+            plan_due(now, input),
+            DuePlan::Due {
+                provisional_next: None
+            }
+        );
+        input.next_run -= Duration::milliseconds(1);
+        assert_eq!(
+            plan_due(now, input),
+            DuePlan::Missed {
+                provisional_next: Some(now + Duration::minutes(60))
+            }
+        );
     }
 }
