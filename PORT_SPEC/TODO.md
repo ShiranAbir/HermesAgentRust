@@ -149,8 +149,11 @@ Track the port against Nous Research Hermes Agent at
     removing stored rows.
   - [ ] Finish context compaction: pre-summary tool-result pruning, summary
     sampling for oversized input, task-snapshot and anchor sections, the
-    failure fallback and anti-thrash state, and Anthropic Messages and
-    Responses summary requests.
+    failure fallback and anti-thrash state.
+  - [x] Send compaction summary requests through the Anthropic Messages and
+    Responses adapters (upstream request body per api_mode, tool history as
+    text on Messages) and compact gateway turns with the profile's
+    `compression.*` settings.
 - [ ] **Gateway, scheduling, and protocols.** Port session ownership, messaging
   adapters, gateway APIs, stdio and WebSocket JSON-RPC, ACP, cron, and PTY
   transport. Verify auth, framing, delivery, duplicate suppression, and restart.

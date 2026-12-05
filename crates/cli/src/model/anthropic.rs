@@ -84,6 +84,59 @@ impl Messages {
         })
     }
 
+    /// The summary request body (`build_anthropic_kwargs` for `[system, ...]`).
+    pub fn summary_body(&self, wire: &[Value]) -> io::Result<Value> {
+        let (system, history) = super::summary_history(&tool_history_as_text(wire))?;
+        let mut body = json!({
+            "model": self.model,
+            "messages": messages(&history, true)?,
+            "max_tokens": output_limit(&self.model),
+        });
+        if let Some(system) = system.filter(|system| !system.is_empty()) {
+            body["system"] = json!(system);
+        }
+        Ok(body)
+    }
+
+    /// One non-streaming, tool-less summary call: upstream's `build_anthropic_kwargs` for
+    /// `[system, ...]` with `max_tokens=None` (the model's output limit) and no tools.
+    pub async fn summarize(&self, wire: &[Value]) -> Result<String, AdapterError> {
+        let body = self.summary_body(wire)?;
+        let mut request = self
+            .client
+            .post(self.endpoint.clone())
+            .header("anthropic-version", "2023-06-01")
+            .json(&body);
+        if let Some(key) = &self.key {
+            request = request.header("x-api-key", key);
+        }
+        let response = request.send().await.map_err(reqwest::Error::without_url)?;
+        if !response.status().is_success() {
+            return Err(
+                io::Error::other(format!("model HTTP status {}", response.status())).into(),
+            );
+        }
+        let bytes = read_response(response).await?;
+        let reply: SummaryReply = serde_json::from_slice(&bytes)
+            .map_err(|_| io::Error::other("invalid model response"))?;
+        if reply.stop_reason.as_deref() == Some("max_tokens") {
+            return Err(io::Error::other("summary was truncated").into());
+        }
+        let text: String = reply
+            .content
+            .into_iter()
+            .filter_map(|block| match block {
+                Block::Text { text } => Some(text),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if text.trim().is_empty() {
+            return Err(io::Error::other("summary response was empty").into());
+        }
+        Ok(text)
+    }
+
     pub async fn complete(
         &self,
         history: &[Message],
@@ -130,6 +183,39 @@ impl Messages {
         report_normalized_usage(output, usage.as_ref(), UsageMode::Anthropic).await?;
         Ok(result)
     }
+}
+
+/// A request that declares no tools sends its tool history as assistant text, since Messages
+/// rejects `tool_use`/`tool_result` blocks without tool definitions (`tool_history_for_request`).
+fn tool_history_as_text(wire: &[Value]) -> Vec<Value> {
+    wire.iter()
+        .map(|message| {
+            let text = message["content"].as_str().unwrap_or_default();
+            match message["role"].as_str() {
+                Some("tool") => {
+                    let id = message["tool_call_id"].as_str().unwrap_or_default();
+                    json!({"role": "assistant", "content": format!("[Tool result {id}]: {text}")})
+                }
+                Some("assistant") if message["tool_calls"].as_array().is_some_and(|c| !c.is_empty()) => {
+                    let calls: Vec<String> = message["tool_calls"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|call| call.is_object())
+                        .map(|call| {
+                            let function = &call["function"];
+                            let name = function["name"].as_str().filter(|n| !n.is_empty());
+                            let arguments = function["arguments"].as_str().unwrap_or_default();
+                            format!("  {}({arguments})", name.unwrap_or("tool"))
+                        })
+                        .collect();
+                    let prefix = if text.is_empty() { String::new() } else { format!("{text}\n") };
+                    json!({"role": "assistant", "content": format!("{prefix}[Tool calls:\n{}\n]", calls.join("\n"))})
+                }
+                _ => message.clone(),
+            }
+        })
+        .collect()
 }
 
 fn is_official_api_endpoint(endpoint: &Url) -> bool {
@@ -215,6 +301,13 @@ struct Reply {
     content: Vec<Block>,
     #[serde(default)]
     usage: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct SummaryReply {
+    #[serde(default)]
+    stop_reason: Option<String>,
+    content: Vec<Block>,
 }
 
 #[derive(Deserialize)]

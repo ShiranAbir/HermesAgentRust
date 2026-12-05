@@ -85,6 +85,70 @@ impl Responses {
         })
     }
 
+    /// The summary request body (`_CodexCompletionsAdapter._build_responses_kwargs`).
+    pub fn summary_body(&self, wire: &[Value]) -> io::Result<Value> {
+        let (system, history) = super::summary_history(wire)?;
+        let mut input = responses_input(&history, true)?;
+        if input.is_empty() {
+            input.push(json!({"type":"message","role":"user","content":""}));
+        }
+        Ok(json!({
+            "model": self.model,
+            "instructions": system.unwrap_or_else(|| "You are a helpful assistant.".to_owned()),
+            "input": input,
+            "store": false,
+        }))
+    }
+
+    /// One non-streaming, tool-less summary call: upstream's `_CodexCompletionsAdapter` body
+    /// (`instructions` from the system message, shared chat-to-Responses input, `store: false`;
+    /// no reasoning, `include`, tools or output cap).
+    pub async fn summarize(&self, wire: &[Value]) -> Result<String, AdapterError> {
+        let body = self.summary_body(wire)?;
+        let mut request = self.client.post(self.endpoint.clone()).json(&body);
+        if let Some(key) = &self.key {
+            request = request.bearer_auth(key);
+        }
+        let response = request.send().await.map_err(reqwest::Error::without_url)?;
+        if !response.status().is_success() {
+            return Err(
+                io::Error::other(format!("model HTTP status {}", response.status())).into(),
+            );
+        }
+        let bytes = read_response(response).await?;
+        let response: ApiResponse = serde_json::from_slice(&bytes)
+            .map_err(|_| io::Error::other("invalid Responses API response"))?;
+        if !response
+            .status
+            .as_deref()
+            .is_some_and(|status| status.eq_ignore_ascii_case("completed"))
+        {
+            return Err(io::Error::other("summary response was not completed").into());
+        }
+        let parts: Vec<String> = response
+            .output
+            .into_iter()
+            .filter(|item| {
+                item.kind == "message" && item.role.as_deref().is_none_or(|r| r == "assistant")
+            })
+            .flat_map(|item| item.content.unwrap_or_default())
+            .filter_map(|part| match part.kind.as_str() {
+                "output_text" => part.text,
+                _ => None,
+            })
+            .collect();
+        let text = parts.join("");
+        let text = if text.trim().is_empty() {
+            response.output_text.unwrap_or_default()
+        } else {
+            text
+        };
+        if text.trim().is_empty() {
+            return Err(io::Error::other("summary response was empty").into());
+        }
+        Ok(text)
+    }
+
     /// Mirrors upstream's recovery for turns that carry only reasoning: the
     /// reasoning is not stored, and the request is retried with a nudge
     /// appended to its tail user or tool message (a post-tool empty reply

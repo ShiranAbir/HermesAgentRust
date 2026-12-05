@@ -38,6 +38,8 @@ pub struct PlanArgs {
     pub protect_first_n: usize,
     pub protect_last_n: usize,
     pub today: String,
+    pub wire_api: Option<String>,
+    pub wire_model: String,
 }
 
 /// Print the trigger decision, kept window and summary request for a stored transcript.
@@ -62,7 +64,16 @@ pub fn plan(args: PlanArgs) -> Result<()> {
         .map(|window| compaction::build_summary_request(window, &policy))
         .transpose()
         .map_err(|error| anyhow::anyhow!("summary request: {error:?}"))?;
+    let wire_body = match (&args.wire_api, &request) {
+        (Some(mode), Some(request)) => Some(crate::model::summary_wire_body(
+            mode,
+            &args.wire_model,
+            request,
+        )?),
+        _ => None,
+    };
     let report = json!({
+        "wire_body": wire_body,
         "threshold_tokens": policy.threshold_tokens(),
         "tail_token_budget": policy.tail_token_budget(),
         "estimated_tokens": compaction::estimate_messages_tokens(&messages),

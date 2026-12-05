@@ -444,6 +444,29 @@ impl Session for ClientHistory {
         self.inner.append(messages).await
     }
 
+    /// Persisted compaction rows count stored rows, so they only line up when the model
+    /// sees the whole stored session; client-supplied history compacts for this turn only.
+    async fn compaction(
+        &self,
+    ) -> Result<Option<hermes_runtime::compaction::Compaction>, AdapterError> {
+        if self.prefix.is_empty() && self.stored_rows == 0 {
+            self.inner.compaction().await
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn save_compaction(
+        &mut self,
+        compaction: &hermes_runtime::compaction::Compaction,
+    ) -> Result<(), AdapterError> {
+        if self.prefix.is_empty() && self.stored_rows == 0 {
+            self.inner.save_compaction(compaction).await
+        } else {
+            Ok(())
+        }
+    }
+
     async fn started_tool(&self) -> Result<Option<String>, AdapterError> {
         self.inner.started_tool().await
     }
@@ -467,6 +490,7 @@ struct PreparedGatewayTurn {
     model: ChatModel,
     tools: GatewayTools,
     max_model_calls: usize,
+    compaction: hermes_runtime::compaction::CompactionPolicy,
 }
 
 /// Wall-clock bound for one gateway turn, including every tool round.
@@ -575,6 +599,7 @@ async fn prepare_gateway_turn(
     let streaming = stream.is_some();
     let config = ModelConfig::parse(&profiles::read_config(profile_root)?)
         .context("read selected profile model settings")?;
+    let compaction = crate::compaction::policy(&config);
     let base_url = config
         .base_url
         .context("model.base_url is required for the gateway")?;
@@ -696,6 +721,7 @@ async fn prepare_gateway_turn(
         model,
         tools,
         max_model_calls,
+        compaction,
     })
 }
 
@@ -728,7 +754,7 @@ async fn run_gateway_turn(
         TurnLimits {
             max_model_calls: prepared.max_model_calls,
             timeout: TURN_TIMEOUT,
-            compaction: None,
+            compaction: Some(prepared.compaction.clone()),
         },
     );
     let drain = async {
@@ -951,7 +977,7 @@ fn stream_gateway_turn(
             TurnLimits {
                 max_model_calls: prepared.max_model_calls,
                 timeout: TURN_TIMEOUT,
-                compaction: None,
+                compaction: Some(prepared.compaction.clone()),
             },
         )
         .await

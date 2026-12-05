@@ -150,6 +150,11 @@ enum CompactionAction {
         protect_last_n: usize,
         #[arg(long, default_value = "")]
         today: String,
+        /// Also print the request body this adapter would send for the summary.
+        #[arg(long, value_parser = ["anthropic_messages", "codex_responses"])]
+        wire_api: Option<String>,
+        #[arg(long, default_value = "test-model")]
+        wire_model: String,
     },
 }
 
@@ -449,6 +454,8 @@ async fn main() -> Result<()> {
                     protect_first_n,
                     protect_last_n,
                     today,
+                    wire_api,
+                    wire_model,
                 },
         } => compaction::plan(compaction::PlanArgs {
             messages,
@@ -459,6 +466,8 @@ async fn main() -> Result<()> {
             protect_first_n,
             protect_last_n,
             today,
+            wire_api,
+            wire_model,
         })?,
         Action::Transcript { session } => {
             let root = profiles.select(cli.profile.as_deref())?;
