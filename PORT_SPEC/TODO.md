@@ -67,8 +67,12 @@ Track the port against Nous Research Hermes Agent at
     - [ ] Decide whether ordinary workspace writes should stay fail-closed.
       Upstream gates only `~/.ssh/config` and shell startup files, which Rust
       already hard-denies by path.
-    - [ ] Apply cron and unattended-platform modes and import upstream
-      permanent allowlist entries.
+    - [x] Apply cron and unattended-platform modes and import upstream
+      permanent allowlist entries. Explicit `cron run` resolves approvals from
+      `approvals.cron_mode`; `approvals import-allowlist` imports
+      `command_allowlist`.
+    - [ ] Consult imported grants at approval time once a command-executing
+      tool is ported; `terminal` has no Rust counterpart yet.
   - [x] Enforce selected toolset scope before approval and replay blocked
     calls as ordinary tool results.
   - [ ] Port path and backend execution scope and remaining toolsets.

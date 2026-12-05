@@ -40,6 +40,26 @@ impl SqliteApprovalGrants {
         .await
     }
 
+    /// Add all grants in one transaction and return how many were new.
+    pub async fn import(&self, grants: Vec<(String, String)>) -> Result<usize, AdapterError> {
+        self.query(move |mut connection| {
+            let transaction = connection.transaction()?;
+            let mut added = 0;
+            {
+                let mut insert = transaction.prepare(
+                    "INSERT INTO permanent_approvals(tool, rule) VALUES (?1, ?2)
+                     ON CONFLICT(tool, rule) DO NOTHING",
+                )?;
+                for (tool, rule) in &grants {
+                    added += insert.execute([tool, rule])?;
+                }
+            }
+            transaction.commit()?;
+            Ok(added)
+        })
+        .await
+    }
+
     pub async fn revoke(&self, tool: &str, rule: &str) -> Result<(), AdapterError> {
         let key = [tool.to_owned(), rule.to_owned()];
         self.query(move |connection| {

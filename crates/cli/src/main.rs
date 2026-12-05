@@ -325,6 +325,12 @@ enum ApprovalAction {
     /// Show the selected profile's approval policy as JSON.
     Policy,
     List,
+    /// Import `command_allowlist` from an upstream profile's config.yaml as permanent grants.
+    ImportAllowlist {
+        /// The upstream profile's config.yaml.
+        #[arg(long)]
+        source: PathBuf,
+    },
     Revoke {
         tool: String,
         rule: String,
@@ -593,6 +599,29 @@ async fn main() -> Result<()> {
                     for (tool, rule) in grants {
                         writeln!(stdout, "{}\t{}", tool.escape_debug(), rule.escape_debug())?;
                     }
+                }
+                ApprovalAction::ImportAllowlist { source } => {
+                    let text = std::fs::read_to_string(&source)
+                        .with_context(|| format!("read {}", source.display()))?;
+                    let entries = hermes_config::approval::parse_command_allowlist(&text)
+                        .with_context(|| format!("invalid {}", source.display()))?;
+                    let total = entries.len();
+                    let added = open_grants
+                        .await?
+                        .import(
+                            entries
+                                .into_iter()
+                                .map(|entry| ("command_allowlist".to_owned(), entry))
+                                .collect(),
+                        )
+                        .await
+                        .map_err(anyhow::Error::from_boxed)?;
+                    let mut stdout = io::stdout().lock();
+                    serde_json::to_writer(
+                        &mut stdout,
+                        &serde_json::json!({"success": true, "entries": total, "imported": added}),
+                    )?;
+                    writeln!(stdout)?;
                 }
                 ApprovalAction::Revoke { tool, rule } => {
                     open_grants

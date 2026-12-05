@@ -205,24 +205,42 @@ pub async fn prompt_timeout(profile: PathBuf) -> std::time::Duration {
     std::time::Duration::from_secs(policy(profile).await.map_or(300, |policy| policy.timeout))
 }
 
+/// The non-interactive surface a tool call runs on, which picks the
+/// `approvals.*_mode` setting that answers for the absent user.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApprovalContext {
+    /// `chat -q`: `approvals.single_query_mode`.
+    SingleQuery,
+    /// api_server, webhook and msgraph_webhook: `approvals.unattended_mode`.
+    UnattendedPlatform,
+    /// An explicit cron run: `approvals.cron_mode`. Upstream evaluates cron
+    /// ahead of a platform marker, so cron wins over an unattended platform.
+    Cron,
+}
+
+impl ApprovalContext {
+    fn mode(self, policy: &ApprovalPolicy) -> UnattendedMode {
+        match self {
+            Self::SingleQuery => policy.single_query_mode,
+            Self::UnattendedPlatform => policy.unattended_mode,
+            Self::Cron => policy.cron_mode,
+        }
+    }
+}
+
 /// Resolve a workspace write with the settings upstream's `_run_approval_gate`
 /// applies where nobody can answer: `HERMES_YOLO_MODE` or `approvals.mode: off`
-/// approve, then `approvals.single_query_mode` (`chat -q`) or, on an unattended
-/// platform such as the API server, `approvals.unattended_mode`. Upstream does
+/// approve, then the context's mode: `approvals.single_query_mode` (`chat -q`),
+/// `approvals.unattended_mode` on an unattended platform such as the API
+/// server, or `approvals.cron_mode` for an explicit cron run. Upstream does
 /// not gate ordinary workspace writes at all, so this stays fail-closed when
 /// none of them applies.
-pub async fn approval(profile: PathBuf, unattended_platform: bool) -> ApprovalDecision {
+pub async fn approval(profile: PathBuf, context: ApprovalContext) -> ApprovalDecision {
     if bypasses_prompt(profile.clone()).await {
         return ApprovalDecision::Approved;
     }
     match policy(profile).await {
-        Some(policy)
-            if (if unattended_platform {
-                policy.unattended_mode
-            } else {
-                policy.single_query_mode
-            }) == UnattendedMode::Approve =>
-        {
+        Some(policy) if context.mode(&policy) == UnattendedMode::Approve => {
             ApprovalDecision::Approved
         }
         _ => ApprovalDecision::Unavailable,
@@ -293,5 +311,35 @@ mod tests {
             assert!(validate_syntax(Path::new(name), valid).is_ok());
             assert!(validate_syntax(Path::new(name), invalid).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn each_context_reads_its_own_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "approvals: {cron_mode: approve}",
+        )
+        .unwrap();
+        let decide = |context| approval(dir.path().to_owned(), context);
+        assert_eq!(
+            decide(ApprovalContext::Cron).await,
+            ApprovalDecision::Approved
+        );
+        for other in [
+            ApprovalContext::SingleQuery,
+            ApprovalContext::UnattendedPlatform,
+        ] {
+            assert_eq!(decide(other).await, ApprovalDecision::Unavailable);
+        }
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "approvals: {single_query_mode: approve, unattended_mode: approve}",
+        )
+        .unwrap();
+        assert_eq!(
+            decide(ApprovalContext::Cron).await,
+            ApprovalDecision::Unavailable
+        );
     }
 }

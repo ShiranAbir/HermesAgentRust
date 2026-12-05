@@ -275,7 +275,7 @@ pub async fn run(root: PathBuf, id: &str, fixture: Option<PathBuf>) -> Result<()
     let config = ModelConfig::parse(&profiles::read_config(&root)?)
         .context("read profile model settings")?;
     let job = job(&root, id, config.timezone.as_deref())?;
-    let tools = Tools::new(false, &[], None, &root);
+    let tools = Tools::new(false, &[], None, &root).in_cron();
     let mut model =
         if let Some(path) = fixture {
             ChatModel::Fixture(FixtureModel::open(&path)?)
