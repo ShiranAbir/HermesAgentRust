@@ -11,7 +11,9 @@ use crate::model::{ChatModel, Completions, Messages, Responses};
 use crate::profiles;
 use crate::tools::Tools;
 use anyhow::{Context, Result, ensure};
-use axum::extract::State;
+use async_trait::async_trait;
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -19,9 +21,12 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream;
 use hermes_config::model::ModelConfig;
-use hermes_contracts::{TokenUsage, TurnEvent};
-use hermes_runtime::{CommittedTurn, Session, TurnError, TurnInput, TurnLimits, run_turn};
+use hermes_contracts::{Message, TokenUsage, TurnEvent};
+use hermes_runtime::{
+    AdapterError, CommittedTurn, Session, TurnError, TurnInput, TurnLimits, run_turn,
+};
 use hermes_sqlite::{SessionNotFound, SqliteSession};
+use messages::{ChatRequestError, ChatTurn, coerce_request_bool, parse_chat_messages};
 use serde_json::{Value, json};
 use std::convert::Infallible;
 use subtle::ConstantTimeEq;
@@ -29,6 +34,9 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+mod messages;
+
+const MAX_REQUEST_BYTES: usize = 10_000_000;
 const DEFAULT_HOST: &str = "127.0.0.1";
 const DEFAULT_PORT: u16 = 8642;
 const VERSION: &str = match option_env!("HERMES_VERSION") {
@@ -128,87 +136,53 @@ fn router(state: GatewayState) -> Router {
         .route("/health", get(health))
         .route("/v1/health", get(health))
         .route("/v1/models", get(models))
-        .route("/v1/chat/completions", post(chat_completions))
+        .route(
+            "/v1/chat/completions",
+            post(chat_completions).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
+        )
         .with_state(state)
-}
-
-#[derive(serde::Deserialize)]
-struct ChatRequest {
-    messages: Vec<ChatMessage>,
-    model: Option<String>,
-    stream: Option<bool>,
-}
-
-#[derive(serde::Deserialize)]
-struct ChatMessage {
-    role: String,
-    content: Option<String>,
 }
 
 async fn chat_completions(
     State(state): State<GatewayState>,
     headers: HeaderMap,
-    payload: Result<Json<ChatRequest>, axum::extract::rejection::JsonRejection>,
+    body: Bytes,
 ) -> Response {
     if !authorized(&headers, &state.api_key) {
         return auth_error();
     }
+    let Ok(body) = serde_json::from_slice::<Value>(&body) else {
+        return chat_request_error(ChatRequestError::openai(
+            "Invalid JSON in request body",
+            None,
+            None,
+        ));
+    };
+    let turn = match parse_chat_messages(&body) {
+        Ok(turn) => turn,
+        Err(error) => return chat_request_error(error),
+    };
+    let streaming = coerce_request_bool(body.get("stream"));
     let session_id = match session_id_header(&headers) {
         Ok(session_id) => session_id,
         Err(message) => {
             return api_error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
         }
     };
-    let request = match payload {
-        Ok(Json(request)) => request,
-        Err(_) => {
-            return api_error(
-                StatusCode::BAD_REQUEST,
-                "Invalid request body",
-                "invalid_request_error",
-            );
-        }
-    };
-    let streaming = request.stream.unwrap_or(false);
-    let [message] = request.messages.as_slice() else {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "Exactly one user message is supported",
-            "invalid_request_error",
-        );
-    };
-    if message.role != "user" {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "A plain-text user message is required",
-            "invalid_request_error",
-        );
-    }
-    let Some(content) = message
-        .content
-        .as_deref()
-        .filter(|content| !content.trim().is_empty())
-    else {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "A plain-text user message is required",
-            "invalid_request_error",
-        );
-    };
-    let model_label = request
-        .model
-        .as_deref()
+    let model_label = body
+        .get("model")
+        .and_then(Value::as_str)
         .map(str::trim)
         .filter(|model| !model.is_empty())
         .unwrap_or(state.model_name.as_ref())
         .to_owned();
     if streaming {
-        return match prepare_gateway_turn(&state.profile_root, session_id, true).await {
-            Ok(prepared) => stream_gateway_turn(prepared, content.to_owned(), model_label),
+        return match prepare_gateway_turn(&state.profile_root, session_id, true, &turn).await {
+            Ok(prepared) => stream_gateway_turn(prepared, turn.user_message, model_label),
             Err(error) => gateway_turn_error(error),
         };
     }
-    match run_gateway_turn(&state.profile_root, content.to_owned(), session_id).await {
+    match run_gateway_turn(&state.profile_root, &turn, session_id).await {
         Ok((session_id, answer, usage)) => {
             let mut response = Json(json!({
             "id": format!("chatcmpl-{session_id}"),
@@ -274,9 +248,48 @@ fn session_id_header(
         .map_err(|_| "Invalid session ID")
 }
 
+/// Serves client supplied history to the turn without writing it to the store.
+struct ClientHistory {
+    inner: SqliteSession,
+    prefix: Vec<Message>,
+}
+
+#[async_trait]
+impl Session for ClientHistory {
+    fn id(&self) -> &hermes_contracts::SessionId {
+        self.inner.id()
+    }
+
+    async fn load(&self) -> Result<Vec<Message>, AdapterError> {
+        let mut messages = self.prefix.clone();
+        messages.extend(self.inner.load().await?);
+        Ok(messages)
+    }
+
+    async fn append(&mut self, messages: &[Message]) -> Result<(), AdapterError> {
+        self.inner.append(messages).await
+    }
+
+    async fn started_tool(&self) -> Result<Option<String>, AdapterError> {
+        self.inner.started_tool().await
+    }
+
+    async fn start_tool(&mut self, call_id: &str) -> Result<(), AdapterError> {
+        self.inner.start_tool(call_id).await
+    }
+
+    async fn finish_tool(&mut self, result: &Message) -> Result<(), AdapterError> {
+        self.inner.finish_tool(result).await
+    }
+}
+
+fn chat_request_error(error: ChatRequestError) -> Response {
+    (StatusCode::BAD_REQUEST, Json(error.0)).into_response()
+}
+
 struct PreparedGatewayTurn {
     session_id: String,
-    session: SqliteSession,
+    session: ClientHistory,
     model: ChatModel,
     tools: Tools,
 }
@@ -285,6 +298,7 @@ async fn prepare_gateway_turn(
     profile_root: &Path,
     requested_session: Option<hermes_contracts::SessionId>,
     streaming: bool,
+    turn: &ChatTurn,
 ) -> Result<PreparedGatewayTurn> {
     let config = ModelConfig::parse(&profiles::read_config(profile_root)?)
         .context("read selected profile model settings")?;
@@ -294,7 +308,10 @@ async fn prepare_gateway_turn(
     let model_name = config
         .model
         .context("model.default is required for the gateway")?;
-    let system_prompt = profiles::read_soul(profile_root)?;
+    let system_prompt = layer_system_prompt(
+        profiles::read_soul(profile_root)?,
+        turn.system_prompt.as_deref(),
+    );
     let tools = Tools::new(false, &[], None, profile_root);
     let definitions = tools.definitions()?;
     let mode = ApiMode::resolve(None, config.api_mode.as_deref(), &base_url)?;
@@ -332,26 +349,47 @@ async fn prepare_gateway_turn(
             system_prompt,
         )?),
     };
+    // A resumed session supplies its own history; request history only seeds a fresh one.
+    let prefix = if is_resume {
+        Vec::new()
+    } else {
+        turn.history.clone()
+    };
     Ok(PreparedGatewayTurn {
         session_id: session.id().to_string(),
-        session,
+        session: ClientHistory {
+            inner: session,
+            prefix,
+        },
         model,
         tools,
     })
 }
 
+/// Append request system messages to the profile persona like upstream's ephemeral prompt.
+fn layer_system_prompt(persona: Option<String>, ephemeral: Option<&str>) -> Option<String> {
+    let combined = match (persona, ephemeral.filter(|text| !text.is_empty())) {
+        (Some(persona), Some(ephemeral)) => format!("{persona}\n\n{ephemeral}"),
+        (Some(text), None) => text,
+        (None, Some(text)) => text.to_owned(),
+        (None, None) => return None,
+    };
+    let trimmed = combined.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
 async fn run_gateway_turn(
     profile_root: &Path,
-    content: String,
+    turn: &ChatTurn,
     requested_session: Option<hermes_contracts::SessionId>,
 ) -> Result<(String, String, TokenUsage)> {
-    let mut prepared = prepare_gateway_turn(profile_root, requested_session, false).await?;
+    let mut prepared = prepare_gateway_turn(profile_root, requested_session, false, turn).await?;
     let (sender, mut receiver) = mpsc::channel(16);
     let turn = run_turn(
         &mut prepared.session,
         &mut prepared.model,
         &prepared.tools,
-        TurnInput::New(content),
+        TurnInput::New(turn.user_message.clone()),
         sender,
         CancellationToken::new(),
         TurnLimits {
