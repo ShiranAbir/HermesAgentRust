@@ -72,6 +72,63 @@ impl ApprovalPolicy {
     }
 }
 
+/// The `command_allowlist` entries of an upstream `config.yaml`, validated.
+///
+/// Upstream silently ignores a malformed list; an import fails instead so the
+/// operator learns which entry was not carried over. An absent or null key is
+/// an empty list, and a scalar string is recovered as YAML the way upstream
+/// recovers lists that old `config set` versions serialized as strings.
+pub fn parse_command_allowlist(document: &str) -> io::Result<Vec<String>> {
+    const NOT_LIST: &str =
+        "command_allowlist is a string that is not a YAML list; re-save it as a list of strings";
+    let document = document_for(document)?;
+    let Some(raw) = document
+        .as_ref()
+        .and_then(|root| field(root, "command_allowlist"))
+    else {
+        return Ok(Vec::new());
+    };
+    let bad = |message: String| io::Error::new(io::ErrorKind::InvalidData, message);
+    let (owned, recovered);
+    let list = match scalar(raw) {
+        Some(Scalar::Null) => return Ok(Vec::new()),
+        Some(Scalar::String(text)) => {
+            owned = text.to_string();
+            recovered = document_for(&owned).map_err(|_| bad(NOT_LIST.into()))?;
+            match recovered.as_ref() {
+                Some(list) if list.is_sequence() => list,
+                _ => return Err(bad(NOT_LIST.into())),
+            }
+        }
+        _ => raw,
+    };
+    let items = list
+        .as_sequence()
+        .ok_or_else(|| bad("command_allowlist must be a list of strings".into()))?;
+    let mut entries: Vec<String> = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let entry = match scalar(item) {
+            Some(Scalar::String(text)) => text.to_string(),
+            _ => {
+                return Err(bad(format!(
+                    "command_allowlist entry {} is not a string; quote it or remove it",
+                    index + 1
+                )));
+            }
+        };
+        if entry.trim().is_empty() || entry.contains('\0') {
+            return Err(bad(format!(
+                "command_allowlist entry {} is empty or contains a NUL byte; remove it",
+                index + 1
+            )));
+        }
+        if !entries.contains(&entry) {
+            entries.push(entry);
+        }
+    }
+    Ok(entries)
+}
+
 fn unattended(value: Option<&Yaml<'_>>) -> UnattendedMode {
     match value.and_then(scalar) {
         Some(Scalar::String(value))
@@ -111,6 +168,33 @@ mod tests {
         assert_eq!(policy.cron_mode, UnattendedMode::Deny);
         assert_eq!(policy.single_query_mode, UnattendedMode::Deny);
         assert_eq!(policy.unattended_mode, UnattendedMode::Approve);
+    }
+
+    #[test]
+    fn reads_command_allowlist_and_rejects_malformed_entries() {
+        let parse = |text: &str| parse_command_allowlist(text);
+        assert!(parse("model: x").unwrap().is_empty());
+        assert!(parse("command_allowlist:").unwrap().is_empty());
+        assert_eq!(
+            parse("command_allowlist: [git status, ls *, git status]").unwrap(),
+            ["git status", "ls *"]
+        );
+        assert_eq!(
+            parse("command_allowlist: '[\"a b\", c]'").unwrap(),
+            ["a b", "c"]
+        );
+        for bad in [
+            "command_allowlist: 3",
+            "command_allowlist: {a: b}",
+            "command_allowlist: [ok, 7]",
+            "command_allowlist: [ok, null]",
+            "command_allowlist: ['  ']",
+            "command_allowlist: not a list",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        let error = parse("command_allowlist: [ok, 7]").unwrap_err().to_string();
+        assert!(error.contains("entry 2"), "{error}");
     }
 
     #[test]

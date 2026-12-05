@@ -9,6 +9,7 @@ use hermes_runtime::{AdapterError, ApprovalDecision, ToolDispatcher, ToolEffect,
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::write_file::ApprovalContext;
 use crate::{patch, read_file, search_files, todo, workspace::Workspace, write_file};
 
 #[derive(Clone, Copy, PartialEq, ValueEnum)]
@@ -121,7 +122,7 @@ impl Tool {
 
 pub struct Tools {
     tools: Vec<Tool>,
-    unattended_platform: bool,
+    context: ApprovalContext,
 }
 
 /// What a trusted prompt shows for one external call, and its grant identity.
@@ -160,14 +161,21 @@ impl Tools {
         }
         Self {
             tools,
-            unattended_platform: false,
+            context: ApprovalContext::SingleQuery,
         }
     }
 
     /// Resolve unanswerable approvals from `approvals.unattended_mode`, as upstream
     /// does on the API server, instead of `approvals.single_query_mode`.
     pub fn on_unattended_platform(mut self) -> Self {
-        self.unattended_platform = true;
+        self.context = ApprovalContext::UnattendedPlatform;
+        self
+    }
+
+    /// Resolve unanswerable approvals from `approvals.cron_mode`, as upstream
+    /// does for a cron job, instead of `approvals.single_query_mode`.
+    pub fn in_cron(mut self) -> Self {
+        self.context = ApprovalContext::Cron;
         self
     }
 
@@ -275,7 +283,7 @@ impl ToolDispatcher for Tools {
     async fn approve_external(&self, _session: &SessionId, call: &ToolCall) -> ApprovalDecision {
         match self.selected(&call.name) {
             Some(Tool::WriteFile { profile, .. } | Tool::Patch { profile, .. }) => {
-                write_file::approval(profile.clone(), self.unattended_platform).await
+                write_file::approval(profile.clone(), self.context).await
             }
             _ => ApprovalDecision::Unavailable,
         }

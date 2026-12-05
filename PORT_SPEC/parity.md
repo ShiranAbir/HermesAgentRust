@@ -409,8 +409,20 @@ asking. Rust refuses ordinary writes unless a setting approves them, and
 hard-denies `.ssh` and the startup filenames regardless of settings. Rust words
 its own refusal. `hermes chat` has no interactive mode, so there is no terminal
 prompt to port; the gateway prompts on streamed requests and resolves buffered
-ones from `approvals.unattended_mode`. Cron mode and `command_allowlist`
-import remain open.
+ones from `approvals.unattended_mode`. An explicit `cron run` resolves them
+from `approvals.cron_mode`, which upstream evaluates ahead of a platform marker
+(`approval/gate.py::_unattended_contexts`). Rust cron runs expose no workspace
+tools yet, so the wiring is covered by unit tests of the mode selection.
+
+`hermes --profile NAME approvals import-allowlist --source CONFIG.yaml` copies
+the upstream profile's `command_allowlist` (`approval/gate.py::
+_read_permanent_allowlist`) into the Rust per-profile grant store as
+`command_allowlist` grants, in one transaction and idempotently. Upstream
+silently ignores a malformed list; Rust rejects it and names the entry: a
+non-list, a non-string item, or a blank item. A list that old `config set`
+serialized as a string is recovered. Imported grants are stored and revocable
+with `approvals list` and `approvals revoke command_allowlist ENTRY`, but no
+Rust tool consults them yet because there is no command-executing tool.
 
 ```sh
 cargo test --locked -p hermes-cli --test write_approval
