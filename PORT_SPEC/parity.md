@@ -935,6 +935,26 @@ bracketed by `: open` and `: stream closed` comments. Resume with
 gets `replay.truncated`. Stop returns `{"run_id", "status": "stopping"}` and
 cancels the turn (including a pending approval), or the settled record.
 
+`POST /v1/runs/{id}/steer` follows `_handle_steer_run`: 404 `run_not_found`,
+then 409 `run_not_accepting_steer` unless the status is `running` (queued,
+`waiting_for_approval`, `stopping` and settled runs refuse before the body is
+read), then 400 for an invalid body (`Invalid JSON in request body`, `Request
+body must be a JSON object`) or 400 `invalid_steer_input` when the first
+truthy of `input`, `message`, `text` flattens (text parts, as chat content) to
+nothing. It answers `{"object": "hermes.run.steer", "run_id", "accepted":
+true}`, sets `last_event` to `run.steered` and publishes `run.steered` with
+`accepted: true`. The runtime (`hermes_runtime::SteerQueue`,
+`run_turn_steered`) drains the queue after each completed tool batch and
+stores the text as its own user message after the tool results, wrapped in
+upstream's `[OUT-OF-BAND USER MESSAGE ...]` marker (`steer_user_row`), so a
+cancel before the drain loses nothing durable. Steers queued after the last
+batch ride as `pending_steer` (newline-joined) on the terminal event and status.
+`/clarify` and `/resolve-unknown` need upstream's session authority
+(`respond_run`, `resolve_unknown_run` answer `not_found` without one), so an
+owned run gets 409 `{"error": {"message": "not_found", "code": "not_found"}}`
+(clarify validates a JSON object body first; resolve-unknown ignores the body);
+there is no Rust clarify tool to answer.
+
 Admission is capped by `gateway.api_server.max_concurrent_runs` (default 10,
 `0` disables, negatives read as `0`, unreadable config keeps the default). A
 new run past the cap is 429 with `Retry-After: 1` and `{"error": {"message":
@@ -954,8 +974,9 @@ A completed run carries `runtime` (`provider`, `model`, `route_source`, and
 
 Open gaps: runs are in memory for this process only (no durable idempotency
 store, no `interrupted` restart recovery); the cap counts runs only, not chat
-and responses turns that upstream counts as agent work; `/steer`, `/clarify`,
-`/resolve-unknown`, `resolve_all`, room grants, `previous_response_id` chains,
+and responses turns that upstream counts as agent work; session-authority
+`/clarify` and `/resolve-unknown`, steer delivery before the first tool
+batch (upstream also drains before each model call), `resolve_all`, room grants, `previous_response_id` chains,
 model routing and request model overrides (a body `model` is echoed, not used),
 the runtime `provider` (always empty) and `model_routes` sources,
 `turn_exit_reason` values other than the two above, `message.interim`,
@@ -971,7 +992,8 @@ Chat Completions turn, approval settings, streamed prompts answered once,
 for the session, always, denied and timed out, answer authentication, validation
 and request binding, the budget and toolset selection.
 `crates/cli/tests/gateway_runs.rs` covers run create, status, event replay and
-resume, approval park and resume, stop, idempotency, validation, the
+resume, approval park and resume, stop, steer delivery and refusals,
+clarify and resolve-unknown refusals, idempotency, validation, the
 concurrency cap, tool result previews and error flags, runtime, and exit reasons.
 `tests/compare_gateway_chat.py` also stages a pending approval in the pinned
 `_handle_run_approval` and compares status and body of twelve answers

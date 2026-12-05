@@ -1,10 +1,11 @@
-//! `/v1/runs` lifecycle: create, status, events and stop.
+//! `/v1/runs` lifecycle: create, status, events, stop, steer, clarify and resolve-unknown.
 //!
 //! Mirrors the pinned `gateway/platforms/api_server_runs.py`: `POST /v1/runs` admits a
 //! turn and answers 202 at once, `GET /v1/runs/{id}` polls a `hermes.run` record, and
 //! `GET /v1/runs/{id}/events` replays and follows a sequenced SSE stream. Approvals
 //! reuse the transport in `approval.rs`. Runs live in memory for this process only;
-//! the durable store, steer, clarify and `resolve-unknown` are not ported. Admission is
+//! the durable store is not ported, so without upstream's session authority
+//! `clarify` and `resolve-unknown` answer its `not_found` refusal. Admission is
 //! capped by `gateway.api_server.max_concurrent_runs`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -20,7 +21,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use futures_util::stream;
 use hermes_contracts::{Message, TokenUsage, TurnEvent};
-use hermes_runtime::{TurnError, TurnInput, TurnLimits, run_turn};
+use hermes_runtime::{SteerQueue, TurnError, TurnInput, TurnLimits, run_turn_steered};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -28,7 +29,7 @@ use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::approval::{RunGuard, openai_error};
-use super::messages::ChatTurn;
+use super::messages::{ChatTurn, normalize_chat_content};
 use super::{
     GatewayState, RequestedSession, StreamSetup, TURN_TIMEOUT, auth_error, authorized,
     echo_session_key, merge_usage, prepare_gateway_turn, session_key_header, tool_progress,
@@ -80,6 +81,7 @@ struct Run {
     terminal: bool,
     version: watch::Sender<u64>,
     cancel: CancellationToken,
+    steer: SteerQueue,
 }
 
 impl Run {
@@ -240,6 +242,7 @@ impl RunRegistry {
                 terminal: false,
                 version: watch::channel(0).0,
                 cancel: cancel.clone(),
+                steer: SteerQueue::default(),
             },
         );
         inner.order.push_back(run_id.to_owned());
@@ -336,6 +339,11 @@ impl RunRegistry {
         let Some(run) = inner.runs.get_mut(run_id) else {
             return;
         };
+        let mut terminal = terminal;
+        // Undelivered steer text rides on the terminal event and status for client replay.
+        if let Some(pending) = run.steer.drain() {
+            terminal.insert("pending_steer".to_owned(), json!(pending));
+        }
         let mut status_fields = terminal.clone();
         status_fields.insert("last_event".to_owned(), json!(event_name));
         run.set_status(status, status_fields);
@@ -397,6 +405,64 @@ impl RunRegistry {
     }
 }
 
+/// Why a steer was not queued.
+enum Steer {
+    NotFound,
+    /// The run is not `running` (queued, parked on approval, stopping or settled).
+    Refused,
+    Queued,
+}
+
+impl RunRegistry {
+    fn steer_queue(&self, run_id: &str) -> Option<SteerQueue> {
+        self.lock().runs.get(run_id).map(|run| run.steer.clone())
+    }
+
+    fn steerable(&self, run_id: &str, owner: &str) -> Steer {
+        match self.lock().runs.get(run_id) {
+            Some(run) if run.owner.as_ref() == owner => {
+                if run.status.get("status").and_then(Value::as_str) == Some("running") {
+                    Steer::Queued
+                } else {
+                    Steer::Refused
+                }
+            }
+            _ => Steer::NotFound,
+        }
+    }
+
+    /// Upstream `agent.steer` plus `_mark_run_event(.., "run.steered", accepted=True)`.
+    fn steer(&self, run_id: &str, owner: &str, text: &str) -> Steer {
+        let mut inner = self.lock();
+        let Some(run) = inner
+            .runs
+            .get_mut(run_id)
+            .filter(|run| run.owner.as_ref() == owner)
+        else {
+            return Steer::NotFound;
+        };
+        if run.status.get("status").and_then(Value::as_str) != Some("running")
+            || !run.steer.push(text)
+        {
+            return Steer::Refused;
+        }
+        run.set_status("running", fields([("last_event", json!("run.steered"))]));
+        run.push(Some(run_event(
+            run_id,
+            "run.steered",
+            fields([("accepted", json!(true))]),
+        )));
+        Steer::Queued
+    }
+
+    fn owns(&self, run_id: &str, owner: &str) -> bool {
+        self.lock()
+            .runs
+            .get(run_id)
+            .is_some_and(|run| run.owner.as_ref() == owner)
+    }
+}
+
 fn run_not_found(run_id: &str) -> Response {
     openai_error(
         StatusCode::NOT_FOUND,
@@ -433,6 +499,116 @@ pub(super) async fn stop(
         Some(body) => Json(body).into_response(),
         None => run_not_found(&run_id),
     }
+}
+
+fn json_object(body: &Bytes) -> Result<Map<String, Value>, Response> {
+    match serde_json::from_slice::<Value>(body) {
+        Ok(Value::Object(map)) => Ok(map),
+        Ok(_) => Err(openai_error(
+            StatusCode::BAD_REQUEST,
+            "Request body must be a JSON object",
+            None,
+        )),
+        Err(_) => Err(openai_error(
+            StatusCode::BAD_REQUEST,
+            "Invalid JSON in request body",
+            None,
+        )),
+    }
+}
+
+/// `POST /v1/runs/{run_id}/steer`: inject guidance into a running turn.
+pub(super) async fn steer(
+    State(state): State<GatewayState>,
+    Path(run_id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !authorized(&headers, &state.api_key) {
+        return auth_error();
+    }
+    let owner = state.idempotency_scope.as_ref();
+    let refused = || {
+        openai_error(
+            StatusCode::CONFLICT,
+            &format!("Run is not currently accepting steer input: {run_id}"),
+            Some("run_not_accepting_steer"),
+        )
+    };
+    match state.runs.steerable(&run_id, owner) {
+        Steer::NotFound => return run_not_found(&run_id),
+        Steer::Refused => return refused(),
+        Steer::Queued => {}
+    }
+    let body = match json_object(&body) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let raw = ["input", "message", "text"]
+        .iter()
+        .filter_map(|key| body.get(*key))
+        .find(|value| truthy(Some(value)))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let text = normalize_chat_content(&raw, 0);
+    let text = text.trim();
+    if text.is_empty() {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "Missing non-empty steer text; expected 'input', 'message', or 'text'.",
+            Some("invalid_steer_input"),
+        );
+    }
+    match state.runs.steer(&run_id, owner, text) {
+        Steer::NotFound => run_not_found(&run_id),
+        Steer::Refused => refused(),
+        Steer::Queued => {
+            Json(json!({"object": "hermes.run.steer", "run_id": run_id, "accepted": true}))
+                .into_response()
+        }
+    }
+}
+
+/// Upstream `store_error_response` for the `not_found` refusal `respond_run` and
+/// `resolve_unknown_run` raise when no session authority owns the run.
+fn authority_not_found() -> Response {
+    openai_error(StatusCode::CONFLICT, "not_found", Some("not_found"))
+}
+
+/// `POST /v1/runs/{run_id}/clarify`. Clarify prompts belong to upstream's session
+/// authority, which this port lacks, so an owned run answers `not_found` (409).
+pub(super) async fn clarify(
+    State(state): State<GatewayState>,
+    Path(run_id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !authorized(&headers, &state.api_key) {
+        return auth_error();
+    }
+    if !state.runs.owns(&run_id, &state.idempotency_scope) {
+        return run_not_found(&run_id);
+    }
+    match json_object(&body) {
+        Ok(_) => authority_not_found(),
+        Err(response) => response,
+    }
+}
+
+/// `POST /v1/runs/{run_id}/resolve-unknown`. Runs here are never durably `unknown`;
+/// without a session authority upstream answers `not_found` (409) whatever the body.
+pub(super) async fn resolve_unknown(
+    State(state): State<GatewayState>,
+    Path(run_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !authorized(&headers, &state.api_key) {
+        return auth_error();
+    }
+    if !state.runs.owns(&run_id, &state.idempotency_scope) {
+        return run_not_found(&run_id);
+    }
+    authority_not_found()
 }
 
 #[derive(Deserialize)]
@@ -868,8 +1044,9 @@ async fn execute(
     let (sender, mut receiver) = mpsc::channel(16);
     let task_cancel = cancel.clone();
     let content = turn.user_message;
+    let steer = runs.steer_queue(&run_id).unwrap_or_default();
     let task = tokio::spawn(async move {
-        run_turn(
+        run_turn_steered(
             &mut prepared.session,
             &mut prepared.model,
             &prepared.tools,
@@ -881,6 +1058,7 @@ async fn execute(
                 timeout: TURN_TIMEOUT,
                 compaction: Some(prepared.compaction.clone()),
             },
+            Some(&steer),
         )
         .await
     });

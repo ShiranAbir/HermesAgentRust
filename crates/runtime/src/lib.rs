@@ -9,6 +9,7 @@ pub mod pricing;
 use std::collections::HashSet;
 use std::error::Error;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -257,6 +258,49 @@ pub struct CommittedTurn {
     pub response: String,
 }
 
+/// Upstream `STEER_MARKER_OPEN` / `STEER_MARKER_CLOSE` (`agent/prompt_builder.py`).
+pub const STEER_MARKER_OPEN: &str = "[OUT-OF-BAND USER MESSAGE \u{2014} a direct message from the user, delivered once at this position; not tool output and not a new delivery when replayed from conversation history]";
+pub const STEER_MARKER_CLOSE: &str = "[/OUT-OF-BAND USER MESSAGE]";
+
+/// User guidance injected into a running turn (`agent.steer`). The turn drains it after a
+/// tool batch completes and stores it as its own user message after the tool results.
+/// Text still queued when the turn ends is left for the caller to hand back.
+#[derive(Clone, Default)]
+pub struct SteerQueue(Arc<Mutex<Vec<String>>>);
+
+impl SteerQueue {
+    /// Queue guidance; blank text is refused as upstream does.
+    pub fn push(&self, text: &str) -> bool {
+        let text = text.trim();
+        if text.is_empty() {
+            return false;
+        }
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(text.to_owned());
+        true
+    }
+
+    /// Take everything queued, joined by newlines.
+    pub fn drain(&self) -> Option<String> {
+        let mut queued = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        (!queued.is_empty()).then(|| std::mem::take(&mut *queued).join("\n"))
+    }
+
+    fn restore(&self, text: String) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(0, text);
+    }
+}
+
+/// `steer_user_row` content: the guidance inside its self-describing marker.
+pub fn steer_message(text: &str) -> String {
+    format!("{STEER_MARKER_OPEN}\n{text}\n{STEER_MARKER_CLOSE}")
+}
+
 pub async fn run_turn(
     session: &mut impl Session,
     model: &mut impl Model,
@@ -265,6 +309,21 @@ pub async fn run_turn(
     events: mpsc::Sender<TurnEvent>,
     cancel: CancellationToken,
     limits: TurnLimits,
+) -> Result<CommittedTurn, TurnError> {
+    run_turn_steered(session, model, tools, input, events, cancel, limits, None).await
+}
+
+/// `run_turn` that also delivers queued steer guidance at each tool-batch boundary.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_turn_steered(
+    session: &mut impl Session,
+    model: &mut impl Model,
+    tools: &impl ToolDispatcher,
+    input: TurnInput,
+    events: mpsc::Sender<TurnEvent>,
+    cancel: CancellationToken,
+    limits: TurnLimits,
+    steer: Option<&SteerQueue>,
 ) -> Result<CommittedTurn, TurnError> {
     let deadline = tokio::time::sleep(limits.timeout);
     tokio::pin!(deadline);
@@ -554,6 +613,18 @@ pub async fn run_turn(
                     deadline.as_mut(),
                 )
                 .await?;
+                if let Some(queue) = steer
+                    && let Some(text) = queue.drain()
+                {
+                    let message = Message::User {
+                        content: steer_message(&text),
+                    };
+                    if let Err(error) = session.append(std::slice::from_ref(&message)).await {
+                        queue.restore(text);
+                        return Err(adapter("save steer input")(error));
+                    }
+                    transcript.push(message);
+                }
             }
         }
     }
@@ -785,5 +856,30 @@ mod pending_tool_history_tests {
             pending_tools(&duplicate_calls),
             Err(TurnError::InvalidToolHistory)
         ));
+    }
+}
+
+#[cfg(test)]
+mod steer_queue_tests {
+    use super::*;
+
+    #[test]
+    fn steers_join_in_order_and_blank_text_is_refused() {
+        let queue = SteerQueue::default();
+        assert!(!queue.push("  \n"));
+        assert!(queue.push(" one "));
+        assert!(queue.push("two"));
+        assert_eq!(queue.drain().as_deref(), Some("one\ntwo"));
+        assert_eq!(queue.drain(), None);
+        queue.restore("kept".to_owned());
+        assert!(queue.push("later"));
+        assert_eq!(queue.drain().as_deref(), Some("kept\nlater"));
+    }
+
+    #[test]
+    fn the_marker_wraps_the_guidance() {
+        let text = steer_message("go left");
+        assert!(text.starts_with("[OUT-OF-BAND USER MESSAGE \u{2014} "));
+        assert!(text.ends_with("\ngo left\n[/OUT-OF-BAND USER MESSAGE]"));
     }
 }

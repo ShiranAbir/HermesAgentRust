@@ -220,6 +220,18 @@ fn router(state: GatewayState) -> Router {
         .route("/v1/runs/{run_id}/events", get(runs::events))
         .route("/v1/runs/{run_id}/stop", post(runs::stop))
         .route(
+            "/v1/runs/{run_id}/steer",
+            post(runs::steer).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
+        )
+        .route(
+            "/v1/runs/{run_id}/clarify",
+            post(runs::clarify).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
+        )
+        .route(
+            "/v1/runs/{run_id}/resolve-unknown",
+            post(runs::resolve_unknown).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
+        )
+        .route(
             "/v1/runs/{run_id}/approval",
             post(approval::answer).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
         )
