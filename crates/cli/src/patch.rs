@@ -114,7 +114,19 @@ fn apply(
             }
             build_line_trimmed_result(content, edit.old, edit.new, &spans)?
         } else {
-            build_whitespace_normalized_result(content, edit.old, edit.new, edit.all)?
+            if let Some(changed) =
+                build_whitespace_normalized_result(content, edit.old, edit.new, edit.all)?
+            {
+                changed
+            } else if let Some(changed) =
+                build_escape_normalized_result(content, edit.old, edit.new, edit.all)?
+            {
+                changed
+            } else {
+                return Err(io::Error::other(
+                    "Could not find a match for old_string in the file",
+                ));
+            }
         }
     };
     write_file::validate_text(&changed)?;
@@ -257,7 +269,7 @@ fn build_whitespace_normalized_result(
     pattern: &str,
     replacement: &str,
     replace_all: bool,
-) -> io::Result<String> {
+) -> io::Result<Option<String>> {
     let normalized = collapse_horizontal_whitespace(content);
     let normalized_pattern = collapse_horizontal_whitespace(pattern);
     let mut removed = 0usize;
@@ -289,9 +301,7 @@ fn build_whitespace_normalized_result(
         },
     )?;
     if count == 0 {
-        return Err(io::Error::other(
-            "Could not find a match for old_string in the file",
-        ));
+        return Ok(None);
     }
     if !replace_all && count > 1 {
         return Err(ambiguous_match_error());
@@ -340,7 +350,7 @@ fn build_whitespace_normalized_result(
     }
     output.push_str(&content[cursor..]);
     debug_assert_eq!(output.len(), output_size);
-    Ok(output)
+    Ok(Some(output))
 }
 
 fn collapse_horizontal_whitespace(text: &str) -> String {
@@ -358,6 +368,138 @@ fn collapse_horizontal_whitespace(text: &str) -> String {
         }
     }
     normalized
+}
+
+/// Python's escape-normalized strategy treats literal `\\n`, `\\t`, and
+/// `\\r` in old_string as control characters, in that replacement order.
+fn build_escape_normalized_result(
+    content: &str,
+    old: &str,
+    new: &str,
+    replace_all: bool,
+) -> io::Result<Option<String>> {
+    let pattern = old
+        .replace("\\n", "\n")
+        .replace("\\t", "\t")
+        .replace("\\r", "\r");
+    if pattern == old {
+        return Ok(None);
+    }
+    let mut count = 0usize;
+    let mut removed = 0usize;
+    let mut has_matched_tab = false;
+    let mut has_matched_cr = false;
+    let new_has_newline_literal = new.contains("\\n");
+    let old_newline_literals = if new_has_newline_literal {
+        old.match_indices("\\n").count()
+    } else {
+        0
+    };
+    let mut first = None;
+    for (start, matched) in content.match_indices(&pattern) {
+        let end = start + matched.len();
+        count += 1;
+        if !replace_all && count > 1 {
+            return Err(ambiguous_match_error());
+        }
+        first.get_or_insert((start, end));
+        removed = removed
+            .checked_add(end - start)
+            .ok_or_else(file_size_error)?;
+        let region = &content[start..end];
+        if new_has_newline_literal
+            && region.contains('\n')
+            && old_newline_literals > region.match_indices("\\n").count()
+        {
+            return Err(io::Error::other(
+                "Escape-drift detected: old_string contains more literal '\\\\n' sequences than the matched region of the file, which has real line breaks there instead. This is almost always a tool-call serialization artifact where a line break got escaped one extra time; new_string would write it as backslash + n. Re-read the file with read_file and pass old_string/new_string with actual line breaks, keeping only the '\\\\n' sequences that appear literally in the file.",
+            ));
+        }
+        has_matched_tab |= region.contains('\t');
+        has_matched_cr |= region.contains('\r');
+    }
+    if count == 0 {
+        return Ok(None);
+    }
+    let effective_new = maybe_unescape_new_string(new, old, has_matched_tab, has_matched_cr);
+    let mut added = 0usize;
+    for (start, matched) in content.match_indices(&pattern) {
+        let end = start + matched.len();
+        let allow_reindent = !match_starts_mid_line(content, start, end);
+        added = added
+            .checked_add(replacement_size(
+                &content[start..end],
+                old,
+                &effective_new,
+                allow_reindent,
+            )?)
+            .ok_or_else(file_size_error)?;
+    }
+    let output_size = content
+        .len()
+        .checked_sub(removed)
+        .and_then(|size| size.checked_add(added))
+        .ok_or_else(file_size_error)?;
+    ensure_file_size(output_size)?;
+
+    let mut output = String::with_capacity(output_size);
+    let mut cursor = 0;
+    if replace_all {
+        for (start, matched) in content.match_indices(&pattern) {
+            let end = start + matched.len();
+            output.push_str(&content[cursor..start]);
+            let allow_reindent = !match_starts_mid_line(content, start, end);
+            for_each_replacement_piece(
+                &content[start..end],
+                old,
+                &effective_new,
+                allow_reindent,
+                |piece| {
+                    output.push_str(piece);
+                    Ok(())
+                },
+            )?;
+            cursor = end;
+        }
+    } else if let Some((start, end)) = first {
+        output.push_str(&content[..start]);
+        let allow_reindent = !match_starts_mid_line(content, start, end);
+        for_each_replacement_piece(
+            &content[start..end],
+            old,
+            &effective_new,
+            allow_reindent,
+            |piece| {
+                output.push_str(piece);
+                Ok(())
+            },
+        )?;
+        cursor = end;
+    }
+    output.push_str(&content[cursor..]);
+    debug_assert_eq!(output.len(), output_size);
+    Ok(Some(output))
+}
+
+fn maybe_unescape_new_string(
+    new: &str,
+    old: &str,
+    matched_has_tab: bool,
+    matched_has_cr: bool,
+) -> String {
+    let old_has_typed_cr = old
+        .as_bytes()
+        .iter()
+        .enumerate()
+        .any(|(index, byte)| *byte == b'\r' && old.as_bytes().get(index + 1) != Some(&b'\n'));
+    let mut output = new.to_owned();
+    if output.contains("\\t") && matched_has_tab && (old.contains("\\t") || old.contains('\t')) {
+        output = output.replace("\\t", "\t");
+    }
+    if output.contains("\\r") && matched_has_cr && (old.contains("\\r") || old_has_typed_cr) {
+        output = output.replace("\\r", "\r");
+    }
+    output
 }
 
 fn spans_overlap(spans: &[(usize, usize)]) -> bool {
@@ -555,7 +697,8 @@ fn redact(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_line_trimmed_result, build_whitespace_normalized_result, line_trimmed_matches,
+        build_escape_normalized_result, build_line_trimmed_result,
+        build_whitespace_normalized_result, line_trimmed_matches, maybe_unescape_new_string,
         spans_overlap,
     };
     use crate::read_file::MAX_FILE_BYTES;
@@ -604,7 +747,7 @@ mod tests {
         let pattern = "let value = 1;";
         assert_eq!(
             build_whitespace_normalized_result(content, pattern, "let value = 2;", false).unwrap(),
-            "let value = 2;\n"
+            Some("let value = 2;\n".to_owned())
         );
     }
 
@@ -613,7 +756,7 @@ mod tests {
         let content = "π =\t1";
         assert_eq!(
             build_whitespace_normalized_result(content, "π = 1", "π = 2", false).unwrap(),
-            "π = 2"
+            Some("π = 2".to_owned())
         );
     }
 
@@ -622,24 +765,60 @@ mod tests {
         let content = "a\t  b";
         assert_eq!(
             build_whitespace_normalized_result(content, "a b", "x", false).unwrap(),
-            "x"
+            Some("x".to_owned())
         );
         let content = "prefix foo \t  suffix";
         assert_eq!(
             build_whitespace_normalized_result(content, "foo ", "bar", false).unwrap(),
-            "prefix barsuffix"
+            Some("prefix barsuffix".to_owned())
         );
     }
 
     #[test]
-    fn whitespace_normalized_replacement_reanchors_only_at_line_boundaries() {
+    fn whitespace_normalized_replacement_reanchors_indent_and_preserves_midline_indent() {
         assert_eq!(
             build_whitespace_normalized_result("    a  b\n", " a b", " a c", false).unwrap(),
-            "    a c\n"
+            Some("    a c\n".to_owned())
+        );
+        assert_eq!(
+            build_whitespace_normalized_result("    a  b\n  a   b\n", " a b", " a c", true)
+                .unwrap(),
+            Some("    a c\n  a c\n".to_owned())
         );
         assert_eq!(
             build_whitespace_normalized_result("prefix  a  b\n", " a b", " a c", false).unwrap(),
-            "prefix a c\n"
+            Some("prefix a c\n".to_owned())
+        );
+    }
+
+    #[test]
+    fn escape_normalized_strategy_replaces_control_escape_spelling() {
+        assert_eq!(
+            build_escape_normalized_result("call(\t1)\n", "call(\\t1)", "call(2)", false).unwrap(),
+            Some("call(2)\n".to_owned())
+        );
+        assert_eq!(
+            build_escape_normalized_result("value = call(\t1)\n", "call(\\t1)", "call(2)", false)
+                .unwrap(),
+            Some("value = call(2)\n".to_owned())
+        );
+        assert_eq!(
+            build_escape_normalized_result(
+                "call(\t1)\ncall(\t1)\n",
+                "call(\\t1)",
+                "call(2)",
+                true,
+            )
+            .unwrap(),
+            Some("call(2)\ncall(2)\n".to_owned())
+        );
+    }
+
+    #[test]
+    fn crlf_alone_does_not_trigger_new_cr_unescaping() {
+        assert_eq!(
+            maybe_unescape_new_string("path\\rname", "path\r\nname", false, true),
+            "path\\rname"
         );
     }
 

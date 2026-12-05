@@ -39,6 +39,11 @@ def compare(upstream, binary, root):
         "heavy.txt": heavy_indent + b"x\n" + heavy_indent + b"x",
         "spacing.txt": b"let\tvalue  =\t1;\n",
         "indent-space.txt": b"    a  b\n",
+        "escape.txt": b"call(\t1)\n",
+        "indent-flex.txt": b"  run()\n",
+        "newline-drift.txt": b"first\nsecond\n",
+        "tab-escape.txt": b"call(\t1)",
+        "cr-escape.txt": b"value:\r1",
     }
     for directory in (workspace, reference):
         directory.mkdir()
@@ -85,6 +90,31 @@ def compare(upstream, binary, root):
             "old_string": " a b",
             "new_string": " a c",
         }),
+        ("patch", {
+            "path": "escape.txt",
+            "old_string": "call(\\t1)",
+            "new_string": "call(\\t2)",
+        }),
+        ("patch", {
+            "path": "indent-flex.txt",
+            "old_string": "run()",
+            "new_string": "done()",
+        }),
+        ("patch", {
+            "path": "newline-drift.txt",
+            "old_string": "first\\nsecond",
+            "new_string": "first\\nthird",
+        }),
+        ("patch", {
+            "path": "tab-escape.txt",
+            "old_string": "call(\\t1)",
+            "new_string": "call(\\t2)",
+        }),
+        ("patch", {
+            "path": "cr-escape.txt",
+            "old_string": "value:\\r1",
+            "new_string": "value:\\r2",
+        }),
     ]
     actual = run_rust(binary, root, workspace, [
         {"id": str(index), "name": name, "arguments": arguments}
@@ -109,7 +139,11 @@ def compare(upstream, binary, root):
             keys = ("content",)
         for key in keys:
             check_equal(f"edit {index} field {key}", actual[index].get(key), expected[index].get(key))
-    for index in (1, 4, 9, 10, 13, 14):
+    check_equal("newline escape drift was refused", actual[17].get("success"), False)
+    check_equal("newline escape drift reason", actual[17].get("error"), expected[17].get("error"))
+    check_equal("newline escape drift retained source bytes",
+                (workspace / "newline-drift.txt").read_bytes(), original["newline-drift.txt"])
+    for index in (1, 4, 9, 10, 13, 14, 15, 16):
         check_equal(f"edit {index} diff", actual[index]["diff"].replace(str(workspace), "WORKSPACE"),
                     expected[index]["diff"].replace(str(reference), "WORKSPACE"))
     check_equal("redacts credentials in diff", "Synthetic123456789" in actual[8]["diff"], False)
@@ -135,7 +169,7 @@ def main():
     check_equal("upstream HEAD", run("git", "-C", upstream, "rev-parse", "HEAD"), UPSTREAM)
     with TemporaryDirectory(prefix="hermes-patch-file-parity-") as directory:
         compare(upstream, binary, Path(directory).resolve())
-    print("Fourteen literal, line-trimmed, and whitespace-normalized cases match pinned Python; the over-limit expansion is safely refused by Rust.")
+    print("Nineteen literal, line-trimmed, whitespace-normalized, escape-normalized, and baseline cases match pinned Python; newline escape drift is refused and tab/CR replacements are preserved.")
 
 
 if __name__ == "__main__":
