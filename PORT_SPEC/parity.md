@@ -1250,3 +1250,30 @@ explicitly. An impossible schedule returns a separate no-occurrence error after
 50 years. The generated reference fixtures use croniter 6.2.4 and the pinned
 `cron/jobs.py::compute_next_run` wall-clock algorithm; timezone database versions
 can affect historical or future transitions. Recovery and dispatch remain separate.
+
+## Explicit prompt-only cron execution
+
+`hermes cron run JOB --confirm-python-scheduler-stopped` runs one explicitly
+selected profile job's current `next_run_at` occurrence using the configured model,
+with no tools or outbound delivery. It supports prompt-only one-shot and positive
+interval schedules with offset-qualified timestamps and rejects unknown job fields.
+The occurrence is normalized to UTC. Rust claims and terminal outcomes prevent
+replaying that occurrence, including after a failure or restart. `cron status JOB`
+shows its Rust outcome. The model response goes to stdout after the turn and outcome
+are committed, and the session ID appears on stderr.
+
+The JSON job store remains unchanged: this command does not advance intervals,
+retire one-shot jobs, or coordinate with Python's scheduler. Stop the Python scheduler
+for the entire operation and reconcile its job state before restarting it; otherwise
+Python can dispatch the same occurrence. A new JSON `next_run_at` is required before
+an interval can be run again. This narrow manual mode is not Python scheduler parity,
+and does not implement scripts, skills, toolsets, delivery, catch-up, or automatic
+scheduling. No approval is needed because no tools are exposed.
+
+An interruption can leave a permanent claim, even if the session committed. Inspect
+`cron claim JOB` and the printed `cron-TOKEN` session with `hermes transcript`, and
+verify the original process has stopped. Then use `cron resolve JOB --token TOKEN
+--outcome succeeded|failed --confirm-stopped` to fence the occurrence with the
+operator's chosen terminal outcome. Resolving a live claim can incorrectly fence an
+active execution; neither command detects process liveness. Failed occurrences remain
+fenced and require an intentional new occurrence rather than an automatic retry.

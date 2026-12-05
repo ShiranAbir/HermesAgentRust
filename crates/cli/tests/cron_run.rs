@@ -1,0 +1,191 @@
+use serde_json::json;
+use std::{
+    fs,
+    path::Path,
+    process::{Command, Output},
+};
+
+fn cli(root: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .arg("--state-dir")
+        .arg(root)
+        .args(args)
+        .output()
+        .unwrap()
+}
+fn prepare(root: &Path, job: serde_json::Value) {
+    fs::create_dir_all(root.join("cron")).unwrap();
+    fs::write(
+        root.join("cron/jobs.json"),
+        json!({"jobs": [job]}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        root.join("fixture.json"),
+        r#"[{"reply":{"type":"text","chunks":["done"]}}]"#,
+    )
+    .unwrap();
+}
+fn one_shot() -> serde_json::Value {
+    json!({"id":"job", "prompt":"hello", "enabled":true, "schedule":{"kind":"once", "run_at":"2030-01-01T10:00:00Z"}, "next_run_at":"2030-01-01T12:00:00+02:00"})
+}
+#[test]
+fn manual_turn_is_fenced_and_leaves_python_store_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    prepare(root, one_shot());
+    let before = fs::read(root.join("cron/jobs.json")).unwrap();
+    let fixture = root.join("fixture.json");
+    let run = || {
+        cli(
+            root,
+            &[
+                "cron",
+                "run",
+                "job",
+                "--fixture",
+                fixture.to_str().unwrap(),
+                "--confirm-python-scheduler-stopped",
+            ],
+        )
+    };
+    let first = run();
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&first.stdout), "done\n");
+    assert!(!run().status.success());
+    assert!(
+        String::from_utf8_lossy(&cli(root, &["cron", "status", "job"]).stdout)
+            .contains("outcome: succeeded")
+    );
+    assert_eq!(before, fs::read(root.join("cron/jobs.json")).unwrap());
+}
+#[test]
+fn unsupported_jobs_and_unconfirmed_runs_fail_before_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut job = one_shot();
+    job["script"] = json!("danger.sh");
+    prepare(root, job);
+    let fixture = root.join("fixture.json");
+    let args = [
+        "cron",
+        "run",
+        "job",
+        "--fixture",
+        fixture.to_str().unwrap(),
+        "--confirm-python-scheduler-stopped",
+    ];
+    let output = cli(root, &args);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unsupported job field: script"));
+    assert!(!root.join("sessions.sqlite3").exists());
+    assert!(
+        !cli(
+            root,
+            &["cron", "run", "job", "--fixture", fixture.to_str().unwrap()]
+        )
+        .status
+        .success()
+    );
+}
+#[test]
+fn failed_turn_is_recorded_and_not_replayed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut job = one_shot();
+    job["schedule"] = json!({"kind":"interval", "minutes":10});
+    prepare(root, job);
+    let fixture = root.join("fixture.json");
+    fs::write(&fixture, "[]").unwrap();
+    let args = [
+        "cron",
+        "run",
+        "job",
+        "--fixture",
+        fixture.to_str().unwrap(),
+        "--confirm-python-scheduler-stopped",
+    ];
+    assert!(!cli(root, &args).status.success());
+    assert!(
+        String::from_utf8_lossy(&cli(root, &["cron", "status", "job"]).stdout)
+            .contains("outcome: failed")
+    );
+    assert!(!cli(root, &args).status.success());
+}
+
+#[tokio::test]
+async fn recovery_requires_exact_token_and_stopped_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    prepare(root, one_shot());
+    let store = hermes_sqlite::SqliteCronClaims::open(root.into())
+        .await
+        .unwrap();
+    let claim = store
+        .try_claim("job", "2030-01-01T10:00:00+00:00")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&cli(root, &["cron", "claim", "job"]).stdout)
+            .contains(&claim.token)
+    );
+    assert!(
+        !cli(
+            root,
+            &[
+                "cron",
+                "resolve",
+                "job",
+                "--token",
+                &claim.token,
+                "--outcome",
+                "failed"
+            ]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        !cli(
+            root,
+            &[
+                "cron",
+                "resolve",
+                "job",
+                "--token",
+                "wrong",
+                "--outcome",
+                "failed",
+                "--confirm-stopped"
+            ]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        cli(
+            root,
+            &[
+                "cron",
+                "resolve",
+                "job",
+                "--token",
+                &claim.token,
+                "--outcome",
+                "failed",
+                "--confirm-stopped"
+            ]
+        )
+        .status
+        .success()
+    );
+    assert_eq!(
+        store.outcome("job", &claim.occurrence).await.unwrap(),
+        Some(hermes_sqlite::CronOutcome::Failed)
+    );
+}

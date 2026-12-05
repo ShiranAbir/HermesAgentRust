@@ -1,0 +1,283 @@
+//! Explicit prompt-only execution. JSON is read-only; SQLite fences Rust runs.
+use std::{path::PathBuf, time::Duration};
+
+use anyhow::{Context, Result, bail, ensure};
+use chrono::{DateTime, Utc};
+use clap::ValueEnum;
+use hermes_config::model::ModelConfig;
+use hermes_contracts::SessionId;
+use hermes_runtime::{TurnInput, TurnLimits, run_turn};
+use hermes_sqlite::{CronOutcome, SqliteCronClaims, SqliteSession};
+use serde_json::Value;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    ApiMode, ChatModel, Completions, FixtureModel, Messages, Responses, Tools, cron_list, profiles,
+};
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum Resolution {
+    Succeeded,
+    Failed,
+}
+
+struct Job {
+    prompt: String,
+    occurrence: String,
+}
+
+fn job(root: &std::path::Path, id: &str) -> Result<Job> {
+    let jobs = cron_list::read_jobs(root)?;
+    let mut matches = jobs
+        .into_iter()
+        .filter(|j| j.get("id").and_then(Value::as_str) == Some(id));
+    let value = matches.next().context("job not found")?;
+    ensure!(matches.next().is_none(), "duplicate job ID");
+    let object = value.as_object().context("invalid job")?;
+    // Refuse unknown fields instead of silently dropping execution instructions.
+    const ALLOWED: &[&str] = &[
+        "id",
+        "name",
+        "prompt",
+        "enabled",
+        "state",
+        "paused_at",
+        "schedule",
+        "schedule_display",
+        "next_run_at",
+        "last_run_at",
+        "created_at",
+        "updated_at",
+        "catch_up",
+    ];
+    for (key, value) in object {
+        ensure!(
+            ALLOWED.contains(&key.as_str()) || value.is_null(),
+            "unsupported job field: {key}"
+        );
+    }
+    ensure!(
+        match object.get("enabled") {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(enabled)) => *enabled,
+            _ => false,
+        },
+        "job is disabled or has invalid enabled state"
+    );
+    ensure!(
+        !matches!(
+            object.get("state").and_then(Value::as_str),
+            Some("completed" | "error" | "paused")
+        ),
+        "job is not scheduled"
+    );
+    ensure!(
+        object.get("paused_at").is_none_or(Value::is_null),
+        "job is paused"
+    );
+    let prompt = object
+        .get("prompt")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .context("job requires a prompt")?
+        .to_owned();
+    let schedule = object
+        .get("schedule")
+        .and_then(Value::as_object)
+        .context("job requires a schedule")?;
+    let kind = schedule
+        .get("kind")
+        .and_then(Value::as_str)
+        .context("schedule requires kind")?;
+    match kind {
+        "once" => ensure!(
+            schedule
+                .keys()
+                .all(|k| matches!(k.as_str(), "kind" | "run_at")),
+            "unsupported one-shot schedule field"
+        ),
+        "interval" => {
+            ensure!(
+                schedule
+                    .keys()
+                    .all(|k| matches!(k.as_str(), "kind" | "minutes")),
+                "unsupported interval schedule field"
+            );
+            ensure!(
+                schedule
+                    .get("minutes")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|n| n > 0),
+                "interval minutes must be positive"
+            );
+        }
+        _ => bail!("only one-shot and interval jobs are supported"),
+    }
+    let next = object
+        .get("next_run_at")
+        .and_then(Value::as_str)
+        .context("job requires next_run_at")?;
+    let instant = DateTime::parse_from_rfc3339(next)
+        .context("next_run_at must include an offset")?
+        .with_timezone(&Utc);
+    if kind == "once" {
+        let run_at = schedule
+            .get("run_at")
+            .and_then(Value::as_str)
+            .context("one-shot requires run_at")?;
+        ensure!(
+            DateTime::parse_from_rfc3339(run_at)
+                .context("run_at must include an offset")?
+                .with_timezone(&Utc)
+                == instant,
+            "one-shot run_at and next_run_at differ"
+        );
+        ensure!(
+            object.get("last_run_at").is_none_or(Value::is_null),
+            "one-shot already ran"
+        );
+    }
+    Ok(Job {
+        prompt,
+        occurrence: instant.to_rfc3339(),
+    })
+}
+
+fn adapter(error: hermes_runtime::AdapterError) -> anyhow::Error {
+    anyhow::Error::from_boxed(error)
+}
+
+pub async fn run(root: PathBuf, id: &str, fixture: Option<PathBuf>) -> Result<()> {
+    let job = job(&root, id)?;
+    let config = ModelConfig::parse(&profiles::read_config(&root)?)
+        .context("read profile model settings")?;
+    let tools = Tools::new(false, &[], None, &root);
+    let mut model =
+        if let Some(path) = fixture {
+            ChatModel::Fixture(FixtureModel::open(&path)?)
+        } else {
+            let base_url = config
+                .base_url
+                .as_deref()
+                .context("set model.base_url in profile")?;
+            let model = config
+                .model
+                .clone()
+                .context("set model.default in profile")?;
+            let mode = ApiMode::resolve(None, config.api_mode.as_deref(), base_url)?;
+            let definitions = tools.definitions()?;
+            let system = profiles::read_soul(&root)?;
+            match mode {
+                ApiMode::ChatCompletions => ChatModel::Completions(
+                    Completions::with_system_prompt(base_url, model, false, definitions, system)?,
+                ),
+                ApiMode::AnthropicMessages => ChatModel::Messages(Messages::with_system_prompt(
+                    base_url,
+                    model,
+                    false,
+                    definitions,
+                    system,
+                )?),
+                ApiMode::CodexResponses => ChatModel::Responses(
+                    Responses::with_system_prompt(base_url, model, false, definitions, system)?
+                        .with_reasoning(config.reasoning.clone()),
+                ),
+            }
+        };
+    let claims = SqliteCronClaims::open(root.clone())
+        .await
+        .map_err(adapter)?;
+    let claim = claims
+        .try_claim(id, &job.occurrence)
+        .await
+        .map_err(adapter)?
+        .context("occurrence already finished or job has an outstanding claim")?;
+    // Token-based session ID lets an operator find the transcript after interruption.
+    let session_id: SessionId = format!("cron-{}", claim.token).parse()?;
+    eprintln!(
+        "Cron claim {} occurrence {}; session {}",
+        claim.token, claim.occurrence, session_id
+    );
+    let mut session = SqliteSession::open(root, session_id, false)
+        .await
+        .map_err(adapter)?;
+    let (tx, mut rx) = mpsc::channel(32);
+    let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    let result = run_turn(
+        &mut session,
+        &mut model,
+        &tools,
+        TurnInput::New(job.prompt),
+        tx,
+        CancellationToken::new(),
+        TurnLimits {
+            max_model_calls: config.max_turns.unwrap_or(32),
+            timeout: Duration::from_secs(60),
+            compaction: None,
+        },
+    )
+    .await;
+    drain.await?;
+    let outcome = if result.is_ok() {
+        CronOutcome::Succeeded
+    } else {
+        CronOutcome::Failed
+    };
+    ensure!(
+        claims.finish(&claim, outcome).await.map_err(adapter)?,
+        "claim lost before completion; inspect session and claim"
+    );
+    let completed = result.map_err(anyhow::Error::from)?;
+    println!("{}", completed.response);
+    Ok(())
+}
+
+pub async fn status(root: PathBuf, id: &str) -> Result<()> {
+    let job = job(&root, id)?;
+    let store = SqliteCronClaims::open(root).await.map_err(adapter)?;
+    let outcome = store.outcome(id, &job.occurrence).await.map_err(adapter)?;
+    println!(
+        "occurrence: {}\noutcome: {}",
+        job.occurrence,
+        match outcome {
+            Some(CronOutcome::Succeeded) => "succeeded",
+            Some(CronOutcome::Failed) => "failed",
+            None => "not finished",
+        }
+    );
+    Ok(())
+}
+
+pub async fn claim(root: PathBuf, id: &str) -> Result<()> {
+    let store = SqliteCronClaims::open(root).await.map_err(adapter)?;
+    if let Some(claim) = store.get(id).await.map_err(adapter)? {
+        println!(
+            "job: {}\noccurrence: {}\ntoken: {}\nsession: cron-{}",
+            claim.job_id, claim.occurrence, claim.token, claim.token
+        );
+    } else {
+        println!("No outstanding claim");
+    }
+    Ok(())
+}
+
+pub async fn resolve(root: PathBuf, id: &str, token: &str, resolution: Resolution) -> Result<()> {
+    let store = SqliteCronClaims::open(root).await.map_err(adapter)?;
+    let claim = store
+        .get(id)
+        .await
+        .map_err(adapter)?
+        .context("no outstanding claim")?;
+    ensure!(claim.token == token, "claim token does not match");
+    let outcome = match resolution {
+        Resolution::Succeeded => CronOutcome::Succeeded,
+        Resolution::Failed => CronOutcome::Failed,
+    };
+    ensure!(
+        store.finish(&claim, outcome).await.map_err(adapter)?,
+        "claim changed before resolution"
+    );
+    println!("Claim resolved");
+    Ok(())
+}
