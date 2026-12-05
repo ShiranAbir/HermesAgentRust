@@ -4,7 +4,7 @@ mod approval;
 mod cron_claims;
 
 pub use approval::SqliteApprovalGrants;
-pub use cron_claims::{CronClaim, SqliteCronClaims};
+pub use cron_claims::{CronClaim, CronOutcome, SqliteCronClaims};
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};

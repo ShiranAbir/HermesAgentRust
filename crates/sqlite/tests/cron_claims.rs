@@ -50,3 +50,29 @@ async fn independent_jobs_and_invalid_identifiers() {
     assert!(store.try_claim("one", "slot").await.unwrap().is_some());
     assert!(store.try_claim("two", "slot").await.unwrap().is_some());
 }
+
+#[tokio::test]
+async fn terminal_outcomes_fence_replay_and_survive_reopen() {
+    use hermes_sqlite::CronOutcome;
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteCronClaims::open(dir.path().into()).await.unwrap();
+    let claim = store.try_claim("job", "slot").await.unwrap().unwrap();
+    assert!(store.finish(&claim, CronOutcome::Failed).await.unwrap());
+    assert!(!store.finish(&claim, CronOutcome::Succeeded).await.unwrap());
+    drop(store);
+    let store = SqliteCronClaims::open(dir.path().into()).await.unwrap();
+    assert_eq!(
+        store.outcome("job", "slot").await.unwrap(),
+        Some(CronOutcome::Failed)
+    );
+    assert!(store.get("job").await.unwrap().is_none());
+    assert!(store.try_claim("job", "slot").await.unwrap().is_none());
+    let next = store.try_claim("job", "next").await.unwrap().unwrap();
+    assert!(!store.finish(&claim, CronOutcome::Succeeded).await.unwrap());
+    assert_eq!(store.get("job").await.unwrap(), Some(next.clone()));
+    assert!(store.finish(&next, CronOutcome::Succeeded).await.unwrap());
+    assert_eq!(
+        store.outcome("job", "next").await.unwrap(),
+        Some(CronOutcome::Succeeded)
+    );
+}

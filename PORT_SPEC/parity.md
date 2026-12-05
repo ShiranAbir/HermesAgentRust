@@ -1222,9 +1222,11 @@ profile's SQLite state. Concurrent attempts are serialized by SQLite; an opaque
 token makes a stale release unable to remove a later claim. Claims survive reopen
 and never expire automatically. Recovery requires an explicit release of the observed
 claim after the caller resolves whether the previous execution may still be running
-or produced effects. Release does not mark completion or suppress a later duplicate.
-The caller must normalize occurrence IDs, check eligibility, and coordinate all job
-state and occurrence ledger writes atomically before any future dispatch. This API
+or produced effects. Release does not mark completion or suppress a later duplicate. An explicit finish
+atomically records success or failure for the exact claim and releases it. A terminal
+outcome survives reopen and prevents a new claim for that job and occurrence; a
+stale token cannot finish a later claim. The caller must normalize occurrence IDs,
+check eligibility, and coordinate job state updates before any future dispatch. This API
 alone is not a dispatch fence and does not authorize execution or delivery.
 
 The pinned Python reference (`cron/jobs.py::claim_job_for_fire`, `claim_dispatch`,
@@ -1233,6 +1235,6 @@ uses the locked JSON job store, owner and timestamp claims, expiry and liveness
 checks, and coordinates claim state with job scheduling and completion. This Rust
 groundwork intentionally does not claim Python parity or interoperate with that
 store. It has no TTL, heartbeat, owner liveness, one-shot dispatch counter, job
-updates, occurrence ledger, or atomic completion fencing. Rust tests cover concurrent
-claim attempts, reopen, explicit release and stale-release rejection; no Python
+updates, or atomic coordination with the JSON job store. Rust tests cover concurrent
+claim attempts, reopen, explicit release, terminal outcomes and stale-token rejection; no Python
 differential test applies to this distinct storage contract.
