@@ -740,3 +740,11 @@ distribution profiles with a persona are refused. Pinned wire comparisons
 cover named-profile selection, streamed and buffered turns, and a missing
 persona. Distribution ownership rules, other providers, gateway, contextual
 truncation, legacy roster handling, and injection scanning remain open.
+
+## Profile-local skill discovery
+
+`hermes skills list` reads bounded metadata from the selected profile’s
+`skills/` tree and supports JSON output. Local directory and file opens
+refuse links. The pinned catalog comparison checks shared name, description,
+and category fields. Other sources, filters, installation, and invocation
+remain open.

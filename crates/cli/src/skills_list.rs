@@ -1,0 +1,396 @@
+use std::ffi::OsStr;
+use std::io;
+use std::io::Read;
+use std::path::Path;
+
+use anyhow::{Context, Result, ensure};
+#[cfg(unix)]
+use cap_fs_ext::OpenOptionsSyncExt;
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+use cap_std::ambient_authority;
+use cap_std::fs::{Dir, OpenOptions};
+use saphyr::{Scalar, Yaml, YamlLoader};
+use saphyr_parser::Parser;
+use serde::Serialize;
+
+const MAX_ENTRIES: usize = 512;
+const MAX_DEPTH: usize = 8;
+const MAX_SKILL_BYTES: u64 = 256 * 1024;
+const MAX_SKILL_PARSE_CHARS: usize = 4000;
+const MAX_NAME_CHARS: usize = 64;
+const MAX_DESCRIPTION_CHARS: usize = 1024;
+const SKILL_FILE: &str = "SKILL.md";
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+struct SkillMetadata {
+    name: String,
+    description: String,
+    category: Option<String>,
+    path: String,
+}
+
+/// List profile-local skills without invoking, installing, or modifying skill files.
+pub fn list(profile_root: &Path, json: bool) -> Result<()> {
+    let skills = read_profile_skills(profile_root)?;
+    if json {
+        println!("{}", serde_json::to_string(&skills)?);
+        return Ok(());
+    }
+
+    let profile = profile_name(profile_root);
+    if skills.is_empty() {
+        println!("No profile skills in '{profile}'.");
+        return Ok(());
+    }
+    println!("Profile Skills (profile: {profile})\n");
+    for skill in skills {
+        let name = skill.name.escape_debug().to_string();
+        let category = skill
+            .category
+            .as_ref()
+            .map(|category| format!(" [{}]", category.escape_debug()))
+            .unwrap_or_default();
+        let detail = if skill.description.is_empty() {
+            skill.path.escape_debug().to_string()
+        } else {
+            skill.description.escape_debug().to_string()
+        };
+        println!("  {}{}\n    {}\n", name, category, detail);
+    }
+    Ok(())
+}
+
+fn profile_name(profile_root: &Path) -> &str {
+    profile_root
+        .parent()
+        .filter(|parent| parent.file_name().is_some_and(|name| name == "profiles"))
+        .and_then(|_| profile_root.file_name())
+        .and_then(|name| name.to_str())
+        .unwrap_or("default")
+}
+
+fn read_profile_skills(profile_root: &Path) -> Result<Vec<SkillMetadata>> {
+    let profile = Dir::open_ambient_dir(profile_root, ambient_authority())
+        .context("open selected profile directory")?;
+    let metadata = match profile.symlink_metadata(OsStr::new("skills")) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).context("inspect profile skills directory"),
+    };
+    ensure!(
+        metadata.is_dir() && !metadata.is_symlink(),
+        "profile skills path must be a real directory"
+    );
+    let root = profile
+        .open_dir_nofollow(OsStr::new("skills"))
+        .context("open profile skills directory without following links")?;
+
+    let mut result = Vec::new();
+    let mut visited = 0;
+    scan_directory(&root, Path::new(""), 0, &mut visited, &mut result)?;
+    result.sort_by(|a, b| {
+        a.category
+            .cmp(&b.category)
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    Ok(result)
+}
+
+fn scan_directory(
+    directory: &Dir,
+    relative: &Path,
+    depth: usize,
+    visited: &mut usize,
+    result: &mut Vec<SkillMetadata>,
+) -> Result<()> {
+    ensure!(
+        depth <= MAX_DEPTH,
+        "profile skills directory exceeds maximum depth"
+    );
+    if let Some(skill) = read_skill_file(directory, relative)? {
+        result.push(skill);
+        return Ok(());
+    }
+
+    for entry in directory
+        .entries()
+        .context("read profile skills directory")?
+    {
+        let entry = entry.context("read profile skill entry")?;
+        let name = entry.file_name();
+        if name == OsStr::new(SKILL_FILE) {
+            continue;
+        }
+        *visited += 1;
+        ensure!(
+            *visited <= MAX_ENTRIES,
+            "profile skills directory exceeds entry limit"
+        );
+        let metadata = directory
+            .symlink_metadata(&name)
+            .context("inspect profile skill entry")?;
+        // Never follow symlinks into another profile or outside the selected profile.
+        if metadata.is_dir() && !metadata.is_symlink() {
+            let child = directory
+                .open_dir_nofollow(&name)
+                .context("open profile skill directory without following links")?;
+            scan_directory(&child, &relative.join(&name), depth + 1, visited, result)?;
+        }
+    }
+    Ok(())
+}
+
+fn read_skill_file(directory: &Dir, relative: &Path) -> Result<Option<SkillMetadata>> {
+    let metadata = match directory.symlink_metadata(OsStr::new(SKILL_FILE)) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("inspect profile SKILL.md"),
+    };
+    if !metadata.is_file() || metadata.is_symlink() {
+        return Ok(None);
+    }
+    ensure!(
+        metadata.len() <= MAX_SKILL_BYTES,
+        "profile SKILL.md exceeds size limit"
+    );
+    let bytes = read_skill_bytes(directory)?;
+    let content = String::from_utf8_lossy(&bytes);
+    let content = content.trim_start_matches('\u{feff}');
+    let bounded = content
+        .chars()
+        .take(MAX_SKILL_PARSE_CHARS)
+        .collect::<String>();
+    let (frontmatter, body) = parse_frontmatter(&bounded);
+    let directory_name = relative
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("skill");
+    let raw_name = frontmatter.name.as_deref().unwrap_or(directory_name);
+    let name = raw_name.chars().take(MAX_NAME_CHARS).collect();
+    let description = frontmatter
+        .description
+        .filter(|description| !description.is_empty())
+        .unwrap_or_else(|| {
+            body.lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty() && !line.starts_with('#'))
+                .unwrap_or_default()
+                .to_owned()
+        });
+    let description = truncate_description(&description);
+    let category = (relative.components().count() >= 2)
+        .then(|| {
+            relative
+                .components()
+                .next()
+                .map(|part| part.as_os_str().to_string_lossy().into_owned())
+        })
+        .flatten();
+    Ok(Some(SkillMetadata {
+        name,
+        description,
+        category,
+        path: relative.to_string_lossy().replace('\\', "/"),
+    }))
+}
+
+fn read_skill_bytes(directory: &Dir) -> Result<Vec<u8>> {
+    let mut options = OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    options.nonblock(true);
+    let file = directory
+        .open_with(OsStr::new(SKILL_FILE), &options)
+        .context("open profile SKILL.md without following links")?;
+    let metadata = file.metadata().context("inspect opened profile SKILL.md")?;
+    ensure!(
+        metadata.is_file(),
+        "profile SKILL.md must be a regular file"
+    );
+    ensure!(
+        metadata.len() <= MAX_SKILL_BYTES,
+        "profile SKILL.md exceeds size limit"
+    );
+    let capacity = usize::try_from(metadata.len()).unwrap_or(MAX_SKILL_BYTES as usize);
+    let mut bytes = Vec::with_capacity(capacity);
+    file.take(MAX_SKILL_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .context("read profile SKILL.md")?;
+    ensure!(
+        bytes.len() as u64 <= MAX_SKILL_BYTES,
+        "profile SKILL.md exceeds size limit"
+    );
+    Ok(bytes)
+}
+
+struct Frontmatter {
+    name: Option<String>,
+    description: Option<String>,
+}
+
+fn parse_frontmatter(content: &str) -> (Frontmatter, &str) {
+    let Some(rest) = content.strip_prefix("---") else {
+        return (
+            Frontmatter {
+                name: None,
+                description: None,
+            },
+            content,
+        );
+    };
+    let Some(fence) = rest.find("\n---") else {
+        return (
+            Frontmatter {
+                name: None,
+                description: None,
+            },
+            content,
+        );
+    };
+    let tail = &rest[fence + 4..];
+    let Some(body_start) = tail.find('\n') else {
+        return (
+            Frontmatter {
+                name: None,
+                description: None,
+            },
+            content,
+        );
+    };
+    let yaml = &rest[..fence];
+    let body = &tail[body_start + 1..];
+    let mut loader = YamlLoader::<Yaml<'_>>::default();
+    loader.early_parse(false);
+    loader.alias_limit(1024);
+    let parsed =
+        Parser::new_from_str(yaml).load(&mut loader, true).is_ok() && loader.error().is_none();
+    let document = if parsed {
+        loader.into_documents().into_iter().next()
+    } else {
+        None
+    };
+    let (name, description) = document
+        .as_ref()
+        .and_then(Yaml::as_mapping)
+        .map(|mapping| {
+            let mut name = None;
+            let mut description = None;
+            for (key, value) in mapping {
+                match scalar_text(key).as_deref() {
+                    Some("name") => name = scalar_text(value),
+                    Some("description") => description = scalar_text(value),
+                    _ => {}
+                }
+            }
+            (name, description)
+        })
+        .unwrap_or_else(|| fallback_frontmatter(yaml));
+    (Frontmatter { name, description }, body)
+}
+
+fn scalar_text(value: &Yaml<'_>) -> Option<String> {
+    match value {
+        Yaml::Representation(text, _, _) => Some(text.to_string()),
+        Yaml::Value(Scalar::String(text)) => Some(text.to_string()),
+        _ => None,
+    }
+}
+
+fn fallback_frontmatter(yaml: &str) -> (Option<String>, Option<String>) {
+    let mut name = None;
+    let mut description = None;
+    for line in yaml.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim().trim_matches(['"', '\'']).to_owned();
+        match key.trim() {
+            "name" => name = Some(value),
+            "description" => description = Some(value),
+            _ => {}
+        }
+    }
+    (name, description)
+}
+
+fn truncate_description(text: &str) -> String {
+    let mut chars = text.chars();
+    let prefix = chars
+        .by_ref()
+        .take(MAX_DESCRIPTION_CHARS)
+        .collect::<String>();
+    if chars.next().is_some() {
+        let length = MAX_DESCRIPTION_CHARS.saturating_sub(3);
+        format!("{}...", prefix.chars().take(length).collect::<String>())
+    } else {
+        prefix
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_SKILL_BYTES, parse_frontmatter, read_profile_skills, read_skill_bytes};
+    use cap_std::ambient_authority;
+    use cap_std::fs::Dir;
+
+    #[test]
+    fn reads_profile_skill_metadata_and_category_without_creating_skills_directory() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(read_profile_skills(root.path()).unwrap().is_empty());
+        assert!(!root.path().join("skills").exists());
+
+        let skill = root.path().join("skills").join("writing").join("drafting");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "---\nname: Draft Helper\ndescription: Writes concise drafts.\n---\n# Title\nBody text\n").unwrap();
+        let skills = read_profile_skills(root.path()).unwrap();
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].name, "Draft Helper");
+        assert_eq!(skills[0].description, "Writes concise drafts.");
+        assert_eq!(skills[0].category.as_deref(), Some("writing"));
+        assert_eq!(skills[0].path, "writing/drafting");
+    }
+
+    #[test]
+    fn frontmatter_uses_body_fallback_and_bounded_description() {
+        let content = "---\nname: demo\n---\n# Title\nUseful summary.\n";
+        let (frontmatter, body) = parse_frontmatter(content);
+        assert_eq!(frontmatter.name.as_deref(), Some("demo"));
+        assert_eq!(frontmatter.description, None);
+        assert_eq!(body, "# Title\nUseful summary.\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn profile_skills_root_symlink_is_rejected() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        symlink(target.path(), root.path().join("skills")).unwrap();
+        assert!(read_profile_skills(root.path()).is_err());
+    }
+
+    #[test]
+    fn skill_file_limit_is_checked_after_a_bounded_read() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = Dir::open_ambient_dir(root.path(), ambient_authority()).unwrap();
+        std::fs::write(
+            root.path().join("SKILL.md"),
+            vec![b'x'; MAX_SKILL_BYTES as usize + 1],
+        )
+        .unwrap();
+        assert!(read_skill_bytes(&directory).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nofollow_open_rejects_skill_file_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        symlink(outside.path(), root.path().join("SKILL.md")).unwrap();
+        let directory = Dir::open_ambient_dir(root.path(), ambient_authority()).unwrap();
+        assert!(read_skill_bytes(&directory).is_err());
+    }
+}
