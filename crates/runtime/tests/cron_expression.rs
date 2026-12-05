@@ -21,7 +21,9 @@ fn matches_pinned_python_reference() {
 #[test]
 fn rejects_unsupported_or_invalid_expressions() {
     for expr in [
-        "@daily",
+        "@reboot",
+        "@every 5m",
+        "@minutely",
         "0 0 L * *",
         "0 0 * * MON#2",
         "0 0 * january *",
