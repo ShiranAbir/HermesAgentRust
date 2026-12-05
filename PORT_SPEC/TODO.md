@@ -121,6 +121,7 @@ Track the port against Nous Research Hermes Agent at
   - [x] Serve authenticated, buffered chat completions for a plain-text user turn.
   - [x] Continue stored conversations through the authenticated session ID header.
   - [x] Stream authenticated gateway text replies from Chat Completions providers.
+  - [x] Report prompt, completion, and total usage in gateway chat responses.
   - [ ] Port remaining streaming modes, tool calls, multi-message requests, and implicit
     session IDs.
 - [ ] **Plugins, skills, and integrations.** Port bundled tools and plugins,

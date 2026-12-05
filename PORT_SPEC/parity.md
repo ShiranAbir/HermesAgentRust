@@ -680,9 +680,10 @@ The gateway emits the assistant role, text deltas, terminal chunk, and
 `[DONE]`, preserving the session header. The bounded event channel applies
 backpressure. A disconnect cancels the turn and bounds task cleanup. Loopback
 tests cover failure and same-session recovery. The pinned gateway comparison
-checks frame ordering, chunk shape, and session continuation. The terminal
-usage fields are zero in this slice. Provider usage in gateway responses,
-other streaming modes, and structured status events remain open.
+checks frame ordering, chunk shape, and session continuation. Buffered responses and successful SSE terminal chunks report provider usage.
+Prompt totals include cached input. The pinned gateway comparison checks nonzero
+usage in both envelopes. Other streaming modes and structured status events
+remain open.
 
 ## Imported session lineage
 

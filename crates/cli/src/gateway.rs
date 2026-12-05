@@ -19,7 +19,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream;
 use hermes_config::model::ModelConfig;
-use hermes_contracts::TurnEvent;
+use hermes_contracts::{TokenUsage, TurnEvent};
 use hermes_runtime::{CommittedTurn, Session, TurnError, TurnInput, TurnLimits, run_turn};
 use hermes_sqlite::{SessionNotFound, SqliteSession};
 use serde_json::{Value, json};
@@ -221,13 +221,14 @@ async fn chat_completions(
         };
     }
     match run_gateway_turn(&state.profile_root, content.to_owned(), session_id).await {
-        Ok((session_id, answer)) => {
+        Ok((session_id, answer, usage)) => {
             let mut response = Json(json!({
             "id": format!("chatcmpl-{session_id}"),
             "object": "chat.completion",
             "created": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
             "model": model_label,
             "choices": [{"index": 0, "message": {"role": "assistant", "content": answer}, "finish_reason": "stop"}],
+            "usage": chat_usage_payload(usage),
             })).into_response();
             if let Ok(value) = HeaderValue::from_str(&session_id) {
                 response.headers_mut().insert("X-Hermes-Session-Id", value);
@@ -354,7 +355,7 @@ async fn run_gateway_turn(
     profile_root: &Path,
     content: String,
     requested_session: Option<hermes_contracts::SessionId>,
-) -> Result<(String, String)> {
+) -> Result<(String, String, TokenUsage)> {
     let mut prepared = prepare_gateway_turn(profile_root, requested_session, false).await?;
     let (sender, mut receiver) = mpsc::channel(16);
     let turn = run_turn(
@@ -369,10 +370,43 @@ async fn run_gateway_turn(
             timeout: std::time::Duration::from_secs(60),
         },
     );
-    let drain = async { while receiver.recv().await.is_some() {} };
-    let (outcome, ()) = tokio::join!(turn, drain);
+    let drain = async {
+        let mut usage = TokenUsage::default();
+        while let Some(event) = receiver.recv().await {
+            if let TurnEvent::Usage { counts } = event {
+                usage = merge_usage(usage, counts);
+            }
+        }
+        usage
+    };
+    let (outcome, usage) = tokio::join!(turn, drain);
     let outcome = outcome.context("run gateway model turn")?;
-    Ok((prepared.session_id, outcome.response))
+    Ok((prepared.session_id, outcome.response, usage))
+}
+
+fn merge_usage(current: TokenUsage, next: TokenUsage) -> TokenUsage {
+    TokenUsage {
+        input_tokens: current.input_tokens.saturating_add(next.input_tokens),
+        output_tokens: current.output_tokens.saturating_add(next.output_tokens),
+        cache_read_tokens: current
+            .cache_read_tokens
+            .saturating_add(next.cache_read_tokens),
+        cache_write_tokens: current
+            .cache_write_tokens
+            .saturating_add(next.cache_write_tokens),
+    }
+}
+
+fn chat_usage_payload(usage: TokenUsage) -> Value {
+    let prompt_tokens = usage
+        .input_tokens
+        .saturating_add(usage.cache_read_tokens)
+        .saturating_add(usage.cache_write_tokens);
+    json!({
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": usage.output_tokens,
+        "total_tokens": prompt_tokens.saturating_add(usage.output_tokens),
+    })
 }
 
 struct GatewayStreamTask {
@@ -412,6 +446,7 @@ struct ChatCompletionSse {
     role_sent: bool,
     final_sent: bool,
     done_sent: bool,
+    usage: TokenUsage,
 }
 
 impl ChatCompletionSse {
@@ -448,6 +483,9 @@ impl ChatCompletionSse {
                             .data(self.chunk(json!({"content":delta}), None).to_string()),
                     );
                 }
+                Some(TurnEvent::Usage { counts }) => {
+                    self.usage = merge_usage(self.usage, counts);
+                }
                 Some(_) => {}
                 None => {
                     let task_result = if let Some(task) = self.task.task.as_mut() {
@@ -460,11 +498,7 @@ impl ChatCompletionSse {
                     let succeeded = matches!(task_result, Some(Ok(Ok(_))));
                     let mut finish =
                         self.chunk(json!({}), Some(if succeeded { "stop" } else { "error" }));
-                    finish["usage"] = json!({
-                        "prompt_tokens": 0,
-                        "completion_tokens": 0,
-                        "total_tokens": 0,
-                    });
+                    finish["usage"] = chat_usage_payload(self.usage);
                     if !succeeded {
                         finish["error"] = json!({
                             "message": "The configured model request failed",
@@ -524,6 +558,7 @@ fn stream_gateway_turn(
         role_sent: false,
         final_sent: false,
         done_sent: false,
+        usage: TokenUsage::default(),
     };
     let body = stream::unfold(state, |mut state| async move {
         state
@@ -669,7 +704,9 @@ mod tests {
     use tokio::task::JoinHandle;
     use tokio_util::sync::CancellationToken;
 
-    use super::{ChatCompletionSse, GatewayStreamTask, has_usable_api_key, resolve_model_name};
+    use super::{
+        ChatCompletionSse, GatewayStreamTask, TokenUsage, has_usable_api_key, resolve_model_name,
+    };
 
     struct DropSignal(Option<oneshot::Sender<()>>);
 
@@ -731,6 +768,7 @@ mod tests {
             role_sent: false,
             final_sent: false,
             done_sent: false,
+            usage: TokenUsage::default(),
         };
 
         assert!(stream.next_event().await.is_some());
