@@ -1,6 +1,9 @@
 //! Pure scheduling primitives. These do not claim jobs, inspect a store, or authorize dispatch.
 //! The caller must perform upstream's recovery, claim, occurrence and outage checks separately.
 use chrono::{DateTime, Duration, FixedOffset};
+use chrono_tz::Tz;
+
+use crate::cron_expression::CronExpression;
 
 /// Plan the next interval from the last run, or from the supplied current time if absent.
 /// Arithmetic is elapsed time; the current time offset represents the profile timezone.
@@ -81,9 +84,9 @@ pub struct DueInput {
 pub enum DuePlan {
     Ineligible,
     Future,
-    /// Invalid interval or time arithmetic; the scheduler must investigate.
+    /// Invalid schedule advancement or time arithmetic; the scheduler must investigate.
     NeedsRecovery,
-    /// An eligible occurrence, with an optional provisional interval advancement.
+    /// An eligible occurrence, with an optional provisional recurring advancement.
     Due {
         provisional_next: Option<DateTime<FixedOffset>>,
     },
@@ -95,8 +98,8 @@ pub enum DuePlan {
 
 /// Plan one already-normalized occurrence. Callers must still acquire durable claims,
 /// apply writes atomically and perform all execution-time fencing before dispatch.
-/// Cron expressions, malformed/naive timestamps, timezone transitions and recovery
-/// of missing next-run values are outside this planner's contract.
+/// Malformed/naive timestamps and recovery of missing next-run values are outside
+/// this planner's contract. Use `plan_cron_due` for numeric cron expressions.
 pub fn plan_due(now: DateTime<FixedOffset>, input: DueInput) -> DuePlan {
     if !input.eligible {
         return DuePlan::Ineligible;
@@ -143,6 +146,56 @@ pub fn plan_due(now: DateTime<FixedOffset>, input: DueInput) -> DuePlan {
                     provisional_next: Some(next),
                 }
             }
+        }
+    }
+}
+
+/// Inputs for one already-normalized numeric cron occurrence. For nonmanual jobs,
+/// the caller must validate that `next_run` belongs to the expression and resolve eligibility,
+/// effective catch-up policy, and effective grace using upstream's cadence rules.
+/// In particular, cadence may depend on the profile timezone and upstream's cache;
+/// this API does not infer it from the next two job-zone occurrences.
+pub struct CronDueInput<'a> {
+    pub expression: &'a CronExpression,
+    pub zone: Tz,
+    pub next_run: DateTime<FixedOffset>,
+    pub eligible: bool,
+    pub manual: bool,
+    pub catch_up: bool,
+    /// Already resolved grace in seconds, including the upstream 120-second floor.
+    pub effective_grace_seconds: u64,
+}
+
+/// Plan one cron occurrence without reading or writing a job store, claiming it,
+/// or authorizing execution. `provisional_next` is the pinned Python wall-time
+/// calculation from `now` when a missed recurring occurrence is fast-forwarded.
+/// Missing/stale occurrence recovery, Python's cadence cache, occurrence ledgers,
+/// claims, and all execution-time checks remain the caller's responsibility.
+pub fn plan_cron_due(now: DateTime<FixedOffset>, input: CronDueInput<'_>) -> DuePlan {
+    if !input.eligible {
+        return DuePlan::Ineligible;
+    }
+    if input.next_run > now {
+        return DuePlan::Future;
+    }
+    let lateness = now.signed_duration_since(input.next_run);
+    let grace = Duration::try_seconds(input.effective_grace_seconds.min(i64::MAX as u64) as i64)
+        .unwrap_or(Duration::MAX);
+    if input.manual || lateness <= grace {
+        return DuePlan::Due {
+            provisional_next: None,
+        };
+    }
+    let Ok(next) = input.expression.next_after(now, input.zone) else {
+        return DuePlan::NeedsRecovery;
+    };
+    if input.catch_up || next <= now {
+        DuePlan::Due {
+            provisional_next: Some(next),
+        }
+    } else {
+        DuePlan::Missed {
+            provisional_next: Some(next),
         }
     }
 }

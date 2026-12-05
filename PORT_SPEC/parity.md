@@ -1210,10 +1210,14 @@ advances, one-shot recovery grace, interval grace, and tentative due/missed plan
 The caller supplies effective catch-up policy, eligibility after claim and occurrence
 checks, and any one-shot hold or outage extension. A plan is not authorization to
 execute: a scheduler must persist repairs and claims and enforce fencing atomically.
-Cron expressions, resolving naive timestamps and IANA timezone transitions, missing
-next-run recovery, job store access, scheduler integration, ledger writes, execution and delivery remain
-unimplemented. Fixed-offset arithmetic cannot model a timezone transition. No scheduler
-is activated by these primitives.
+`plan_cron_due` adds tentative due/missed and provisional advancement for the
+supported numeric cron subset in a supplied IANA timezone. The caller supplies
+resolved effective grace, including upstream cadence and cache behavior, and must
+verify that a nonmanual stored occurrence matches the expression. A failed cron advance
+returns `NeedsRecovery` instead of assuming a dispatch is safe. Resolving naive
+timestamps, missing or stale next-run recovery, job store access, scheduler
+integration, ledger writes, execution and delivery remain unimplemented. No
+scheduler is activated by these primitives.
 
 ## Durable cron claim groundwork
 
