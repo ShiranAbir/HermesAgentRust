@@ -64,6 +64,13 @@ pub fn target(arguments: &Value) -> io::Result<PathBuf> {
         .get("path")
         .and_then(Value::as_str)
         .unwrap_or_default();
+    target_path(raw, true)
+}
+
+/// Resolve a workspace-relative file path through the shared denylists.
+/// `text_write` also applies the binary-document extension refusal, which
+/// upstream skips for entry-level Delete and Move.
+pub fn target_path(raw: &str, text_write: bool) -> io::Result<PathBuf> {
     let path = Workspace::relative_path(raw)?;
     let name = path
         .file_name()
@@ -95,24 +102,25 @@ pub fn target(arguments: &Value) -> io::Result<PathBuf> {
             "workspace writes to this filename require additional authorization",
         ));
     }
-    if Path::new(raw)
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| {
-            matches!(
-                extension.to_ascii_lowercase().as_str(),
-                "docx"
-                    | "xlsx"
-                    | "pptx"
-                    | "pdf"
-                    | "odt"
-                    | "ods"
-                    | "epub"
-                    | "db"
-                    | "sqlite"
-                    | "sqlite3"
-            )
-        })
+    if text_write
+        && Path::new(raw)
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                matches!(
+                    extension.to_ascii_lowercase().as_str(),
+                    "docx"
+                        | "xlsx"
+                        | "pptx"
+                        | "pdf"
+                        | "odt"
+                        | "ods"
+                        | "epub"
+                        | "db"
+                        | "sqlite"
+                        | "sqlite3"
+                )
+            })
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,

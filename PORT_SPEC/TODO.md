@@ -90,9 +90,14 @@ Track the port against Nous Research Hermes Agent at
     - [x] Report a verified already-applied patch without writing.
     - [x] Match hard-wrapped anchors in the supported ASCII-whitespace subset.
     - [x] Match Unicode-normalized anchors (`unicode_normalized`) while preserving file typography.
+    - [x] Port V4A multi-file patches (`patch` argument): Add, Update, Delete, and Move,
+      validated in full before any write.
     - [ ] Port remaining fuzzy patch strategies (`block_anchor`, `context_aware`; `indentation_flexible`
-      and `trimmed_boundary` are subsumed by `line_trimmed`), the Unicode-whitespace hard-wrap
-      subset, and multi-file V4A edits.
+      and `trimmed_boundary` are subsumed by `line_trimmed`) and the Unicode-whitespace
+      hard-wrap subset.
+    - [ ] V4A gaps: `Did you mean` hints and similarity-strategy boundary notes, lint and LSP
+      fields, the stale-edit `_warning`, deleting files above the read limit, and upstream's
+      listing of matching lines in ambiguity errors.
     - [ ] Port document reads, redaction and read tracking, writes,
       search, and backend-specific file behavior.
 - [ ] **Profiles, configuration, and migration.** Port config precedence,

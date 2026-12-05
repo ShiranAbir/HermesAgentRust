@@ -8,13 +8,55 @@ use std::time::Duration;
 
 use hermes_runtime::AdapterError;
 use serde_json::{Value, json};
-use similar::TextDiff;
+use similar::{ChangeTag, TextDiff};
 use tokio_util::sync::CancellationToken;
 
 use crate::read_file::MAX_FILE_BYTES;
 use crate::redact::{KeyLine, PRIVATE_KEY_MARKER, PrivateKeyBlocks, file_line};
 use crate::workspace::{Workspace, WorkspaceRead, WorkspaceWrite};
 use crate::write_file;
+
+mod v4a;
+
+const SHAPE_ERROR: &str = "patch takes one of two shapes: path + old_string + new_string (find-and-replace), or patch alone (a V4A '*** Begin Patch' ... '*** End Patch' body). Send one and leave the other's fields out.";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    Replace,
+    V4a,
+}
+
+fn truthy(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::Number(number)) => number.as_f64() != Some(0.0),
+        Some(Value::String(text)) => !text.is_empty(),
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(Value::Object(items)) => !items.is_empty(),
+    }
+}
+
+/// Upstream `patch_shape`: which edit a call carries. Only non-empty values
+/// count, and the unadvertised `mode` only breaks a tie between both shapes.
+fn shape(arguments: &Value) -> Option<Shape> {
+    let v4a = arguments
+        .get("patch")
+        .and_then(Value::as_str)
+        .is_some_and(|body| !body.chars().all(is_python_whitespace));
+    let replace = truthy(arguments.get("path")) || truthy(arguments.get("old_string"));
+    if v4a != replace {
+        return Some(if v4a { Shape::V4a } else { Shape::Replace });
+    }
+    if !v4a {
+        return None;
+    }
+    match arguments.get("mode").and_then(Value::as_str) {
+        Some("replace") => Some(Shape::Replace),
+        Some("patch") => Some(Shape::V4a),
+        _ => None,
+    }
+}
 
 struct Replacement<'a> {
     path: PathBuf,
@@ -54,7 +96,11 @@ impl<'a> Replacement<'a> {
 }
 
 pub fn preflight(arguments: &Value) -> io::Result<()> {
-    Replacement::from_arguments(arguments).map(|_| ())
+    match shape(arguments) {
+        None => Err(io::Error::other(SHAPE_ERROR)),
+        Some(Shape::Replace) => Replacement::from_arguments(arguments).map(|_| ()),
+        Some(Shape::V4a) => v4a::preflight(arguments),
+    }
 }
 
 pub async fn invoke(workspace: Arc<Workspace>, arguments: &Value) -> Result<String, AdapterError> {
@@ -62,8 +108,12 @@ pub async fn invoke(workspace: Arc<Workspace>, arguments: &Value) -> Result<Stri
     let cancel = CancellationToken::new();
     let _cancel_on_drop = cancel.clone().drop_guard();
     let outcome = tokio::task::spawn_blocking(move || {
-        let result = Replacement::from_arguments(&arguments)
-            .and_then(|replacement| apply(&workspace, replacement, &cancel));
+        let result = match shape(&arguments) {
+            None => Err(io::Error::other(SHAPE_ERROR)),
+            Some(Shape::V4a) => v4a::apply(&workspace, &arguments, &cancel),
+            Some(Shape::Replace) => Replacement::from_arguments(&arguments)
+                .and_then(|replacement| apply(&workspace, replacement, &cancel)),
+        };
         match result {
             Ok(result) => result,
             Err(error) => json!({"success": false, "error": error.to_string()}),
@@ -83,49 +133,24 @@ fn apply(
     };
     let content = std::str::from_utf8(&snapshot.bytes).map_err(io::Error::other)?;
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
-    // Keep literal matching first and avoid collecting spans on this common path.
-    // `match_indices` has Python `re.finditer`'s non-overlapping behavior.
-    let mut exact = content.match_indices(edit.old);
-    let changed = if exact.next().is_some() {
-        let count = if edit.all {
-            1 + exact.count()
-        } else if exact.next().is_some() {
-            return Err(ambiguous_match_error());
-        } else {
-            1
-        };
-        let removed = count
-            .checked_mul(edit.old.len())
-            .and_then(|bytes| content.len().checked_sub(bytes))
-            .ok_or_else(file_size_error)?;
-        let added = count
-            .checked_mul(edit.new.len())
-            .and_then(|bytes| removed.checked_add(bytes))
-            .ok_or_else(file_size_error)?;
-        ensure_file_size(added)?;
-        content.replacen(edit.old, edit.new, count)
-    } else {
-        match fuzzy_replacement(content, &edit) {
-            Ok(Some(changed)) => changed,
-            Ok(None) => {
-                if let Some(result) = already_applied_result(content, &edit) {
-                    return Ok(result);
-                }
-                return Err(io::Error::other(
-                    "Could not find a match for old_string in the file",
-                ));
+    let changed = match replace_text(content, &edit) {
+        Ok(Some(changed)) => changed,
+        Ok(None) => {
+            if let Some(result) = already_applied_result(content, &edit) {
+                return Ok(result);
             }
-            Err(error) => {
-                // Upstream's already-applied check follows fuzzy failures, including
-                // ambiguity and escape-drift errors. Keep the native size refusal
-                // authoritative because it follows a successful match plan.
-                if !is_file_size_error(&error)
-                    && let Some(result) = already_applied_result(content, &edit)
-                {
-                    return Ok(result);
-                }
-                return Err(error);
+            return Err(io::Error::other(NO_MATCH));
+        }
+        Err(error) => {
+            // Upstream's already-applied check follows fuzzy failures, including
+            // ambiguity and escape-drift errors. Keep the native size refusal
+            // authoritative because it follows a successful match plan.
+            if !is_file_size_error(&error)
+                && let Some(result) = already_applied_result(content, &edit)
+            {
+                return Ok(result);
             }
+            return Err(error);
         }
     };
     write_file::validate_text(&changed)?;
@@ -148,6 +173,36 @@ fn apply(
         "files_modified": [path],
         "resolved_path": path,
     }))
+}
+
+const NO_MATCH: &str = "Could not find a match for old_string in the file";
+
+/// Locate `edit.old` in `content` (literal first, then the fuzzy chain) and
+/// return the replaced text; `Ok(None)` means no strategy matched.
+fn replace_text(content: &str, edit: &Replacement<'_>) -> io::Result<Option<String>> {
+    // Keep literal matching first and avoid collecting spans on this common path.
+    // `match_indices` has Python `re.finditer`'s non-overlapping behavior.
+    let mut exact = content.match_indices(edit.old);
+    if exact.next().is_none() {
+        return fuzzy_replacement(content, edit);
+    }
+    let count = if edit.all {
+        1 + exact.count()
+    } else if exact.next().is_some() {
+        return Err(ambiguous_match_error());
+    } else {
+        1
+    };
+    let removed = count
+        .checked_mul(edit.old.len())
+        .and_then(|bytes| content.len().checked_sub(bytes))
+        .ok_or_else(file_size_error)?;
+    let added = count
+        .checked_mul(edit.new.len())
+        .and_then(|bytes| removed.checked_add(bytes))
+        .ok_or_else(file_size_error)?;
+    ensure_file_size(added)?;
+    Ok(Some(content.replacen(edit.old, edit.new, count)))
 }
 
 fn fuzzy_replacement(content: &str, edit: &Replacement<'_>) -> io::Result<Option<String>> {
@@ -177,11 +232,15 @@ fn fuzzy_replacement(content: &str, edit: &Replacement<'_>) -> io::Result<Option
     build_whitespace_collapsed_result(content, edit.old, edit.new, edit.all)
 }
 
+fn is_already_applied(content: &str, old: &str, new: &str) -> bool {
+    let target_is_substantial = new.trim().chars().count() >= 8;
+    let target_is_present = content.contains(new);
+    let old_is_absent = !content.contains(old);
+    target_is_substantial && target_is_present && (old == new || old_is_absent)
+}
+
 fn already_applied_result(content: &str, edit: &Replacement<'_>) -> Option<Value> {
-    let target_is_substantial = edit.new.trim().chars().count() >= 8;
-    let target_is_present = content.contains(edit.new);
-    let old_is_absent = !content.contains(edit.old);
-    if !target_is_substantial || !target_is_present || !(edit.old == edit.new || old_is_absent) {
+    if !is_already_applied(content, edit.old, edit.new) {
         return None;
     }
     Some(json!({
@@ -1162,17 +1221,38 @@ fn append_bounded(output: &mut String, piece: &str, limit: usize) -> io::Result<
 }
 
 fn diff(before: &str, after: &str, path: &Path) -> String {
+    diff_between(
+        before,
+        after,
+        &format!("a/{}", path.display()),
+        &format!("b/{}", path.display()),
+    )
+}
+
+fn diff_between(before: &str, after: &str, from: &str, to: &str) -> String {
     let before = redact(before);
     let after = redact(after);
-    let mut diff = TextDiff::configure()
+    // Like `difflib.unified_diff`, emit each line verbatim: a final line
+    // without a line feed gets no "\ No newline" marker.
+    let text_diff = TextDiff::configure()
         .timeout(Duration::from_millis(250))
-        .diff_lines(&before, &after)
-        .unified_diff()
-        .header(
-            &format!("a/{}", path.display()),
-            &format!("b/{}", path.display()),
-        )
-        .to_string();
+        .diff_lines(&before, &after);
+    let unified = text_diff.unified_diff();
+    let mut diff = String::new();
+    for hunk in unified.iter_hunks() {
+        if diff.is_empty() {
+            diff.push_str(&format!("--- {from}\n+++ {to}\n"));
+        }
+        diff.push_str(&format!("{}\n", hunk.header()));
+        for change in hunk.iter_changes() {
+            diff.push_str(match change.tag() {
+                ChangeTag::Equal => " ",
+                ChangeTag::Delete => "-",
+                ChangeTag::Insert => "+",
+            });
+            diff.push_str(change.value());
+        }
+    }
     const MAX_DIFF_BYTES: usize = 100_000;
     if diff.len() > MAX_DIFF_BYTES {
         let mut end = MAX_DIFF_BYTES;
