@@ -70,6 +70,8 @@ fn job(root: &std::path::Path, id: &str) -> Result<Job> {
         "no_agent",
         "repeat",
         "failure_streak",
+        "last_status",
+        "last_run_silent",
         "deliver",
     ];
     for (key, value) in object {
@@ -101,6 +103,18 @@ fn job(root: &std::path::Path, id: &str) -> Result<Job> {
             .get("deliver")
             .is_none_or(|v| v.is_null() || v.as_str() == Some("local")),
         "unsupported job field: deliver"
+    );
+    ensure!(
+        object
+            .get("last_status")
+            .is_none_or(|v| v.is_null() || v.as_str() == Some("ok")),
+        "unsupported job field: last_status"
+    );
+    ensure!(
+        object
+            .get("last_run_silent")
+            .is_none_or(|v| v.is_null() || v == false),
+        "unsupported job field: last_run_silent"
     );
     ensure!(
         match object.get("enabled") {
@@ -159,8 +173,12 @@ fn job(root: &std::path::Path, id: &str) -> Result<Job> {
     }
     if let Some(repeat) = object.get("repeat").filter(|v| !v.is_null()) {
         let repeat = repeat.as_object().context("invalid repeat")?;
+        let completed = repeat
+            .get("completed")
+            .and_then(Value::as_u64)
+            .context("invalid repeat state")?;
         ensure!(
-            repeat.len() == 2 && repeat.get("completed").and_then(Value::as_u64) == Some(0),
+            repeat.len() == 2 && (kind == "interval" || completed == 0),
             "unsupported repeat state"
         );
         let times = repeat.get("times").context("invalid repeat times")?;
