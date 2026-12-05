@@ -34,6 +34,8 @@ pub(super) struct ChatTurn {
     pub system_prompt: Option<String>,
     pub history: Vec<Message>,
     pub user_message: String,
+    /// First user message of the conversation, which seeds the implicit session ID.
+    pub first_user: String,
 }
 
 enum Content {
@@ -95,6 +97,7 @@ pub(super) fn parse_chat_messages(body: &Value) -> Result<ChatTurn, ChatRequestE
     }
     let mut history = Vec::with_capacity(conversation.len() - 1);
     let mut user_message = String::new();
+    let mut first_user = None;
     let last_index = conversation.len() - 1;
     for (position, (is_user, content, index)) in conversation.into_iter().enumerate() {
         let Content::Text(content) = content else {
@@ -104,6 +107,9 @@ pub(super) fn parse_chat_messages(body: &Value) -> Result<ChatTurn, ChatRequestE
                 Some("unsupported_content_type"),
             ));
         };
+        if is_user && first_user.is_none() {
+            first_user = Some(content.clone());
+        }
         if position == last_index {
             user_message = content;
         } else if is_user {
@@ -116,6 +122,7 @@ pub(super) fn parse_chat_messages(body: &Value) -> Result<ChatTurn, ChatRequestE
         system_prompt,
         history,
         user_message,
+        first_user: first_user.unwrap_or_default(),
     })
 }
 
