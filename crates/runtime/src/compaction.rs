@@ -47,6 +47,7 @@ const CONTENT_TAIL: usize = 1500;
 const TOOL_ARGS_MAX: usize = 1500;
 const TOOL_ARGS_HEAD: usize = 1200;
 const LANGUAGE_REFERENCE_CHARS: usize = 400;
+const PRUNE_MIN_CHARS: usize = 200;
 
 /// Compaction settings (`compression.*` and `model.context_length` in the profile config).
 #[derive(Clone)]
@@ -602,6 +603,8 @@ pub struct Window {
     pub tail_start: usize,
     pub summary_indices: Vec<usize>,
     pub turns: Vec<Message>,
+    /// Pruned working copy used for the retained head and tail. The caller's transcript is never edited.
+    planned_messages: Vec<Message>,
     pub previous_summary: Option<String>,
     pub has_user_turn: bool,
     /// `_derive_auto_focus_topic` over the whole transcript.
@@ -662,28 +665,32 @@ fn protect_head_size(messages: &[Message], policy: &CompactionPolicy) -> usize {
 }
 
 /// Phases 1-2 of `compress()` plus `_scan_window_handoffs`. `None` is a structural no-op.
-/// The pre-summary prune of old tool results is not ported: boundaries use the stored rows.
 pub fn plan_window(messages: &[Message], policy: &CompactionPolicy) -> Option<Window> {
-    let head = protect_head_size(messages, policy);
-    if messages.len() <= head + 3 + 1 {
+    // Upstream projects large old tool bodies before choosing the window. Keep this as a
+    // separate copy: summary input is built from `messages` below, while assembly may use the
+    // projected copy for retained rows. In particular, planning never rewrites durable history.
+    let mut planned = messages.to_vec();
+    prune_old_tool_results(&mut planned, policy);
+    let head = protect_head_size(&planned, policy);
+    if planned.len() <= head + 3 + 1 {
         return None;
     }
-    let start = align_forward(messages, head);
-    let mut end = find_tail_cut(messages, start, policy);
-    if let Some(latest) = find_last_user(messages, 0)
+    let start = align_forward(&planned, head);
+    let mut end = find_tail_cut(&planned, start, policy);
+    if let Some(latest) = find_last_user(&planned, 0)
         && end == latest
     {
         let bridge = latest.checked_sub(1);
         let mut bridge_index = bridge;
-        match bridge.map(|i| &messages[i]) {
+        match bridge.map(|i| &planned[i]) {
             Some(message) if is_tool(message) => {
-                bridge_index = Some(align_backward(messages, latest))
+                bridge_index = Some(align_backward(&planned, latest))
             }
             Some(message) if is_assistant(message) => {}
             _ => bridge_index = None,
         }
         if let Some(bridge) = bridge_index
-            && bridge >= progress_floor(messages, start, bridge)
+            && bridge >= progress_floor(&planned, start, bridge)
         {
             end = bridge;
         }
@@ -691,8 +698,8 @@ pub fn plan_window(messages: &[Message], policy: &CompactionPolicy) -> Option<Wi
     if start >= end {
         return None;
     }
-    let hits: Vec<usize> = (0..messages.len())
-        .filter(|&i| is_summary(&messages[i]))
+    let hits: Vec<usize> = (0..planned.len())
+        .filter(|&i| is_summary(&planned[i]))
         .collect();
     let has_user_turn = messages.iter().any(|m| matches!(m, Message::User { .. }));
     let mut window = Window {
@@ -700,7 +707,9 @@ pub fn plan_window(messages: &[Message], policy: &CompactionPolicy) -> Option<Wi
         end,
         tail_start: end,
         summary_indices: hits.clone(),
+        // The summarizer reads original turns, matching upstream's summary_view behavior.
         turns: messages[start..end].to_vec(),
+        planned_messages: planned,
         previous_summary: None,
         has_user_turn,
         focus: derive_auto_focus(messages),
@@ -708,7 +717,7 @@ pub fn plan_window(messages: &[Message], policy: &CompactionPolicy) -> Option<Wi
     if let Some(&summary_idx) = hits.last() {
         let bodies: Vec<String> = hits
             .iter()
-            .map(|&i| strip_summary_prefix(text_of(&messages[i])))
+            .map(|&i| strip_summary_prefix(text_of(&window.planned_messages[i])))
             .filter(|body| !body.is_empty())
             .collect();
         window.previous_summary = (!bodies.is_empty()).then(|| bodies.join("\n\n"));
@@ -722,7 +731,7 @@ pub fn plan_window(messages: &[Message], policy: &CompactionPolicy) -> Option<Wi
             if hits.contains(&i) {
                 turns.extend(strip_handoff(message));
             } else {
-                turns.push(message.clone());
+                turns.push(messages[i].clone());
             }
         }
         if summary_idx + 1 < end {
@@ -734,6 +743,243 @@ pub fn plan_window(messages: &[Message], policy: &CompactionPolicy) -> Option<Wi
         }
     }
     (!window.turns.is_empty()).then_some(window)
+}
+
+/// Compact only old, plain-text tool results before selecting the window. This deliberately
+/// implements the upstream generic tool-result summary path; specialized per-tool summaries and
+/// multimodal payloads remain untouched until their parity is ported.
+fn prune_old_tool_results(messages: &mut [Message], policy: &CompactionPolicy) {
+    if messages.is_empty() {
+        return;
+    }
+    let count_floor = policy
+        .protect_last_n
+        .min(messages.len())
+        .min(MAX_TAIL_MESSAGE_FLOOR);
+    let boundary = if count_floor == 0 {
+        messages.len()
+    } else {
+        let budget = policy.tail_token_budget();
+        let (cut, _) = walk_tail(messages, 0, budget, count_floor, true, &|i| {
+            budget_tokens(&messages[i])
+        });
+        cut.min(messages.len().saturating_sub(count_floor))
+    };
+    let calls: std::collections::HashMap<&str, &ToolCall> = messages
+        .iter()
+        .flat_map(calls_of)
+        .map(|call| (call.id.as_str(), call))
+        .collect();
+    let mut replacements = Vec::new();
+    for (index, message) in messages.iter().take(boundary).enumerate() {
+        let Message::Tool {
+            tool_call_id,
+            content,
+            ..
+        } = message
+        else {
+            continue;
+        };
+        let char_count = content.chars().count();
+        let summary_stub = content.starts_with('[')
+            && (content.contains(" chars)") || content.contains(" chars result)"))
+            && char_count < 400;
+        if char_count <= PRUNE_MIN_CHARS
+            || content.starts_with("[Duplicate tool output")
+            || content.starts_with("[screenshot removed")
+            || content.starts_with("[Old tool output cleared")
+            || summary_stub
+        {
+            continue;
+        }
+        let call = calls.get(tool_call_id.as_str()).copied();
+        let (name, arguments) = call.map_or(("unknown", None), |call| {
+            (call.name.as_str(), Some(&call.arguments))
+        });
+        if is_specialized_tool(name) || result_has_outcome(content) {
+            continue;
+        }
+        let preview: String = match arguments {
+            None => String::new(),
+            Some(Value::Object(values)) if values.len() <= 1 => {
+                if let Some((key, value)) = values.iter().next() {
+                    let Some(value) = python_scalar(value) else {
+                        continue;
+                    };
+                    let preview = format!(" {key}={value}");
+                    preview.chars().take(120).collect()
+                } else {
+                    String::new()
+                }
+            }
+            // serde_json's Value does not preserve Python dict insertion order or Python repr for
+            // nested values; keep these intact until that boundary can be ported exactly.
+            _ => continue,
+        };
+        replacements.push((
+            index,
+            format!("[{name}]{preview} ({} chars result)", thousands(char_count)),
+        ));
+    }
+    for (index, content) in replacements {
+        if let Message::Tool { content: old, .. } = &mut messages[index] {
+            *old = content;
+        }
+    }
+}
+
+fn python_scalar(value: &Value) -> Option<String> {
+    match value {
+        Value::String(value) => Some(value.clone()),
+        Value::Number(value) => Some(value.to_string()),
+        Value::Bool(true) => Some("True".into()),
+        Value::Bool(false) => Some("False".into()),
+        Value::Null => Some("None".into()),
+        Value::Array(_) | Value::Object(_) => None,
+    }
+}
+
+fn is_specialized_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "terminal"
+            | "read_file"
+            | "write_file"
+            | "search_files"
+            | "patch"
+            | "browser_navigate"
+            | "browser_click"
+            | "browser_snapshot"
+            | "browser_type"
+            | "browser_scroll"
+            | "browser_vision"
+            | "web_search"
+            | "web_extract"
+            | "delegate_task"
+            | "execute_code"
+            | "skill_view"
+            | "skills_list"
+            | "skill_manage"
+            | "vision_analyze"
+            | "memory"
+            | "todo_list"
+            | "clarify"
+            | "text_to_speech"
+            | "cronjob_manage"
+            | "process_manage"
+    )
+}
+
+fn result_has_outcome(content: &str) -> bool {
+    if content.trim_start().starts_with("BLOCKED") {
+        return true;
+    }
+    let Ok(Value::Object(payload)) = serde_json::from_str::<Value>(content) else {
+        return false;
+    };
+    matches!(
+        payload.get("status").and_then(Value::as_str),
+        Some("blocked" | "pending_approval")
+    ) || payload
+        .get("error")
+        .is_some_and(|error| !error.is_null() && error.as_str() != Some(""))
+        || payload.get("success") == Some(&Value::Bool(false))
+}
+
+#[cfg(test)]
+mod pruning_tests {
+    use super::*;
+
+    #[test]
+    fn generic_old_tool_result_is_projected_without_mutating_the_source() {
+        let mut source = vec![
+            Message::AssistantToolCalls {
+                calls: vec![ToolCall {
+                    id: "call-a".into(),
+                    name: "lookup".into(),
+                    arguments: json!({"query": "call-a"}),
+                }],
+                content: None,
+                reasoning: Vec::new(),
+            },
+            Message::Tool {
+                tool_call_id: "call-a".into(),
+                content: "x".repeat(300),
+                effect_disposition: None,
+            },
+            Message::User {
+                content: "y".repeat(50_000),
+            },
+        ];
+        for index in 0..10 {
+            source.push(Message::User {
+                content: format!("question {index}: {}", "y".repeat(5_000)),
+            });
+            source.push(Message::Assistant {
+                content: format!("answer {index}: {}", "z".repeat(5_000)),
+                reasoning: Vec::new(),
+            });
+        }
+        let mut planned = source.clone();
+        let policy = CompactionPolicy {
+            protect_last_n: 1,
+            ..CompactionPolicy::default()
+        };
+        prune_old_tool_results(&mut planned, &policy);
+
+        assert_eq!(
+            text_of(&planned[1]),
+            "[lookup] query=call-a (300 chars result)"
+        );
+        assert_eq!(text_of(&source[1]).chars().count(), 300);
+        let window = plan_window(&source, &policy).expect("compaction window");
+        let compacted = assemble(&source, &window, "summary");
+        assert_eq!(
+            text_of(&compacted[1]),
+            "[lookup] query=call-a (300 chars result)"
+        );
+        assert_eq!(text_of(&source[1]).chars().count(), 300);
+    }
+
+    #[test]
+    fn large_refused_or_failed_results_keep_their_outcome_text() {
+        let policy = CompactionPolicy {
+            protect_last_n: 1,
+            ..CompactionPolicy::default()
+        };
+        for content in [
+            format!(
+                "{{\"status\":\"pending_approval\",\"detail\":\"{}\"}}",
+                "x".repeat(260)
+            ),
+            format!(
+                "{{\"error\":\"denied\",\"detail\":\"{}\"}}",
+                "x".repeat(260)
+            ),
+        ] {
+            let mut messages = vec![
+                Message::AssistantToolCalls {
+                    calls: vec![ToolCall {
+                        id: "call-a".into(),
+                        name: "lookup".into(),
+                        arguments: json!({"query": "call-a"}),
+                    }],
+                    content: None,
+                    reasoning: Vec::new(),
+                },
+                Message::Tool {
+                    tool_call_id: "call-a".into(),
+                    content: content.clone(),
+                    effect_disposition: None,
+                },
+                Message::User {
+                    content: "y".repeat(50_000),
+                },
+            ];
+            prune_old_tool_results(&mut messages, &policy);
+            assert_eq!(text_of(&messages[1]), content);
+        }
+    }
 }
 
 // ---------------------------------------------------------------- summary request
@@ -1235,15 +1481,16 @@ fn merge_summary(
 }
 
 /// Head + summary + tail (`_assemble_compressed` and `_finalize_compressed` for text rows).
-pub fn assemble(messages: &[Message], window: &Window, summary: &str) -> Vec<Message> {
+pub fn assemble(_messages: &[Message], window: &Window, summary: &str) -> Vec<Message> {
     let summary = with_summary_prefix(summary);
-    let mut head: Vec<Message> = messages[..window.start]
+    let planned = &window.planned_messages;
+    let mut head: Vec<Message> = planned[..window.start]
         .iter()
         .filter_map(strip_handoff)
         .collect();
-    let mut tail: Vec<Message> = (window.end.max(window.tail_start)..messages.len())
+    let mut tail: Vec<Message> = (window.end.max(window.tail_start)..planned.len())
         .filter(|i| !(window.summary_indices.contains(i) && *i >= window.tail_start))
-        .filter_map(|i| strip_handoff(&messages[i]))
+        .filter_map(|i| strip_handoff(&planned[i]))
         .collect();
     let last_head_role = if head.is_empty() {
         Some("user")

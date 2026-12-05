@@ -1287,3 +1287,12 @@ verify the original process has stopped. Then use `cron resolve JOB --token TOKE
 operator's chosen terminal outcome. Resolving a live claim can incorrectly fence an
 active execution; neither command detects process liveness. Failed occurrences remain
 fenced and require an intentional new occurrence rather than an automatic retry.
+
+## Generic tool-result projection during compaction
+
+Compaction can project eligible old generic tool results with simple
+arguments before choosing the window. The summarizer reads original rows,
+and the retained window uses the projected rows. The source transcript is
+unchanged. Refused and failed results retain their outcome text. The pinned
+comparison exercises this projection with archival disabled. Specialized
+tool stubs, archive pointers, deduplication, and multimodal handling remain open.
