@@ -784,3 +784,21 @@ back to original byte spans. It refuses the fallback when unsupported Python
 whitespace appears, preventing a Unicode occurrence from hiding ambiguity.
 The pinned comparison checks original layout, rival anchors, and unchanged
 bytes after refusal. Unicode normalization and other fuzzy strategies remain open.
+
+## Unicode-normalized patch anchors
+
+The `unicode_normalized` fallback runs after `escape_normalized` and before
+hard-wrap, as upstream orders it (fuzzy_match.py lines 240-250, chain at 311-322).
+Both sides are mapped through the pinned `UNICODE_MAP` (smart quotes, dashes,
+ellipsis, minus, NBSP and the Zs space family); an exact then a line-trimmed
+match is mapped back to original byte spans, dropping matches that start inside
+an expansion such as an em dash. Replacement keeps each region's typography by
+applying only the old-to-new edits, using a port of `difflib.SequenceMatcher`
+opcodes (autojunk included), then re-indents as the other fuzzy strategies do.
+Ambiguity is refused without `replace_all`. The Rust-specific refusal for
+overlapping line-trimmed windows is kept (upstream would splice them). The
+upstream `indentation_flexible` and `trimmed_boundary` strategies can never fire
+after `line_trimmed` fails (their match sets are subsets of it), so they are not
+ported separately. `block_anchor`, `context_aware`, upstream's quote/backslash
+escape-drift checks for non-exact strategies, and the Unicode-whitespace
+hard-wrap subset remain open.

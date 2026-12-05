@@ -48,6 +48,14 @@ def compare(upstream, binary, root):
         "already-ambiguous.txt": b"  foo\n\tfoo\nalready applied target text\n",
         "hardwrap.txt": b"prefix\r\n  soft-\r\n  wrap\tline  \r\nsuffix\r\n",
         "hardwrap-competitor.txt": "hard\nwrap | hard\n\u00a0wrap".encode(),
+        "uni-quote.txt": "say \u201chi\u201d \u2014 now\n".encode(),
+        "uni-all.txt": "a\u2019b 1\na\u2018b 2\n".encode(),
+        "uni-ambiguous.txt": "a\u2019b 1\na\u2018b 2\n".encode(),
+        "uni-dash.txt": "x \u2014 y = 1\n".encode(),
+        "uni-lines.txt": "  \u201ca\u201d\n  \u201cb\u201d\n".encode(),
+        "uni-space.txt": "a\u00a0b = 1\n".encode(),
+        "uni-inside.txt": "x\u2014y\n".encode(),
+        "uni-long.txt": "q \u201cv\u201d tail\n".encode(),
     }
     for directory in (workspace, reference):
         directory.mkdir()
@@ -141,6 +149,14 @@ def compare(upstream, binary, root):
             "old_string": "hard wrap",
             "new_string": "joined content",
         }),
+        ("patch", {"path": "uni-quote.txt", "old_string": 'say "hi" -- now', "new_string": 'say "bye" -- now'}),
+        ("patch", {"path": "uni-all.txt", "old_string": "a'b", "new_string": "a'cc", "replace_all": True}),
+        ("patch", {"path": "uni-ambiguous.txt", "old_string": "a'b", "new_string": "a'cc"}),
+        ("patch", {"path": "uni-dash.txt", "old_string": "x -- y = 1", "new_string": "x -- y = 2"}),
+        ("patch", {"path": "uni-lines.txt", "old_string": '"a"\n"b"', "new_string": '"a"\n"c"'}),
+        ("patch", {"path": "uni-space.txt", "old_string": "a b = 1", "new_string": "a b = 2"}),
+        ("patch", {"path": "uni-inside.txt", "old_string": "-y", "new_string": "z"}),
+        ("patch", {"path": "uni-long.txt", "old_string": 'q "v" tail', "new_string": 'q "v" tail ' + "ab" * 120}),
     ]
     actual = run_rust(binary, root, workspace, [
         {"id": str(index), "name": name, "arguments": arguments}
@@ -183,7 +199,11 @@ def compare(upstream, binary, root):
     check_equal("ambiguous competitor retained source bytes",
                 (workspace / "hardwrap-competitor.txt").read_bytes(),
                 original["hardwrap-competitor.txt"])
-    for index in (1, 4, 9, 10, 13, 14, 15, 16, 24):
+    check_equal("pinned Python refuses ambiguous unicode matches",
+                "Found 2 matches" in expected[28].get("error", ""), True)
+    check_equal("native refuses ambiguous unicode matches", actual[28].get("success"), False)
+    check_equal("mid-expansion start is not matched", actual[32].get("success"), False)
+    for index in (1, 4, 9, 10, 13, 14, 15, 16, 24, 26, 27, 29, 30, 31, 33):
         check_equal(f"edit {index} diff", actual[index]["diff"].replace(str(workspace), "WORKSPACE"),
                     expected[index]["diff"].replace(str(reference), "WORKSPACE"))
     check_equal("redacts credentials in diff", "Synthetic123456789" in actual[8]["diff"], False)
@@ -209,7 +229,7 @@ def main():
     check_equal("upstream HEAD", run("git", "-C", upstream, "rev-parse", "HEAD"), UPSTREAM)
     with TemporaryDirectory(prefix="hermes-patch-file-parity-") as directory:
         compare(upstream, binary, Path(directory).resolve())
-    print("Twenty-six patch, no-op, hard-wrap, and write-baseline cases match pinned Python; unsupported whitespace competitors are refused.")
+    print("Thirty-four patch, no-op, hard-wrap, unicode-normalized, and write-baseline cases match pinned Python; unsupported whitespace competitors are refused.")
 
 
 if __name__ == "__main__":
