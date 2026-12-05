@@ -302,6 +302,7 @@ async fn main() -> Result<()> {
                 })
                 .or(profile_config.max_turns)
                 .unwrap_or(32);
+            let reasoning = profile_config.reasoning.clone();
             let mut model = match fixture {
                 Some(path) => ChatModel::Fixture(FixtureModel::open(&path)?),
                 None => {
@@ -339,15 +340,16 @@ async fn main() -> Result<()> {
                                 system_prompt,
                             )?)
                         }
-                        ApiMode::CodexResponses => {
-                            ChatModel::Responses(Responses::with_system_prompt(
+                        ApiMode::CodexResponses => ChatModel::Responses(
+                            Responses::with_system_prompt(
                                 &base_url,
                                 model,
                                 stream,
                                 definitions,
                                 system_prompt,
-                            )?)
-                        }
+                            )?
+                            .with_reasoning(reasoning),
+                        ),
                     }
                 }
             };

@@ -4,6 +4,15 @@ use saphyr::{Scalar, Yaml};
 
 use crate::yaml::{document_for, field, scalar};
 
+/// Parsed `agent.reasoning_effort` (`hermes_constants.parse_reasoning_effort`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ReasoningConfig {
+    Disabled,
+    Effort(String),
+}
+
+const VALID_EFFORTS: [&str; 7] = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+
 #[derive(Default)]
 pub struct ModelConfig {
     pub model: Option<String>,
@@ -11,6 +20,8 @@ pub struct ModelConfig {
     pub api_mode: Option<String>,
     /// Selected-profile turn budget, where `usize::MAX` represents unlimited.
     pub max_turns: Option<usize>,
+    /// `None` keeps the transport default (enabled, medium).
+    pub reasoning: Option<ReasoningConfig>,
 }
 
 impl ModelConfig {
@@ -24,6 +35,9 @@ impl ModelConfig {
             .and_then(|agent| field(agent, "max_turns"))
             .or_else(|| field(&root, "max_turns"))
             .map(turn_limit);
+        let reasoning = agent
+            .and_then(|agent| field(agent, "reasoning_effort"))
+            .and_then(parse_reasoning_effort);
         let model_setting = |key| model.and_then(|model| field(model, key)).and_then(text);
         let model_name = model.and_then(|model| {
             text(model).or_else(|| {
@@ -44,7 +58,35 @@ impl ModelConfig {
             base_url,
             api_mode: model_setting("api_mode"),
             max_turns,
+            reasoning,
         })
+    }
+}
+
+fn parse_reasoning_effort(node: &Yaml<'_>) -> Option<ReasoningConfig> {
+    if node.is_mapping() {
+        if matches!(
+            field(node, "enabled").and_then(scalar),
+            Some(Scalar::Boolean(false))
+        ) {
+            return Some(ReasoningConfig::Disabled);
+        }
+        let level = match field(node, "effort").and_then(scalar)? {
+            Scalar::String(value) => value.trim().to_owned(),
+            Scalar::Integer(value) if value != 0 => value.to_string(),
+            _ => return None,
+        };
+        return (!level.is_empty()).then_some(ReasoningConfig::Effort(level));
+    }
+    let value = match scalar(node)? {
+        Scalar::Boolean(false) => return Some(ReasoningConfig::Disabled),
+        Scalar::String(value) => value.trim().to_ascii_lowercase(),
+        _ => return None,
+    };
+    match value.as_str() {
+        "none" | "false" | "disabled" => Some(ReasoningConfig::Disabled),
+        level if VALID_EFFORTS.contains(&level) => Some(ReasoningConfig::Effort(value)),
+        _ => None,
     }
 }
 
@@ -163,5 +205,33 @@ mod tests {
             Some(usize::MAX)
         );
         assert_eq!(ModelConfig::parse("model: test").unwrap().max_turns, None);
+    }
+
+    #[test]
+    fn parses_reasoning_effort_like_pinned_python() {
+        use super::ReasoningConfig::{Disabled, Effort};
+        let parse = |yaml: &str| ModelConfig::parse(yaml).unwrap().reasoning;
+        assert_eq!(
+            parse("agent: {reasoning_effort: HIGH}"),
+            Some(Effort("high".into()))
+        );
+        assert_eq!(parse("agent: {reasoning_effort: none}"), Some(Disabled));
+        assert_eq!(parse("agent: {reasoning_effort: false}"), Some(Disabled));
+        assert_eq!(parse("agent: {reasoning_effort: off}"), Some(Disabled));
+        assert_eq!(parse("agent: {reasoning_effort: disabled}"), Some(Disabled));
+        assert_eq!(parse("agent: {reasoning_effort: true}"), None);
+        assert_eq!(parse("agent: {reasoning_effort: hgih}"), None);
+        assert_eq!(parse("agent: {reasoning_effort: ''}"), None);
+        assert_eq!(parse("agent: {reasoning_effort: null}"), None);
+        assert_eq!(parse("reasoning_effort: high"), None);
+        assert_eq!(
+            parse("agent: {reasoning_effort: {enabled: true, effort: Fast}}"),
+            Some(Effort("Fast".into()))
+        );
+        assert_eq!(
+            parse("agent: {reasoning_effort: {enabled: false, effort: high}}"),
+            Some(Disabled)
+        );
+        assert_eq!(parse("agent: {reasoning_effort: {enabled: true}}"), None);
     }
 }

@@ -120,7 +120,8 @@ Track the port against Nous Research Hermes Agent at
   - [x] Add buffered generic OpenAI Responses requests, assistant text before function calls, and function-output replay.
   - [x] Stream generic OpenAI Responses text and replay completed function calls after a successful terminal event.
   - [x] Capture, persist, and replay encrypted Responses reasoning items (buffered and streamed) and request `include: ["reasoning.encrypted_content"]`.
-  - [ ] Port Codex OAuth, endpoint routing quirks, issuer stamping and cross-model drop, compaction items, message-item id replay, cache and reasoning-effort controls, and full request policy.
+  - [x] Send the generic Responses `reasoning: {effort, summary}` field and conditional `include` from `agent.reasoning_effort` (none/false disable, per-route effort clamping), retry reasoning-only turns with upstream's nudges, and replay reasoning that follows a function call by output index.
+  - [ ] Port Codex OAuth, endpoint routing quirks, issuer stamping and cross-model drop, compaction items, message-item id replay, cache controls, `agent.reasoning_overrides`, profile-declared effort vocabularies, `reasoning.context`, xAI and profile-reasoning routes, the `invalid_encrypted_content` retry ladder, and full request policy.
   - [x] Infer supported native API modes from the selected provider URL.
   - [x] Emit normalized token usage for completed buffered provider replies.
   - [x] Emit normalized token usage for successful provider streams.

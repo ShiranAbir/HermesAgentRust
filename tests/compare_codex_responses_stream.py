@@ -49,13 +49,16 @@ import json, sys
 from types import SimpleNamespace
 from agent.codex_runtime import _CodexResponseAssembler
 from agent.transports.codex import ResponsesApiTransport
-model, tool, events_tool, events_text, soul = json.loads(sys.argv[1])
+model, tool, events_tool, events_text, soul, effort = json.loads(sys.argv[1])
+from hermes_constants import resolve_reasoning_config
+reasoning_config = resolve_reasoning_config({"agent": {"reasoning_effort": effort}} if effort is not None else {}, model)
 t = ResponsesApiTransport()
 tools = [tool]
 messages = ([{"role":"system", "content":soul}] if soul else [])
 messages.append({"role":"user", "content":"Hi"})
 def request_for(messages):
-    return t.build_kwargs(model, messages, tools, base_url="https://api.openai.com/v1", session_id="soul-parity")
+    return t.build_kwargs(model, messages, tools, base_url="https://api.openai.com/v1", session_id="soul-parity",
+                          reasoning_config=reasoning_config)
 first_request = request_for(messages)
 response_tools = t.convert_tools(tools)
 def normalize(events):
@@ -86,13 +89,13 @@ messages.append({"role":"assistant", "content":second.content,
 messages.append({"role":"user", "content":"Again"})
 third_request = request_for(messages)
 print(json.dumps({"inputs":[first_request["input"], second_request["input"], third_request["input"]],
-                  "include":first_request["include"],
+                  "include":first_request["include"], "reasoning":first_request.get("reasoning"),
                   "instructions":[first_request["instructions"], second_request["instructions"], third_request["instructions"]],
                   "tools":response_tools, "answer":second.content}))
 '''
 
 
-def compare(upstream: Path, binary: Path, root: Path, with_soul: bool):
+def compare(upstream: Path, binary: Path, root: Path, with_soul: bool, effort=None):
     requests = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -120,10 +123,13 @@ def compare(upstream: Path, binary: Path, root: Path, with_soul: bool):
             base = f"http://127.0.0.1:{server.server_port}/v1"
             state = root / "rust"
             profile_selection = []
+            config = "{}\n" if effort is None else f"agent:\n  reasoning_effort: {effort}\n"
+            state.mkdir(parents=True, exist_ok=True)
+            (state / "config.yaml").write_text(config, encoding="utf-8")
             if with_soul:
                 profile = state / "profiles" / "persona"
                 profile.mkdir(parents=True)
-                (profile / "config.yaml").write_text("{}\n", encoding="utf-8")
+                (profile / "config.yaml").write_text(config, encoding="utf-8")
                 (profile / "SOUL.md").write_text(SOUL + "\n", encoding="utf-8")
                 (state / "SOUL.md").write_text("Wrong default persona must not leak.\n", encoding="utf-8")
                 profile_selection = ["--profile", "persona"]
@@ -142,7 +148,8 @@ def compare(upstream: Path, binary: Path, root: Path, with_soul: bool):
             thread.join()
 
     expected = json.loads(subprocess.check_output([sys.executable, "-c", REFERENCE,
-        json.dumps([MODEL, TOOL, EVENTS_TOOL, EVENTS_TEXT, SOUL if with_soul else None])], cwd=upstream, text=True))
+        json.dumps([MODEL, TOOL, EVENTS_TOOL, EVENTS_TEXT, SOUL if with_soul else None,
+                    {"false": False, "true": True, "null": None}.get(effort, effort)])], cwd=upstream, text=True))
     check_equal("stream request flag", [request["stream"] for request in requests], [True] * 3)
     check_equal("streamed Responses input replay", [request["input"] for request in requests], expected["inputs"])
     if with_soul:
@@ -151,6 +158,7 @@ def compare(upstream: Path, binary: Path, root: Path, with_soul: bool):
         check_equal("streamed Responses keeps prior no-SOUL body",
                     ["instructions" in request for request in requests], [False] * 3)
     check_equal("Responses include", [request["include"] for request in requests], [expected["include"]] * 3)
+    check_equal("Responses reasoning field", [request.get("reasoning") for request in requests], [expected["reasoning"]] * 3)
     check_equal("Responses function schemas", requests[0]["tools"], expected["tools"])
     check_equal("committed response", json.loads(result.stdout.splitlines()[-1])["response"], expected["answer"])
 
@@ -160,12 +168,13 @@ def main():
     parser.add_argument("--upstream", required=True, type=Path)
     parser.add_argument("--rust-binary", required=True, type=Path)
     parser.add_argument("--soul", action="store_true", help="include the selected profile's SOUL.md")
+    parser.add_argument("--reasoning-effort", help="agent.reasoning_effort YAML scalar for the selected profile")
     args = parser.parse_args()
     upstream = args.upstream.resolve(strict=True)
     binary = args.rust_binary.resolve(strict=True)
     check_equal("upstream HEAD", subprocess.check_output(["git", "-C", str(upstream), "rev-parse", "HEAD"], text=True).strip(), UPSTREAM)
     with TemporaryDirectory(prefix="hermes-responses-stream-parity-") as directory:
-        compare(upstream, binary, Path(directory).resolve(), args.soul)
+        compare(upstream, binary, Path(directory).resolve(), args.soul, args.reasoning_effort)
     print("Streamed Responses text, reasoning replay across resume, function completion/replay, terminal handling, and schemas agree with pinned Python Hermes.")
 
 

@@ -14,7 +14,8 @@ for every verified row.
 | Named profile selection and state isolation | `hermes_cli/main.py`, `hermes_cli/profiles.py` | Five differential selection cases, separate SQLite histories, linked-state denial | Fixture CLI evidence in [PR #3](https://github.com/tomer362/HermesAgentRust/pull/3) |
 | Config, profiles, authentication, import, session lifecycle | `hermes_cli/`, `hermes_state.py`, `persistence/` | Precedence, profile isolation, ID preservation, rollback, restart | Verified one-session text import |
 | OpenAI-compatible text turns | `agent/chat_completion_nonstream.py`, `agent/turn_response_intake.py` | Loopback HTTP request and resume compared to Python | Scoped adapter |
-| Responses encrypted reasoning replay | `agent/codex_responses_adapter.py` (`_capture_encrypted_item`, `_replay_reasoning_items`, `_preflight_encrypted`) and `agent/transports/codex.py` (`_reasoning_fields` include) at `403e21026342e4fb5856fee10926213e10b9e678` | `provider::buffered_responses_replays_encrypted_reasoning_across_resume`, `provider::streamed_responses_replays_encrypted_reasoning_across_resume`; `tests/compare_codex_responses.py` and `compare_codex_responses_stream.py` compare replayed input and `include` across a resumed session | Implemented in scratch; generic route only, no issuer stamps, compaction items, message-item ids, or `reasoning` effort field |
+| Responses encrypted reasoning replay | `agent/codex_responses_adapter.py` (`_capture_encrypted_item`, `_replay_reasoning_items`, `_preflight_encrypted`) and `agent/transports/codex.py` (`_reasoning_fields` include) at `403e21026342e4fb5856fee10926213e10b9e678` | `provider::buffered_responses_replays_encrypted_reasoning_across_resume`, `provider::streamed_responses_replays_encrypted_reasoning_across_resume`; `tests/compare_codex_responses.py` and `compare_codex_responses_stream.py` compare replayed input and `include` across a resumed session | Implemented; generic route only, no issuer stamps, compaction items, or message-item ids |
+| Responses reasoning controls | `agent/transports/codex.py` (`_resolve_reasoning`, `_reasoning_fields`), `agent/reasoning_effort.py` (`clamp_effort`, `codex_supported_efforts`), `hermes_constants.py` (`parse_reasoning_effort`, `resolve_reasoning_config`), `agent/turn_empty_response.py` (thinking-only retry hint) and `agent/codex_responses_adapter.py` (`_ReplayItem` ordering) at `403e21026342e4fb5856fee10926213e10b9e678` | `provider::responses_reasoning_fields_follow_profile_effort`, `provider::{buffered,streamed}_responses_keeps_reasoning_only_turns`, `provider::responses_reasoning_only_turns_fail_after_nudges_are_exhausted`, `provider::{buffered,streamed}_responses_replays_reasoning_after_call_by_output_index`; `tests/compare_codex_responses.py` (`--reasoning-effort`, `--scenario order`, `--scenario thinking-only`) and `compare_codex_responses_stream.py --reasoning-effort` | Generic route only; no `reasoning_overrides`, profile-declared vocabularies, `reasoning.context`, xAI/profile-reasoning routes, or Codex backend |
 | Buffered generic Responses turns | `agent/transports/codex.py`, `agent/codex_responses_adapter.py` at `403e21026342e4fb5856fee10926213e10b9e678` | `provider::codex_responses_preserves_preamble_and_replays_function_output`; `tests/compare_codex_responses.py` compares input conversion, tool schemas, normalization, and replay against the pinned transport | Implemented in scratch; buffered generic route only |
 | Streamed generic Responses turns | `agent/transports/codex.py`, `agent/codex_runtime.py` at `403e21026342e4fb5856fee10926213e10b9e678` | `provider::streamed_codex_responses_*`; `tests/compare_codex_responses_stream.py` compares streamed input, terminal assembly, calls, and text with the pinned transport/assembler | Implemented in scratch; generic SSE slice |
 | Providers, routing, context, memory, delegation | `agent/`, `providers/`, `plugins/` | Request and event replay, retry limits, cancellation, context and budget boundaries | Planned |
@@ -182,10 +183,31 @@ assistant message (`reasoning`, serialized only when non-empty) with their
 output index, so they survive the session store and `--resume`. Replay emits
 `{type: reasoning, encrypted_content, summary}` before the assistant text and
 calls, drops `id`, deduplicates by id, and uses a `" "` follower for
-reasoning-only text turns, as upstream does. Requests add
-`include: ["reasoning.encrypted_content"]`. Open: issuer/model stamping, the
-`reasoning` effort/summary field, compaction items, message-item id replay,
-and the `invalid_encrypted_content` retry ladder.
+reasoning-only text turns, as upstream does. A reasoning item that followed a
+function call in the response is replayed after that call (each stored item
+records how many calls preceded it, standing in for upstream's per-call
+`_codex_output_index`). An assistant turn with empty text and no replayable
+reasoning is omitted from the input, as upstream does.
+
+Requests follow `_reasoning_fields` for the generic branch. The profile's
+`agent.reasoning_effort` is parsed like `parse_reasoning_effort` (levels
+`minimal` to `ultra`, `none`/`false`/`off`/`disabled` disable, the
+`{enabled, effort}` mapping form, unknown values fall back to `medium`). Enabled
+requests send `reasoning: {effort, summary: "auto"}` plus
+`include: ["reasoning.encrypted_content"]`, with the effort clamped to the
+nearest weaker level of the model's vocabulary (`codex_supported_efforts`,
+Astra tiers, and no `reasoning` field for chat-era OpenAI models on
+`api.openai.com`). A disabled request sends `reasoning: {effort: "none"}` and
+`include: []` when the vocabulary has `none`, and only `include: []` otherwise.
+A completed reasoning-only response is not committed: as in upstream's empty
+response recovery, the request is retried with the tail user or tool message
+suffixed by the completion nudge (preceded by the tool nudge when the last
+message was a tool result), at most twice, after which the turn ends as an empty
+response. Open: issuer/model stamping, `agent.reasoning_overrides`,
+profile-declared vocabularies, `reasoning.context`, xAI and profile-reasoning
+routes, compaction items, message-item id replay, the remaining empty-response
+ladder (empty-retry budget, fallback), and the `invalid_encrypted_content`
+retry ladder.
 
 `provider::codex_responses_preserves_preamble_and_replays_function_output`
 checks the request path, tool schema, preamble, function call, replayed result,
