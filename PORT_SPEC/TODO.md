@@ -77,6 +77,7 @@ Track the port against Nous Research Hermes Agent at
     - [x] Apply approved literal targeted patches with snapshot checks and a diff.
     - [x] Add the pinned `line_trimmed` fallback for workspace patches.
     - [x] Match horizontal whitespace runs and retain replacement indentation.
+    - [x] Match escaped control characters and refuse ambiguous line-break replacements.
     - [ ] Port remaining fuzzy patch strategies, already-applied hints, and multi-file V4A edits.
     - [ ] Port document reads, redaction and read tracking, writes,
       search, and backend-specific file behavior.

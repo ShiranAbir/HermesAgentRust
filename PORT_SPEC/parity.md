@@ -705,3 +705,12 @@ tabs as a single run. It maps matches back to original byte spans and preserves
 file indentation where the pinned matcher re-anchors it. The Rust implementation
 uses a forward scan and checks the output size before allocation. The pinned
 patch comparison covers whitespace runs, indentation, and unchanged bytes.
+
+## Escape-normalized patch matching
+
+The patch tool can match literal newline, tab, and carriage-return escapes
+against actual control characters after earlier strategies miss. It refuses
+ewline-break drift and only normalizes replacement tab or carriage return
+escapes when the anchor and matched text support it. The pinned comparison
+checks unchanged bytes after refusal and accepted tab and carriage-return
+edits. Quote and backslash drift guards and pre-match autocorrection remain open.
