@@ -690,3 +690,10 @@ Single and batch Python snapshot imports store parent session IDs and start
 and end timestamps in the same transaction as messages. Older schemas can
 omit these columns. The pinned session-import comparison covers exact IDs,
 lineage, timestamp preservation, and rollback. Other metadata remains open.
+
+## Read-only cron listing
+
+`hermes cron list` reads the selected profile’s cron store. The pinned
+comparison verifies effective pause state, labels, and disabled-job filtering
+with `--all`. Rust also supports JSON output and refuses linked cron paths.
+Scheduling, execution history, delivery, and write commands remain open.
