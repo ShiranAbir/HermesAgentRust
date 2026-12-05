@@ -134,12 +134,15 @@ fn apply(
     let content = std::str::from_utf8(&snapshot.bytes).map_err(io::Error::other)?;
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let changed = match replace_text(content, &edit) {
-        Ok(Some(changed)) => changed,
+        Ok(Some(replaced)) => replaced,
         Ok(None) => {
             if let Some(result) = already_applied_result(content, &edit) {
                 return Ok(result);
             }
-            return Err(io::Error::other(NO_MATCH));
+            return Err(io::Error::other(format!(
+                "{NO_MATCH}{}",
+                no_match_hint(NO_MATCH, edit.old, content)
+            )));
         }
         Err(error) => {
             // Upstream's already-applied check follows fuzzy failures, including
@@ -153,6 +156,10 @@ fn apply(
             return Err(error);
         }
     };
+    let Replaced {
+        text: changed,
+        similarity,
+    } = changed;
     write_file::validate_text(&changed)?;
     write_file::validate_syntax(&edit.path, &changed)?;
     let result = workspace.replace_snapshot(
@@ -167,19 +174,44 @@ fn apply(
             "The file changed during patch. Read the current file and retry the edit.",
         ));
     };
-    Ok(json!({
+    let mut result = json!({
         "success": true,
         "diff": diff(content, &changed, &path),
         "files_modified": [path],
         "resolved_path": path,
-    }))
+    });
+    if let Some(note) = boundary_note(
+        &similarity.into_iter().collect::<Vec<_>>(),
+        "old_string's",
+        "",
+    ) {
+        result["note"] = json!(note);
+    }
+    Ok(result)
 }
 
 const NO_MATCH: &str = "Could not find a match for old_string in the file";
 
+/// Replaced text plus the similarity strategy (`block_anchor` or
+/// `context_aware`) that located it, when one did.
+#[derive(Debug)]
+struct Replaced {
+    text: String,
+    similarity: Option<&'static str>,
+}
+
+impl Replaced {
+    fn exact(text: String) -> Self {
+        Self {
+            text,
+            similarity: None,
+        }
+    }
+}
+
 /// Locate `edit.old` in `content` (literal first, then the fuzzy chain) and
 /// return the replaced text; `Ok(None)` means no strategy matched.
-fn replace_text(content: &str, edit: &Replacement<'_>) -> io::Result<Option<String>> {
+fn replace_text(content: &str, edit: &Replacement<'_>) -> io::Result<Option<Replaced>> {
     // Keep literal matching first and avoid collecting spans on this common path.
     // `match_indices` has Python `re.finditer`'s non-overlapping behavior.
     let mut exact = content.match_indices(edit.old);
@@ -189,7 +221,8 @@ fn replace_text(content: &str, edit: &Replacement<'_>) -> io::Result<Option<Stri
     let count = if edit.all {
         1 + exact.count()
     } else if exact.next().is_some() {
-        return Err(ambiguous_match_error());
+        let starts: Vec<usize> = content.match_indices(edit.old).map(|(at, _)| at).collect();
+        return Err(ambiguous_match_error(content, &starts));
     } else {
         1
     };
@@ -202,10 +235,12 @@ fn replace_text(content: &str, edit: &Replacement<'_>) -> io::Result<Option<Stri
         .and_then(|bytes| removed.checked_add(bytes))
         .ok_or_else(file_size_error)?;
     ensure_file_size(added)?;
-    Ok(Some(content.replacen(edit.old, edit.new, count)))
+    Ok(Some(Replaced::exact(
+        content.replacen(edit.old, edit.new, count),
+    )))
 }
 
-fn fuzzy_replacement(content: &str, edit: &Replacement<'_>) -> io::Result<Option<String>> {
+fn fuzzy_replacement(content: &str, edit: &Replacement<'_>) -> io::Result<Option<Replaced>> {
     let spans = line_trimmed_matches(content, edit.old)?;
     if !spans.is_empty() {
         if spans_overlap(&spans) {
@@ -214,26 +249,45 @@ fn fuzzy_replacement(content: &str, edit: &Replacement<'_>) -> io::Result<Option
             ));
         }
         if spans.len() > 1 && !edit.all {
-            return Err(ambiguous_match_error());
+            return Err(ambiguous_spans_error(content, &spans));
         }
-        return build_line_trimmed_result(content, edit.old, edit.new, &spans).map(Some);
+        return build_line_trimmed_result(content, edit.old, edit.new, &spans)
+            .map(|text| Some(Replaced::exact(text)));
     }
     if let Some(changed) =
         build_whitespace_normalized_result(content, edit.old, edit.new, edit.all)?
     {
-        return Ok(Some(changed));
+        return Ok(Some(Replaced::exact(changed)));
     }
     if let Some(changed) = build_escape_normalized_result(content, edit.old, edit.new, edit.all)? {
-        return Ok(Some(changed));
+        return Ok(Some(Replaced::exact(changed)));
     }
     if let Some(changed) = build_unicode_normalized_result(content, edit.old, edit.new, edit.all)? {
-        return Ok(Some(changed));
+        return Ok(Some(Replaced::exact(changed)));
     }
     if let Some(changed) = build_whitespace_collapsed_result(content, edit.old, edit.new, edit.all)?
     {
-        return Ok(Some(changed));
+        return Ok(Some(Replaced::exact(changed)));
     }
     build_similarity_result(content, edit.old, edit.new, edit.all)
+}
+
+/// Upstream `SIMILARITY_STRATEGIES` boundary note, or `None` when no similarity
+/// strategy located the span.
+fn boundary_note(strategies: &[&str], target: &str, where_: &str) -> Option<String> {
+    let mut used: Vec<&str> = Vec::new();
+    for strategy in strategies {
+        if matches!(*strategy, "block_anchor" | "context_aware") && !used.contains(strategy) {
+            used.push(strategy);
+        }
+    }
+    if used.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Non-exact match (strategy: {}){where_}. The edit span was located approximately, not matched to {target} literal boundaries — review the diff below to confirm the change landed exactly where intended (a shifted boundary can duplicate or drop a line just outside the edited region).",
+        used.join(", "),
+    ))
 }
 
 fn is_already_applied(content: &str, old: &str, new: &str) -> bool {
@@ -425,7 +479,12 @@ fn build_whitespace_normalized_result(
         return Ok(None);
     }
     if !replace_all && count > 1 {
-        return Err(ambiguous_match_error());
+        return Err(ambiguous_collapsed_error(
+            content,
+            &normalized,
+            &normalized_pattern,
+            is_horizontal_whitespace,
+        ));
     }
     let output_size = content
         .len()
@@ -540,7 +599,8 @@ fn build_escape_normalized_result(
         let end = start + matched.len();
         count += 1;
         if !replace_all && count > 1 {
-            return Err(ambiguous_match_error());
+            let starts: Vec<usize> = content.match_indices(&pattern).map(|(at, _)| at).collect();
+            return Err(ambiguous_match_error(content, &starts));
         }
         first.get_or_insert((start, end));
         removed = removed
@@ -714,7 +774,12 @@ fn build_whitespace_collapsed_result(
         return Ok(None);
     }
     if !replace_all && count > 1 {
-        return Err(ambiguous_match_error());
+        return Err(ambiguous_collapsed_error(
+            content,
+            &normalized,
+            &normalized_pattern,
+            is_ascii_whitespace,
+        ));
     }
     let effective_new = maybe_unescape_new_string(new, old, has_matched_tab, has_matched_cr);
     let mut added = 0usize;
@@ -1017,7 +1082,7 @@ fn build_unicode_normalized_result(
         ));
     }
     if spans.len() > 1 && !replace_all {
-        return Err(ambiguous_match_error());
+        return Err(ambiguous_spans_error(content, &spans));
     }
     let new_has_newline_literal = new.contains("\\n");
     let old_newline_literals = if new_has_newline_literal {
@@ -1218,7 +1283,7 @@ fn build_similarity_result(
     old: &str,
     new: &str,
     replace_all: bool,
-) -> io::Result<Option<String>> {
+) -> io::Result<Option<Replaced>> {
     if old_has_read_file_gutter(content, old) {
         return Ok(None);
     }
@@ -1233,7 +1298,7 @@ fn build_similarity_result(
         };
         if spans.len() > 1 {
             if !replace_all {
-                return Err(ambiguous_match_error());
+                return Err(ambiguous_spans_error(content, &spans));
             }
             return Err(io::Error::other(format!(
                 "Found {} approximate matches via the '{name}' strategy; replace_all only applies to exact matches. Provide the precise text (whitespace included) so an exact/line-trimmed match can be made.",
@@ -1260,7 +1325,10 @@ fn build_similarity_result(
             append_bounded(&mut output, piece, limit)
         })?;
         append_bounded(&mut output, &content[end..], limit)?;
-        return Ok(Some(output));
+        return Ok(Some(Replaced {
+            text: output,
+            similarity: Some(name),
+        }));
     }
     Ok(None)
 }
@@ -1269,10 +1337,196 @@ fn spans_overlap(spans: &[(usize, usize)]) -> bool {
     spans.windows(2).any(|pair| pair[0].1 > pair[1].0)
 }
 
-fn ambiguous_match_error() -> io::Error {
-    io::Error::other(
-        "old_string matches multiple locations. Include surrounding text to find one location or set replace_all.",
-    )
+/// Upstream `_format_match_locations`: up to five `L<line>: <snippet>` rows.
+fn format_match_locations(content: &str, starts: &[usize]) -> String {
+    const CAP: usize = 5;
+    let mut rows = Vec::new();
+    for &start in starts.iter().take(CAP) {
+        let line_no = content[..start].matches('\n').count() + 1;
+        let line_start = content[..start].rfind('\n').map_or(0, |at| at + 1);
+        let line_end = content[line_start..]
+            .find('\n')
+            .map_or(content.len(), |at| line_start + at);
+        let snippet = py_strip(&content[line_start..line_end]);
+        let snippet = if snippet.chars().count() > 80 {
+            let head: String = snippet.chars().take(77).collect();
+            format!("{head}...")
+        } else {
+            snippet.to_owned()
+        };
+        rows.push(format!("  L{line_no}: {snippet}"));
+    }
+    if starts.len() > CAP {
+        rows.push(format!("  ... and {} more", starts.len() - CAP));
+    }
+    rows.join("\n")
+}
+
+/// Upstream's `Found N matches` error with the matching lines listed.
+fn ambiguous_match_error(content: &str, starts: &[usize]) -> io::Error {
+    io::Error::other(format!(
+        "Found {} matches for old_string. Provide more context to make it unique, or use replace_all=True. Matches:\n{}",
+        starts.len(),
+        format_match_locations(content, starts),
+    ))
+}
+
+fn ambiguous_spans_error(content: &str, spans: &[(usize, usize)]) -> io::Error {
+    let starts: Vec<usize> = spans.iter().map(|&(start, _)| start).collect();
+    ambiguous_match_error(content, &starts)
+}
+
+/// Ambiguity for the whitespace-collapsing strategies: re-walk every match
+/// (error path only) so the listing and count cover all of them.
+fn ambiguous_collapsed_error(
+    content: &str,
+    normalized: &str,
+    pattern: &str,
+    is_whitespace: fn(char) -> bool,
+) -> io::Error {
+    let mut starts = Vec::new();
+    let walked = visit_collapsed_whitespace_matches(
+        content,
+        normalized,
+        pattern,
+        is_whitespace,
+        |(start, _)| {
+            starts.push(start);
+            Ok(true)
+        },
+    );
+    match walked {
+        Ok(_) => ambiguous_match_error(content, &starts),
+        Err(error) => error,
+    }
+}
+
+/// Upstream `find_closest_lines`: numbered snippets of the lines most similar
+/// to `old`'s anchor line, or an empty string.
+fn find_closest_lines(old: &str, content: &str) -> String {
+    const CONTEXT: usize = 2;
+    const MAX_RESULTS: usize = 3;
+    let old_lines: Vec<&str> = py_splitlines(old);
+    let content_lines: Vec<&str> = py_splitlines(content);
+    if old_lines.is_empty() || content_lines.is_empty() {
+        return String::new();
+    }
+    let first = py_strip(old_lines[0]);
+    let anchor = if first.is_empty() {
+        old_lines
+            .iter()
+            .map(|line| py_strip(line))
+            .find(|line| !line.is_empty())
+            .unwrap_or("")
+    } else {
+        first
+    };
+    if anchor.is_empty() {
+        return String::new();
+    }
+    let mut scored: Vec<(f64, usize)> = content_lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| !py_strip(line).is_empty())
+        .map(|(index, line)| (sequence_ratio(anchor, py_strip(line)), index))
+        .collect();
+    // Stable sort by descending score, as Python's `sorted(key=-ratio)`.
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let top: Vec<(f64, usize)> = scored
+        .into_iter()
+        .filter(|(score, _)| *score > 0.3)
+        .take(MAX_RESULTS)
+        .collect();
+    if top.is_empty() {
+        return String::new();
+    }
+    let mut parts = Vec::new();
+    let mut seen = Vec::new();
+    for &(_, index) in &top {
+        let start = index.saturating_sub(CONTEXT);
+        let end = content_lines.len().min(index + old_lines.len() + CONTEXT);
+        if seen.contains(&(start, end)) {
+            continue;
+        }
+        seen.push((start, end));
+        parts.push(
+            (start..end)
+                .map(|at| format!("{:4}| {}", at + 1, content_lines[at]))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+    }
+    let mut result = parts.join("\n---\n");
+    let best = content_lines[top[0].1];
+    if py_strip(best) == anchor && best != old_lines[0] {
+        result.push_str(&format!(
+            "\n\nWhitespace difference detected (→ = tab, · = space):\n  file has: {}\n  you sent: {}\nUse the exact whitespace shown in 'file has'.",
+            visualize_whitespace(best),
+            visualize_whitespace(old_lines[0]),
+        ));
+    }
+    result
+}
+
+fn visualize_whitespace(line: &str) -> String {
+    let stripped = line.trim_start_matches([' ', '\t']);
+    let prefix = &line[..line.len() - stripped.len()];
+    let mut shown: String = prefix
+        .chars()
+        .map(|ch| if ch == '\t' { '→' } else { '·' })
+        .collect();
+    shown.push_str(stripped);
+    shown
+}
+
+/// Python `str.splitlines()`: splits on the full set of line boundaries.
+fn py_splitlines(text: &str) -> Vec<&str> {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, ch)) = chars.next() {
+        let boundary = matches!(
+            ch,
+            '\n' | '\r'
+                | '\u{b}'
+                | '\u{c}'
+                | '\u{1c}'
+                | '\u{1d}'
+                | '\u{1e}'
+                | '\u{85}'
+                | '\u{2028}'
+                | '\u{2029}'
+        );
+        if !boundary {
+            continue;
+        }
+        let mut next = at + ch.len_utf8();
+        if ch == '\r'
+            && let Some(&(_, '\n')) = chars.peek()
+        {
+            chars.next();
+            next += 1;
+        }
+        lines.push(&text[start..at]);
+        start = next;
+    }
+    if start < text.len() {
+        lines.push(&text[start..]);
+    }
+    lines
+}
+
+/// Upstream `format_no_match_hint` for a plain no-match error.
+fn no_match_hint(error: &str, old: &str, content: &str) -> String {
+    if !error.starts_with("Could not find") {
+        return String::new();
+    }
+    let hint = find_closest_lines(old, content);
+    if hint.is_empty() {
+        String::new()
+    } else {
+        format!("\n\nDid you mean one of these sections?\n{hint}")
+    }
 }
 
 #[derive(Debug)]
@@ -1726,7 +1980,7 @@ mod tests {
     fn unicode_normalized_keeps_each_occurrence_and_refuses_ambiguity() {
         let content = "a\u{2019}b 1\na\u{2018}b 2\n";
         let error = build_unicode_normalized_result(content, "a'b", "a'cc", false).unwrap_err();
-        assert!(error.to_string().contains("multiple locations"));
+        assert!(error.to_string().contains("Found 2 matches for old_string"));
         let changed = build_unicode_normalized_result(content, "a'b", "a'cc", true)
             .unwrap()
             .unwrap();
@@ -1789,7 +2043,7 @@ mod tests {
         let changed = replace_text(content, &edit(old, "def foo():\n    return 0", false))
             .unwrap()
             .unwrap();
-        assert_eq!(changed, "def foo():\n    return 0\n");
+        assert_eq!(changed.text, "def foo():\n    return 0\n");
     }
 
     #[test]
@@ -1819,7 +2073,7 @@ mod tests {
         let changed = replace_text(&sole, &edit(old, "new", false))
             .unwrap()
             .unwrap();
-        assert_eq!(changed, "new\nother\n");
+        assert_eq!(changed.text, "new\nother\n");
     }
 
     #[test]
@@ -1832,7 +2086,7 @@ mod tests {
         );
         let content = "if x:\n  go()\n";
         let changed = replace_text(content, &edit("if x:\n  go()", "z", false)).unwrap();
-        assert_eq!(changed.as_deref(), Some("z\n"));
+        assert_eq!(changed.map(|r| r.text).as_deref(), Some("z\n"));
     }
 
     #[test]
@@ -1842,7 +2096,7 @@ mod tests {
         let changed = replace_text(content, &edit(old, "replaced", false))
             .unwrap()
             .unwrap();
-        assert_eq!(changed, "replaced\n");
+        assert_eq!(changed.text, "replaced\n");
     }
 
     #[test]
@@ -1855,7 +2109,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert_eq!(changed, "alpha one\nbeta TWO\ngamma three\n");
+        assert_eq!(changed.text, "alpha one\nbeta TWO\ngamma three\n");
     }
 
     #[test]
@@ -1877,7 +2131,7 @@ mod tests {
         assert!(error.to_string().contains("approximate matches"));
         let error =
             replace_text(content, &edit("alpha one\nbeta twp", "QQ\nRR", false)).unwrap_err();
-        assert!(error.to_string().contains("multiple locations"));
+        assert!(error.to_string().contains("Found 2 matches for old_string"));
     }
 
     #[test]
@@ -1906,5 +2160,159 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    fn workspace(files: &[(&str, &str)]) -> (tempfile::TempDir, crate::workspace::Workspace) {
+        let temporary = tempfile::tempdir().unwrap();
+        let project = temporary.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        for (name, content) in files {
+            std::fs::write(project.join(name), content).unwrap();
+        }
+        let workspace =
+            crate::workspace::Workspace::open(&project, &temporary.path().join("state")).unwrap();
+        (temporary, workspace)
+    }
+
+    fn run_patch(content: &str, old: &str, new: &str, all: bool) -> io::Result<serde_json::Value> {
+        let (_temporary, workspace) = workspace(&[("f.txt", content)]);
+        let arguments = serde_json::json!({
+            "path": "f.txt", "old_string": old, "new_string": new, "replace_all": all,
+        });
+        let edit = Replacement::from_arguments(&arguments).unwrap();
+        super::apply(
+            &workspace,
+            edit,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+    }
+
+    fn patch_error(content: &str, old: &str, new: &str, all: bool) -> String {
+        run_patch(content, old, new, all).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn exact_ambiguity_lists_the_matching_lines() {
+        let content = "first foo\nmiddle\nsecond foo\n";
+        assert_eq!(
+            patch_error(content, "foo", "bar", false),
+            "Found 2 matches for old_string. Provide more context to make it unique, or use replace_all=True. Matches:\n  L1: first foo\n  L3: second foo"
+        );
+    }
+
+    #[test]
+    fn ambiguity_listing_caps_rows_and_truncates_snippets() {
+        let long = format!("  foo {}  ", "x".repeat(100));
+        let content = format!("{long}\n{}", "foo\n".repeat(6));
+        let error = patch_error(&content, "foo", "bar", false);
+        assert!(
+            error.starts_with("Found 7 matches for old_string."),
+            "{error}"
+        );
+        let truncated = format!("foo {}...", "x".repeat(73));
+        assert!(
+            error.contains(&format!("\n  L1: {truncated}\n  L2: foo\n")),
+            "{error}"
+        );
+        assert!(error.ends_with("\n  L5: foo\n  ... and 2 more"), "{error}");
+    }
+
+    #[test]
+    fn line_trimmed_and_normalized_ambiguity_also_list_matches() {
+        let error = patch_error("  a = 1\nz\n\ta = 1\n", "a = 1", "b", false);
+        assert!(
+            error.starts_with("Found 2 matches for old_string."),
+            "{error}"
+        );
+        assert!(
+            error.ends_with("Matches:\n  L1: a = 1\n  L3: a = 1"),
+            "{error}"
+        );
+        let error = patch_error("let  x = 1;\nlet\tx = 1;\n", "let x = 1;", "y", false);
+        assert!(
+            error.ends_with("Matches:\n  L1: let  x = 1;\n  L2: let\tx = 1;"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn no_match_appends_did_you_mean_snippets() {
+        let content = "alpha\nfn compute(value: i32) -> i32 {\n    value + 1\n}\nomega\n";
+        let error = patch_error(content, "fn compute(a: u64, b: u64) -> bool {", "x", false);
+        assert_eq!(
+            error,
+            "Could not find a match for old_string in the file\n\nDid you mean one of these sections?\n   1| alpha\n   2| fn compute(value: i32) -> i32 {\n   3|     value + 1\n   4| }"
+        );
+    }
+
+    #[test]
+    fn no_match_without_similar_lines_has_no_hint() {
+        let error = patch_error("aaaa\nbbbb\n", "zzzzzzzz qqqqqqq", "x", false);
+        assert_eq!(error, "Could not find a match for old_string in the file");
+    }
+
+    #[test]
+    fn whitespace_difference_is_visualized_in_the_hint() {
+        let hint = super::find_closest_lines("\tfoo(1)\n\tbar(2)", "    foo(1)\n    bar(3)\n");
+        assert!(
+            hint.ends_with("\n\nWhitespace difference detected (→ = tab, · = space):\n  file has: ····foo(1)\n  you sent: →foo(1)\nUse the exact whitespace shown in 'file has'."),
+            "{hint}"
+        );
+        assert!(
+            hint.starts_with("   1|     foo(1)\n   2|     bar(3)"),
+            "{hint}"
+        );
+    }
+
+    #[test]
+    fn only_plain_no_match_errors_get_a_hint() {
+        assert_eq!(super::no_match_hint("Found 2 matches", "foo", "foo\n"), "");
+        assert_eq!(
+            super::no_match_hint("Could not find x", "foo", "foo\n"),
+            "\n\nDid you mean one of these sections?\n   1| foo"
+        );
+    }
+
+    #[test]
+    fn boundary_note_names_similarity_strategies_only() {
+        assert_eq!(
+            super::boundary_note(&["exact", "line_trimmed"], "old_string's", ""),
+            None
+        );
+        assert_eq!(
+            super::boundary_note(
+                &["block_anchor", "context_aware", "block_anchor"],
+                "old_string's",
+                ""
+            )
+            .unwrap(),
+            "Non-exact match (strategy: block_anchor, context_aware). The edit span was located approximately, not matched to old_string's literal boundaries — review the diff below to confirm the change landed exactly where intended (a shifted boundary can duplicate or drop a line just outside the edited region)."
+        );
+        assert!(
+            super::boundary_note(&["context_aware"], "the hunk's", " in a.txt")
+                .unwrap()
+                .starts_with("Non-exact match (strategy: context_aware) in a.txt. The edit span was located approximately, not matched to the hunk's literal")
+        );
+    }
+
+    #[test]
+    fn similarity_patch_reports_the_boundary_note() {
+        let result = run_patch(
+            "alpha one\nbeta two\ngamma three\n",
+            "alpha one\nbeta 2\ngamma three",
+            "alpha one\nbeta TWO\ngamma three",
+            false,
+        )
+        .unwrap();
+        assert_eq!(result["success"], true, "{result}");
+        assert!(
+            result["note"]
+                .as_str()
+                .unwrap()
+                .starts_with("Non-exact match (strategy: block_anchor). The edit span"),
+            "{result}"
+        );
+        let result = run_patch("one\ntwo\n", "two", "2", false).unwrap();
+        assert!(result.get("note").is_none());
     }
 }

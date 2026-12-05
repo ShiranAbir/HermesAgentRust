@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    NO_MATCH, Replacement, diff_between, is_already_applied, is_python_whitespace, redact,
-    replace_text,
+    NO_MATCH, Replacement, boundary_note, diff_between, is_already_applied, is_python_whitespace,
+    no_match_hint, redact, replace_text,
 };
 use crate::read_file::MAX_FILE_BYTES;
 use crate::workspace::{Workspace, WorkspaceRead, WorkspaceWrite};
@@ -337,7 +337,11 @@ fn count_occurrences(text: &str, needle: &str) -> usize {
 
 /// Upstream `fuzzy_find_and_replace` for one non-replace-all hunk: the new
 /// text, or the error that upstream attaches to a zero-count result.
-fn locate(content: &str, pattern: &str, replacement: &str) -> Result<String, String> {
+fn locate(
+    content: &str,
+    pattern: &str,
+    replacement: &str,
+) -> Result<(String, Option<&'static str>), String> {
     if pattern.is_empty() {
         return Err(EMPTY_ANCHOR.to_owned());
     }
@@ -351,7 +355,7 @@ fn locate(content: &str, pattern: &str, replacement: &str) -> Result<String, Str
         all: false,
     };
     match replace_text(content, &edit) {
-        Ok(Some(changed)) => Ok(changed),
+        Ok(Some(replaced)) => Ok((replaced.text, replaced.similarity)),
         Ok(None) => Err(NO_MATCH.to_owned()),
         Err(error) => Err(error.to_string()),
     }
@@ -446,15 +450,16 @@ fn validate(workspace: &Workspace, planned: &[Planned]) -> Vec<String> {
                     }
                     let (pattern, replacement) = (search.join("\n"), replace.join("\n"));
                     match locate(&simulated, &pattern, &replacement) {
-                        Ok(changed) => simulated = changed,
+                        Ok((changed, _)) => simulated = changed,
                         Err(_) if is_already_applied(&simulated, &pattern, &replacement) => {}
                         Err(error) => {
+                            let hint = no_match_hint(&error, &pattern, &simulated);
                             let label = hunk
                                 .hint
                                 .as_ref()
                                 .map_or_else(|| "(no hint)".to_owned(), |hint| format!("'{hint}'"));
                             errors.push(format!(
-                                "{}: hunk {} {label} not found — {error}",
+                                "{}: hunk {} {label} not found — {error}{hint}",
                                 op.shown,
                                 index + 1
                             ));
@@ -592,8 +597,9 @@ fn byte_of_char(text: &str, index: usize) -> usize {
         .map_or(text.len(), |(offset, _)| offset)
 }
 
-fn apply_hunks(content: &str, hunks: &[Hunk]) -> Result<String, String> {
+fn apply_hunks(content: &str, hunks: &[Hunk]) -> Result<(String, Vec<&'static str>), String> {
     let mut current = content.to_owned();
+    let mut strategies = Vec::new();
     for hunk in hunks {
         let (search, replace) = split_hunk(hunk);
         if !search.is_empty() && search == replace {
@@ -605,8 +611,9 @@ fn apply_hunks(content: &str, hunks: &[Hunk]) -> Result<String, String> {
             continue;
         }
         let mut error = match locate(&current, &pattern, &replacement) {
-            Ok(changed) => {
+            Ok((changed, strategy)) => {
                 current = changed;
+                strategies.extend(strategy);
                 continue;
             }
             Err(error) => error,
@@ -618,8 +625,9 @@ fn apply_hunks(content: &str, hunks: &[Hunk]) -> Result<String, String> {
             let start = byte_of_char(&current, center.saturating_sub(500));
             let end = byte_of_char(&current, (center + 2000).min(total));
             match locate(&current[start..end], &pattern, &replacement) {
-                Ok(window) => {
+                Ok((window, strategy)) => {
                     current = format!("{}{window}{}", &current[..start], &current[end..]);
+                    strategies.extend(strategy);
                     continue;
                 }
                 Err(window_error) => error = window_error,
@@ -628,13 +636,16 @@ fn apply_hunks(content: &str, hunks: &[Hunk]) -> Result<String, String> {
         if is_already_applied(&current, &pattern, &replacement) {
             continue;
         }
-        return Err(format!("Could not apply hunk: {error}"));
+        let hint = no_match_hint(&error, &pattern, &current);
+        return Err(format!("Could not apply hunk: {error}{hint}"));
     }
-    Ok(current)
+    Ok((current, strategies))
 }
 
 enum Outcome {
     Applied(String),
+    /// An update whose similarity-located span deserves a review note.
+    Noted(String, String),
     Failed(String),
 }
 
@@ -757,8 +768,8 @@ fn apply_op(
                 Ok(text) => text.strip_prefix('\u{feff}').unwrap_or(text),
                 Err(error) => return failed(format!("Cannot read file: {error}")),
             };
-            let changed = match apply_hunks(content, &op.hunks) {
-                Ok(changed) => changed,
+            let (changed, strategies) = match apply_hunks(content, &op.hunks) {
+                Ok(done) => done,
                 Err(error) => return failed(error),
             };
             if changed == content {
@@ -781,12 +792,17 @@ fn apply_op(
                     );
                 }
             }
-            Ok(Outcome::Applied(diff_between(
+            let diff = diff_between(
                 content,
                 &changed,
                 &format!("a/{}", op.shown),
                 &format!("b/{}", op.shown),
-            )))
+            );
+            let note = boundary_note(&strategies, "the hunk's", &format!(" in {}", op.shown));
+            Ok(match note {
+                Some(note) => Outcome::Noted(diff, note),
+                None => Outcome::Applied(diff),
+            })
         }
     }
 }
@@ -819,6 +835,7 @@ pub(super) fn apply(
     let (mut created, mut deleted, mut modified) = (Vec::new(), Vec::new(), Vec::new());
     let mut diffs = Vec::new();
     let mut errors = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
     for op in &planned {
         let verb = match op.kind {
             Kind::Add => "add",
@@ -827,7 +844,15 @@ pub(super) fn apply(
             Kind::Update => "update",
         };
         match apply_op(workspace, op, cancel) {
-            Ok(Outcome::Applied(diff)) => {
+            Ok(outcome @ (Outcome::Applied(_) | Outcome::Noted(..))) => {
+                let diff = match outcome {
+                    Outcome::Applied(diff) => diff,
+                    Outcome::Noted(diff, note) => {
+                        notes.push(note);
+                        diff
+                    }
+                    Outcome::Failed(_) => unreachable!(),
+                };
                 match op.kind {
                     Kind::Add => created.push(op.shown.clone()),
                     Kind::Delete => deleted.push(op.shown.clone()),
@@ -864,6 +889,10 @@ pub(super) fn apply(
         }
     } else if !modified.is_empty() {
         result["files_modified"] = json!(modified);
+    }
+    notes.dedup();
+    if !notes.is_empty() {
+        result["note"] = json!(notes.join("\n"));
     }
     if !created.is_empty() {
         result["files_created"] = json!(created);
@@ -1123,5 +1152,66 @@ mod tests {
         );
         assert!(shape(&json!({"patch": " ", "path": "a"})) == Some(Shape::Replace));
         assert!(shape(&json!({"patch": "", "path": "", "old_string": ""})).is_none());
+    }
+
+    #[test]
+    fn validation_failure_appends_did_you_mean_snippets() {
+        let (temporary, workspace) = workspace(&[("a.txt", "alpha\nlet total = 1;\nomega\n")]);
+        let result = run(
+            &workspace,
+            "*** Begin Patch\n*** Update File: a.txt\n-let sum = 99 + 1;\n+let total = 2;\n*** End Patch",
+        );
+        let error = result["error"].as_str().unwrap();
+        assert!(
+            error.contains("hunk 1 (no hint) not found — Could not find a match for old_string in the file\n\nDid you mean one of these sections?\n   1| alpha\n   2| let total = 1;\n   3| omega"),
+            "{error}"
+        );
+        assert_eq!(
+            text(&temporary, "a.txt").unwrap(),
+            "alpha\nlet total = 1;\nomega\n"
+        );
+    }
+
+    #[test]
+    fn validation_ambiguity_lists_matches_without_a_hint() {
+        let (_temporary, workspace) = workspace(&[("a.txt", "x = 1\ny\nx = 1\n")]);
+        let result = run(
+            &workspace,
+            "*** Begin Patch\n*** Update File: a.txt\n-x = 1\n+x = 2\n*** End Patch",
+        );
+        let error = result["error"].as_str().unwrap();
+        assert!(
+            error.contains("not found — Found 2 matches for old_string. Provide more context to make it unique, or use replace_all=True. Matches:\n  L1: x = 1\n  L3: x = 1"),
+            "{error}"
+        );
+        assert!(!error.contains("Did you mean"), "{error}");
+    }
+
+    #[test]
+    fn similarity_update_reports_one_boundary_note_per_file() {
+        let (temporary, workspace) = workspace(&[
+            ("a.txt", "alpha one\nbeta two\ngamma three\n"),
+            ("b.txt", "p\nq\n"),
+        ]);
+        let result = run(
+            &workspace,
+            "*** Begin Patch\n*** Update File: a.txt\n alpha one\n-beta 2\n+beta TWO\n gamma three\n*** Update File: b.txt\n-q\n+Q\n*** End Patch",
+        );
+        assert_eq!(result["success"], true, "{result}");
+        assert_eq!(
+            text(&temporary, "a.txt").unwrap(),
+            "alpha one\nbeta TWO\ngamma three\n"
+        );
+        let note = result["note"].as_str().unwrap();
+        assert!(
+            note.starts_with("Non-exact match (strategy: block_anchor) in "),
+            "{note}"
+        );
+        assert!(
+            note.contains("a.txt. The edit span was located approximately, not matched to the hunk's literal boundaries"),
+            "{note}"
+        );
+        assert!(!note.contains("b.txt"), "{note}");
+        assert!(!note.contains('\n'), "{note}");
     }
 }
