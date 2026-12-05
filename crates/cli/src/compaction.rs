@@ -78,6 +78,8 @@ pub fn plan(args: PlanArgs) -> Result<()> {
             &window.turns,
             policy.redact,
         );
+        let summary =
+            compaction::append_issue_anchor_index(&summary, &window.turns, policy.redact);
         compaction::assemble(&messages, window, &summary)
     });
     let report = json!({

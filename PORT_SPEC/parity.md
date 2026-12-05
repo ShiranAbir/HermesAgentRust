@@ -1323,3 +1323,10 @@ occurrences and apply the Python floor, cap, and override rules. Transition
 cases that can diverge from the supported cadence calculation return an
 explicit error. Fixtures cover uncapped gaps, DST, and due-window boundaries.
 The upstream cadence cache and dispatch integration remain open.
+
+## Compaction issue and pull request anchors
+
+Lean compaction can append exact ASCII issue and pull request identifiers
+from compacted turns. It orders references by frequency and recency, applies
+redaction, and preserves an existing anchor heading. The pinned comparison
+checks the exact issue line. Other identifier categories remain open.

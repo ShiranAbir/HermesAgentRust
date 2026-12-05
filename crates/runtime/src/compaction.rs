@@ -20,6 +20,9 @@ const NO_USER_TASK_SENTINEL: &str = "None. This session contains no user-authore
 const LEGACY_ACTIVE_TASK_HEADING: &str = "## Active Task";
 const ACTIVE_TASK_MAX_CHARS: usize = 1_400;
 const INFLIGHT_TASK_REPLAY_HEADER: &str = "[STILL IN PROGRESS — this is the active request, restated after the compaction boundary because it was not finished yet. Continue it; do not start over.]";
+const ANCHOR_INDEX_HEADING: &str = "## Anchor Index (mechanically extracted, exact)";
+const ANCHOR_INDEX_BUDGET_CHARS: usize = 7_000;
+const ANCHOR_ISSUE_CAP: usize = 120;
 const SYNTHETIC_USER_PREFIXES: &[&str] = &[
     "[System:",
     "[CONTEXT",
@@ -913,6 +916,10 @@ mod pruning_tests {
         text.replace("SECRET", "[REDACTED]")
     }
 
+    fn redact_anchor_id(text: &str) -> String {
+        text.replace("#1234", "[REDACTED-ID]")
+    }
+
     #[test]
     fn generic_old_tool_result_is_projected_without_mutating_the_source() {
         let mut source = vec![
@@ -1072,6 +1079,47 @@ mod pruning_tests {
             .0;
         assert!(char_len(task_text) <= ACTIVE_TASK_MAX_CHARS);
         assert!(task_text.contains("HERMES-CONTEXT-COMPRESSION:"));
+    }
+
+    #[test]
+    fn issue_anchor_index_counts_and_orders_exact_identifiers() {
+        let turns = vec![Message::User {
+            content: "#1234 #1000 #1234 #123 #1234567 #1234x #12".into(),
+        }];
+        let section = append_issue_anchor_index("summary", &turns, str::to_owned);
+        assert!(section.contains("PRs/issues: #1234(x2), #123, #1000\n(Exact identifiers"));
+        let redacted = append_issue_anchor_index("summary", &turns, redact_anchor_id);
+        assert!(redacted.contains("PRs/issues: [REDACTED-ID](x2), #123, #1000"));
+        assert_eq!(
+            text_of(&turns[0]),
+            "#1234 #1000 #1234 #123 #1234567 #1234x #12"
+        );
+    }
+
+    #[test]
+    fn issue_anchor_index_preserves_existing_index_and_empty_summaries() {
+        let turns = vec![Message::User {
+            content: "#1234".into(),
+        }];
+        let existing = "summary\n\n## Anchor Index (mechanically extracted, exact)\nmodel text";
+        assert_eq!(
+            append_issue_anchor_index(existing, &turns, str::to_owned),
+            existing
+        );
+        assert_eq!(
+            append_issue_anchor_index("summary", &[], str::to_owned),
+            "summary"
+        );
+        assert_eq!(
+            append_issue_anchor_index(
+                "summary",
+                &[Message::User {
+                    content: "#12 #1234567".into()
+                }],
+                str::to_owned
+            ),
+            "summary"
+        );
     }
 }
 
@@ -2058,6 +2106,83 @@ pub fn ground_summary_task_snapshot(
     redact: fn(&str) -> String,
 ) -> String {
     ground_historical_task_snapshot(summary, turns, &redact)
+}
+
+fn issue_anchor_line(turns: &[Message]) -> Option<String> {
+    let mut counts: std::collections::HashMap<&str, (usize, usize)> =
+        std::collections::HashMap::new();
+    let mut occurrence = 0usize;
+    for message in turns {
+        let text = text_of(message);
+        let bytes = text.as_bytes();
+        let mut index = 0usize;
+        while index < bytes.len() {
+            if bytes[index] != b'#' {
+                index += 1;
+                continue;
+            }
+            let start = index;
+            let mut end = start + 1;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            let digits = end - start - 1;
+            let next_is_word = text
+                .get(end..)
+                .and_then(|rest| rest.chars().next())
+                .is_some_and(|character| character.is_alphanumeric() || character == '_');
+            if (3..=6).contains(&digits) && !next_is_word {
+                let value = &text[start..end];
+                let entry = counts.entry(value).or_default();
+                entry.0 += 1;
+                entry.1 = occurrence;
+                occurrence += 1;
+                index = end;
+            } else {
+                index = start + 1;
+            }
+        }
+    }
+    if counts.is_empty() {
+        return None;
+    }
+    let mut ranked: Vec<_> = counts.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| b.1.1.cmp(&a.1.1)));
+    ranked.truncate(ANCHOR_ISSUE_CAP);
+    let line = format!(
+        "PRs/issues: {}",
+        ranked
+            .iter()
+            .map(|(value, (count, _))| {
+                if *count > 1 {
+                    format!("{value}(x{count})")
+                } else {
+                    (*value).to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    (char_len(&line) <= ANCHOR_INDEX_BUDGET_CHARS).then_some(line)
+}
+
+/// Append the pinned issue/PR subset of the lean mechanical anchor index. The summary and source
+/// transcript remain untouched; only identifiers found in the turns being compacted are added.
+pub fn append_issue_anchor_index(
+    summary: &str,
+    turns: &[Message],
+    redact: fn(&str) -> String,
+) -> String {
+    if summary.contains(ANCHOR_INDEX_HEADING) {
+        return summary.to_owned();
+    }
+    let Some(line) = issue_anchor_line(turns) else {
+        return summary.to_owned();
+    };
+    let section = format!(
+        "\n\n{ANCHOR_INDEX_HEADING}\n{line}\n(Exact identifiers from the compacted region — use these verbatim, and as session_search query anchors to recover their full context.)"
+    );
+    format!("{summary}{}", redact(&section))
 }
 
 /// Head + summary + tail (`_assemble_compressed` and `_finalize_compressed` for text rows).
