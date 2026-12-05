@@ -1259,9 +1259,12 @@ can affect historical or future transitions. Recovery and dispatch remain separa
 
 `hermes cron run JOB --confirm-python-scheduler-stopped` runs one explicitly
 selected profile job's current `next_run_at` occurrence using the configured model,
-with no tools or outbound delivery. It supports prompt-only one-shot and positive
-interval schedules with offset-qualified timestamps and rejects unknown job fields.
-The occurrence is normalized to UTC. Rust claims and terminal outcomes prevent
+with no tools or outbound delivery. It supports prompt-only one-shot, positive
+interval, and supported five-field numeric cron schedules with offset-qualified
+timestamps. For cron, the stored occurrence must be minute-aligned and reproducible
+from the expression in the job's IANA `timezone` or the profile's configured
+`timezone:`; absent or invalid zones, unsupported cron syntax, and mismatches are
+refused before a claim. The occurrence is normalized to UTC. Rust claims and terminal outcomes prevent
 replaying that occurrence, including after a failure or restart. `cron status JOB`
 shows its Rust outcome without requiring the job to be runnable. Supply
 `--occurrence TIMESTAMP` to inspect a prior occurrence or a deleted job.
