@@ -20,10 +20,21 @@ pub struct Messages {
     key: Option<HeaderValue>,
     tools: Vec<Value>,
     stream: bool,
+    system_prompt: Option<String>,
 }
 
 impl Messages {
     pub fn new(base_url: &str, model: String, stream: bool, tools: Vec<Value>) -> Result<Self> {
+        Self::with_system_prompt(base_url, model, stream, tools, None)
+    }
+
+    pub fn with_system_prompt(
+        base_url: &str,
+        model: String,
+        stream: bool,
+        tools: Vec<Value>,
+        system_prompt: Option<String>,
+    ) -> Result<Self> {
         let (client, mut endpoint) = model_endpoint(base_url)?;
         ensure!(!model.trim().is_empty(), "model name is empty");
         let includes_version = endpoint.path().trim_end_matches('/').ends_with("/v1");
@@ -73,6 +84,7 @@ impl Messages {
             key,
             tools,
             stream,
+            system_prompt,
         })
     }
 
@@ -87,6 +99,9 @@ impl Messages {
             "messages": messages(history, tools_enabled)?,
             "max_tokens": output_limit(&self.model),
         });
+        if let Some(prompt) = &self.system_prompt {
+            body["system"] = json!(prompt);
+        }
         if tools_enabled {
             body["tools"] = json!(self.tools);
             body["tool_choice"] = json!({"type": "auto"});

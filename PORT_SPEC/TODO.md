@@ -114,6 +114,7 @@ Track the port against Nous Research Hermes Agent at
   budgets, delegation, and recovery. Compare replay, ordering, and persisted
   results at public entry points.
   - [x] Send the selected profile’s SOUL.md in Chat Completions CLI turns.
+  - [x] Send the selected profile’s SOUL.md in Anthropic Messages and Responses CLI turns.
   - [x] Configure the chat model-call budget through the selected profile or CLI.
 - [ ] **Gateway, scheduling, and protocols.** Port session ownership, messaging
   adapters, gateway APIs, stdio and WebSocket JSON-RPC, ACP, cron, and PTY

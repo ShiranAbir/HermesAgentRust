@@ -14,6 +14,7 @@ from compare_scripted_turn import UPSTREAM, check_equal
 from compare_write_file import reference_env
 
 MODEL = "claude-3-5-haiku-20241022"
+SOUL = "Respond as a concise field researcher."
 TOOL_REPLY = {
     "stop_reason": "tool_use",
     "content": [
@@ -32,7 +33,7 @@ import json
 import sys
 from types import SimpleNamespace
 from agent.transports.anthropic import AnthropicTransport
-model, tool_reply, text_reply = json.loads(sys.argv[1])
+model, tool_reply, text_reply, soul = json.loads(sys.argv[1])
 base_url = sys.argv[2]
 from hermes_cli.runtime_provider import _detect_api_mode_for_url
 assert _detect_api_mode_for_url(base_url) == "anthropic_messages"
@@ -50,7 +51,8 @@ tools = [{"type": "function", "function": {
 def response(reply):
     return SimpleNamespace(stop_reason=reply["stop_reason"],
                            content=[SimpleNamespace(**block) for block in reply["content"]])
-history = [{"role": "user", "content": "Hi"}]
+history = ([{"role": "system", "content": soul}] if soul else [])
+history.append({"role": "user", "content": "Hi"})
 initial = transport.build_kwargs(model, history, tools, max_tokens=None)
 normalized = transport.normalize_response(response(tool_reply))
 history.append({"role": "assistant", "content": normalized.content, "tool_calls": [
@@ -87,7 +89,7 @@ def stream_frames(reply):
     yield {"type": "message_stop"}
 
 
-def compare(upstream, binary, root, stream, from_profile):
+def compare(upstream, binary, root, stream, from_profile, with_soul):
     requests = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -118,10 +120,19 @@ def compare(upstream, binary, root, stream, from_profile):
         try:
             base_url = f"http://127.0.0.1:{server.server_port}/anthropic"
             state = root / "rust"
+            state.mkdir(parents=True, exist_ok=True)
+            profile = state
+            profile_selection = []
+            if with_soul:
+                profile = state / "profiles" / "persona"
+                profile.mkdir(parents=True)
+                (profile / "config.yaml").write_text("{}\n", encoding="utf-8")
+                (profile / "SOUL.md").write_text(SOUL + "\n", encoding="utf-8")
+                (state / "SOUL.md").write_text("Wrong default persona must not leak.\n", encoding="utf-8")
+                profile_selection = ["--profile", "persona"]
             config = {"model": {"name": {"model": MODEL}, "api_base": base_url}}
             if from_profile:
-                state.mkdir()
-                (state / "config.yaml").write_text(json.dumps(config), encoding="utf-8")
+                (profile / "config.yaml").write_text(json.dumps(config), encoding="utf-8")
                 selection = []
             else:
                 selection = ["--model", MODEL, "--base-url", base_url]
@@ -129,12 +140,12 @@ def compare(upstream, binary, root, stream, from_profile):
             env["ANTHROPIC_API_KEY"] = "ambient-unrelated-test-key"
             env["HERMES_ANTHROPIC_MESSAGES_API_KEY"] = "test-only-key"
             output = run(binary, "--state-dir", state, "chat", "-q", "Hi",
-                         *selection, "--fixture-tools", "--json",
+                         *profile_selection, *selection, "--fixture-tools", "--json",
                          *(["--stream"] if stream else []), env=env)
         finally:
             server.shutdown()
             thread.join()
-    expected = json.loads(run(sys.executable, "-c", REFERENCE, json.dumps([MODEL, TOOL_REPLY, TEXT_REPLY]),
+    expected = json.loads(run(sys.executable, "-c", REFERENCE, json.dumps([MODEL, TOOL_REPLY, TEXT_REPLY, SOUL if with_soul else None]),
                               base_url, *([json.dumps(config)] if from_profile else []),
                               cwd=upstream, env=reference_env(root)))
     if stream:
@@ -150,12 +161,13 @@ def main():
     parser.add_argument("--rust-binary", required=True, type=Path)
     parser.add_argument("--stream", action="store_true")
     parser.add_argument("--from-profile", action="store_true")
+    parser.add_argument("--soul", action="store_true", help="include the selected profile's SOUL.md")
     args = parser.parse_args()
     upstream = args.upstream.resolve(strict=True)
     binary = args.rust_binary.resolve(strict=True)
     check_equal("upstream HEAD", run("git", "-C", upstream, "rev-parse", "HEAD"), UPSTREAM)
     with TemporaryDirectory(prefix="hermes-anthropic-parity-") as directory:
-        compare(upstream, binary, Path(directory).resolve(), args.stream, args.from_profile)
+        compare(upstream, binary, Path(directory).resolve(), args.stream, args.from_profile, args.soul)
     mode = "Streamed" if args.stream else "Buffered"
     print(f"{mode} Anthropic request, tool replay, and reply agree with pinned Python Hermes.")
 
