@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::io;
 use std::io::Read;
@@ -27,11 +28,14 @@ struct SkillMetadata {
     description: String,
     category: Option<String>,
     path: String,
+    enabled: bool,
 }
 
 /// List profile-local skills without invoking, installing, or modifying skill files.
-pub fn list(profile_root: &Path, json: bool) -> Result<()> {
-    let skills = read_profile_skills(profile_root)?;
+pub fn list(profile_root: &Path, source: &str, enabled_only: bool, json: bool) -> Result<()> {
+    let config = crate::profiles::read_config(profile_root)?;
+    let disabled = disabled_skill_names(&config, selected_platform().as_deref());
+    let skills = read_profile_skills(profile_root, source, enabled_only, &disabled)?;
     if json {
         println!("{}", serde_json::to_string(&skills)?);
         return Ok(());
@@ -55,7 +59,17 @@ pub fn list(profile_root: &Path, json: bool) -> Result<()> {
         } else {
             skill.description.escape_debug().to_string()
         };
-        println!("  {}{}\n    {}\n", name, category, detail);
+        println!(
+            "  {}{} {}\n    {}\n",
+            name,
+            category,
+            if skill.enabled {
+                "[enabled]"
+            } else {
+                "[disabled]"
+            },
+            detail
+        );
     }
     Ok(())
 }
@@ -69,7 +83,72 @@ fn profile_name(profile_root: &Path) -> &str {
         .unwrap_or("default")
 }
 
-fn read_profile_skills(profile_root: &Path) -> Result<Vec<SkillMetadata>> {
+fn selected_platform() -> Option<String> {
+    ["HERMES_PLATFORM", "HERMES_SESSION_PLATFORM"]
+        .into_iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .find(|platform| !platform.is_empty())
+}
+
+fn disabled_skill_names(config: &str, platform: Option<&str>) -> HashSet<String> {
+    let mut loader = YamlLoader::<Yaml<'_>>::default();
+    loader.early_parse(false);
+    loader.alias_limit(1024);
+    if Parser::new_from_str(config)
+        .load(&mut loader, true)
+        .is_err()
+        || loader.error().is_some()
+    {
+        return HashSet::new();
+    }
+    let mut documents = loader.into_documents().into_iter();
+    let Some(document) = documents.next() else {
+        return HashSet::new();
+    };
+    if documents.next().is_some() {
+        return HashSet::new();
+    }
+    let Some(skills) = yaml_field(&document, "skills") else {
+        return HashSet::new();
+    };
+    let mut disabled = yaml_string_set(yaml_field(skills, "disabled"));
+    if let (Some(platform), Some(platforms)) = (platform, yaml_field(skills, "platform_disabled"))
+        && let Some(platform_disabled) = yaml_field(platforms, platform)
+    {
+        disabled.extend(yaml_string_set(Some(platform_disabled)));
+    }
+    disabled.remove("hermes-agent");
+    disabled
+}
+
+fn yaml_field<'node, 'input>(node: &'node Yaml<'input>, name: &str) -> Option<&'node Yaml<'input>> {
+    node.as_mapping()?
+        .iter()
+        .find_map(|(key, value)| (scalar_text(key).as_deref() == Some(name)).then_some(value))
+}
+
+fn yaml_string_set(value: Option<&Yaml<'_>>) -> HashSet<String> {
+    let mut names = match value {
+        Some(Yaml::Sequence(items)) => items.iter().filter_map(scalar_text).collect::<Vec<_>>(),
+        Some(Yaml::Representation(text, _, _)) => vec![text.to_string()],
+        Some(Yaml::Value(Scalar::String(text))) => vec![text.to_string()],
+        _ => Vec::new(),
+    };
+    names
+        .iter_mut()
+        .for_each(|name| *name = name.trim().to_owned());
+    names.into_iter().filter(|name| !name.is_empty()).collect()
+}
+
+fn read_profile_skills(
+    profile_root: &Path,
+    source: &str,
+    enabled_only: bool,
+    disabled: &HashSet<String>,
+) -> Result<Vec<SkillMetadata>> {
+    if matches!(source, "hub" | "builtin") {
+        return Ok(Vec::new());
+    }
     let profile = Dir::open_ambient_dir(profile_root, ambient_authority())
         .context("open selected profile directory")?;
     let metadata = match profile.symlink_metadata(OsStr::new("skills")) {
@@ -87,7 +166,8 @@ fn read_profile_skills(profile_root: &Path) -> Result<Vec<SkillMetadata>> {
 
     let mut result = Vec::new();
     let mut visited = 0;
-    scan_directory(&root, Path::new(""), 0, &mut visited, &mut result)?;
+    scan_directory(&root, Path::new(""), 0, &mut visited, &mut result, disabled)?;
+    result.retain(|skill| !enabled_only || skill.enabled);
     result.sort_by(|a, b| {
         a.category
             .cmp(&b.category)
@@ -103,12 +183,13 @@ fn scan_directory(
     depth: usize,
     visited: &mut usize,
     result: &mut Vec<SkillMetadata>,
+    disabled: &HashSet<String>,
 ) -> Result<()> {
     ensure!(
         depth <= MAX_DEPTH,
         "profile skills directory exceeds maximum depth"
     );
-    if let Some(skill) = read_skill_file(directory, relative)? {
+    if let Some(skill) = read_skill_file(directory, relative, disabled)? {
         result.push(skill);
         return Ok(());
     }
@@ -135,13 +216,24 @@ fn scan_directory(
             let child = directory
                 .open_dir_nofollow(&name)
                 .context("open profile skill directory without following links")?;
-            scan_directory(&child, &relative.join(&name), depth + 1, visited, result)?;
+            scan_directory(
+                &child,
+                &relative.join(&name),
+                depth + 1,
+                visited,
+                result,
+                disabled,
+            )?;
         }
     }
     Ok(())
 }
 
-fn read_skill_file(directory: &Dir, relative: &Path) -> Result<Option<SkillMetadata>> {
+fn read_skill_file(
+    directory: &Dir,
+    relative: &Path,
+    disabled: &HashSet<String>,
+) -> Result<Option<SkillMetadata>> {
     let metadata = match directory.symlink_metadata(OsStr::new(SKILL_FILE)) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -188,6 +280,7 @@ fn read_skill_file(directory: &Dir, relative: &Path) -> Result<Option<SkillMetad
         })
         .flatten();
     Ok(Some(SkillMetadata {
+        enabled: !disabled.contains(&name) || name == "hermes-agent",
         name,
         description,
         category,
@@ -330,25 +423,44 @@ fn truncate_description(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_SKILL_BYTES, parse_frontmatter, read_profile_skills, read_skill_bytes};
+    use super::{
+        MAX_SKILL_BYTES, disabled_skill_names, parse_frontmatter, read_profile_skills,
+        read_skill_bytes,
+    };
     use cap_std::ambient_authority;
     use cap_std::fs::Dir;
 
     #[test]
     fn reads_profile_skill_metadata_and_category_without_creating_skills_directory() {
         let root = tempfile::tempdir().unwrap();
-        assert!(read_profile_skills(root.path()).unwrap().is_empty());
+        assert!(
+            read_profile_skills(root.path(), "all", false, &Default::default())
+                .unwrap()
+                .is_empty()
+        );
         assert!(!root.path().join("skills").exists());
 
         let skill = root.path().join("skills").join("writing").join("drafting");
         std::fs::create_dir_all(&skill).unwrap();
         std::fs::write(skill.join("SKILL.md"), "---\nname: Draft Helper\ndescription: Writes concise drafts.\n---\n# Title\nBody text\n").unwrap();
-        let skills = read_profile_skills(root.path()).unwrap();
+        let disabled = ["Draft Helper".to_owned()].into_iter().collect();
+        let skills = read_profile_skills(root.path(), "all", false, &disabled).unwrap();
         assert_eq!(skills.len(), 1);
         assert_eq!(skills[0].name, "Draft Helper");
+        assert!(!skills[0].enabled);
         assert_eq!(skills[0].description, "Writes concise drafts.");
         assert_eq!(skills[0].category.as_deref(), Some("writing"));
         assert_eq!(skills[0].path, "writing/drafting");
+        assert!(
+            read_profile_skills(root.path(), "local", true, &disabled)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            read_profile_skills(root.path(), "hub", false, &disabled)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -360,6 +472,23 @@ mod tests {
         assert_eq!(body, "# Title\nUseful summary.\n");
     }
 
+    #[test]
+    fn disabled_names_follow_profile_and_platform_lists_but_preserve_essential_skill() {
+        let config = "skills:\n  disabled: [draft-helper, hermes-agent]\n  platform_disabled:\n    test-platform: [reporter]\n";
+        let disabled = disabled_skill_names(config, Some("test-platform"));
+        assert!(disabled.contains("draft-helper"));
+        assert!(disabled.contains("reporter"));
+        assert!(!disabled.contains("hermes-agent"));
+    }
+
+    #[test]
+    fn disabled_names_keep_list_looking_scalar_as_one_name() {
+        let disabled = disabled_skill_names("skills:\n  disabled: '[a,b]'\n", None);
+        assert!(disabled.contains("[a,b]"));
+        assert!(!disabled.contains("a"));
+        assert!(!disabled.contains("b"));
+    }
+
     #[cfg(unix)]
     #[test]
     fn profile_skills_root_symlink_is_rejected() {
@@ -367,7 +496,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let target = tempfile::tempdir().unwrap();
         symlink(target.path(), root.path().join("skills")).unwrap();
-        assert!(read_profile_skills(root.path()).is_err());
+        assert!(read_profile_skills(root.path(), "all", false, &Default::default()).is_err());
     }
 
     #[test]

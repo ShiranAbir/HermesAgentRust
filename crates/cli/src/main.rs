@@ -141,6 +141,12 @@ enum CronAction {
 enum SkillsAction {
     /// List installed skills from the selected profile's skills directory.
     List {
+        /// Restrict to installed source types; only profile-local skills are loaded by this port.
+        #[arg(long, default_value = "all", value_parser = ["all", "hub", "builtin", "local"])]
+        source: String,
+        /// Hide skills disabled in the selected profile's config.yaml.
+        #[arg(long)]
+        enabled_only: bool,
         /// Print stable JSON metadata for scripting.
         #[arg(long)]
         json: bool,
@@ -516,9 +522,13 @@ async fn main() -> Result<()> {
             }
         },
         Action::Skills { action } => match action {
-            SkillsAction::List { json } => {
+            SkillsAction::List {
+                source,
+                enabled_only,
+                json,
+            } => {
                 let root = profiles.select(cli.profile.as_deref())?;
-                skills_list::list(&root, json)?;
+                skills_list::list(&root, &source, enabled_only, json)?;
             }
         },
     }
