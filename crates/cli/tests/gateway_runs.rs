@@ -583,3 +583,159 @@ async fn stopping_a_run_cancels_it_and_a_settled_run_reports_its_record() {
     assert_eq!(body["error"]["code"], "approval_not_active");
     gateway.provider.await.unwrap();
 }
+
+async fn settled(base: &str, run_id: &str) -> Value {
+    for _ in 0..100 {
+        let (_, record) = status(base, run_id).await;
+        if ["completed", "failed", "cancelled"].contains(&record["status"].as_str().unwrap()) {
+            return record;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("run {run_id} never settled");
+}
+
+#[tokio::test]
+async fn the_concurrent_run_cap_answers_429_until_a_slot_frees() {
+    let gateway = gateway_with(
+        vec![write_call("call_1", "out.txt"), stream_text("Later")],
+        "gateway:\n  api_server:\n    max_concurrent_runs: 1\n",
+    )
+    .await;
+    let base = &gateway.base;
+    let keyed = || {
+        auth(client().post(format!("{base}/v1/runs")))
+            .header("Idempotency-Key", "slot")
+            .json(&json!({"input": "Write it"}))
+    };
+    let first: Value = keyed().send().await.unwrap().json().await.unwrap();
+    let run_id = first["run_id"].as_str().unwrap().to_owned();
+    let mut response = events(base, &run_id).await;
+    let mut seen = String::new();
+    read_until(&mut response, &mut seen, PROMPT_COMPLETE).await;
+
+    let refused = create(base, &json!({"input": "Another"})).await;
+    assert_eq!(refused.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(refused.headers()["retry-after"], "1");
+    let body: Value = refused.json().await.unwrap();
+    assert_eq!(
+        body,
+        json!({"error": {
+            "message": "Too many concurrent runs (max 1)",
+            "type": "rate_limit_error",
+            "param": null,
+            "code": "rate_limit_exceeded",
+        }})
+    );
+    // A lost-acceptance replay still resolves while the cap is full.
+    let replay = keyed().send().await.unwrap();
+    assert_eq!(replay.status(), reqwest::StatusCode::ACCEPTED);
+    assert_eq!(replay.headers()["idempotency-replayed"], "true");
+
+    let (code, _) = post(base, &format!("/v1/runs/{run_id}/stop"), json!({})).await;
+    assert_eq!(code, reqwest::StatusCode::OK);
+    assert_eq!(settled(base, &run_id).await["status"], "cancelled");
+    let next = start(base, &json!({"input": "Now"})).await;
+    assert_eq!(settled(base, &next).await["status"], "completed");
+    gateway.provider.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_zero_cap_disables_the_limit() {
+    let gateway = gateway_with(
+        vec![stream_text("A"), stream_text("B")],
+        "gateway:\n  api_server:\n    max_concurrent_runs: 0\n",
+    )
+    .await;
+    let base = &gateway.base;
+    for _ in 0..2 {
+        let run_id = start(base, &json!({"input": "Go"})).await;
+        assert_eq!(settled(base, &run_id).await["status"], "completed");
+    }
+    gateway.provider.await.unwrap();
+}
+
+#[tokio::test]
+async fn tool_completed_carries_a_result_preview_and_the_error_flag() {
+    let gateway = gateway_with(
+        vec![
+            stream_tool_call("call_1", "read_file", &json!({"path": "missing.txt"})),
+            stream_text("Done"),
+        ],
+        "",
+    )
+    .await;
+    let base = &gateway.base;
+    let run_id = start(base, &json!({"input": "Read it"})).await;
+    let mut response = events(base, &run_id).await;
+    let mut seen = String::new();
+    read_to_end(&mut response, &mut seen).await;
+    let all = payloads(&seen);
+    let completed = all
+        .iter()
+        .find(|event| event["event"] == "tool.completed")
+        .unwrap_or_else(|| panic!("{seen}"));
+    assert_eq!(completed["error"], true, "{completed}");
+    let preview = completed["preview"].as_str().unwrap();
+    assert!(!preview.is_empty());
+    assert!(preview.chars().count() <= 500);
+    gateway.provider.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_completed_run_reports_its_served_runtime() {
+    let gateway = gateway_with(vec![stream_text("Hi"), stream_text("Hi")], "").await;
+    let base = &gateway.base;
+    let run_id = start(base, &json!({"input": "Go"})).await;
+    let record = settled(base, &run_id).await;
+    assert_eq!(
+        record["runtime"],
+        json!({"provider": "", "model": "profile-model", "route_source": "global"})
+    );
+    let run_id = start(base, &json!({"input": "Go", "model": "asked"})).await;
+    let record = settled(base, &run_id).await;
+    assert_eq!(record["runtime"]["route_source"], "raw_request");
+    assert_eq!(
+        record["runtime"]["requested"],
+        json!({"provider": "", "model": "asked"})
+    );
+    gateway.provider.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_budget_stop_names_its_exit_reason_and_a_prepare_failure_its_cause() {
+    let gateway = gateway_with(
+        vec![stream_tool_call(
+            "call_1",
+            "read_file",
+            &json!({"path": "missing.txt"}),
+        )],
+        "agent:\n  max_turns: 1\n",
+    )
+    .await;
+    let base = &gateway.base;
+    let run_id = start(base, &json!({"input": "Read it"})).await;
+    let record = settled(base, &run_id).await;
+    assert_eq!(record["status"], "failed");
+    assert_eq!(record["completed"], false);
+    assert_eq!(
+        record["turn_exit_reason"], "max_iterations_reached(1/1)",
+        "{record}"
+    );
+    assert!(record.get("error").is_none(), "{record}");
+    gateway.provider.await.unwrap();
+
+    // Without a model endpoint the turn cannot even be prepared.
+    let gateway = gateway_with(vec![], "").await;
+    std::fs::write(
+        gateway._state.path().join("profiles/coder/config.yaml"),
+        "model:\n  default: profile-model\n",
+    )
+    .unwrap();
+    let run_id = start(&gateway.base, &json!({"input": "Go"})).await;
+    let record = settled(&gateway.base, &run_id).await;
+    assert_eq!(record["status"], "failed");
+    let error = record["error"].as_str().unwrap();
+    assert!(error.contains("model.base_url is required"), "{error}");
+    assert!(record.get("turn_exit_reason").is_none());
+}

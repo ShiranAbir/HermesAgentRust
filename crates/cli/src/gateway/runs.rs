@@ -4,7 +4,8 @@
 //! turn and answers 202 at once, `GET /v1/runs/{id}` polls a `hermes.run` record, and
 //! `GET /v1/runs/{id}/events` replays and follows a sequenced SSE stream. Approvals
 //! reuse the transport in `approval.rs`. Runs live in memory for this process only;
-//! the durable store, steer, clarify and `resolve-unknown` are not ported.
+//! the durable store, steer, clarify and `resolve-unknown` are not ported. Admission is
+//! capped by `gateway.api_server.max_concurrent_runs`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
@@ -33,6 +34,7 @@ use super::{
     echo_session_key, merge_usage, prepare_gateway_turn, session_key_header, tool_progress,
     validate_session_id,
 };
+use crate::redact::{KeyLine, PRIVATE_KEY_MARKER, PrivateKeyBlocks};
 
 /// Upstream `_RunStream.BACKLOG_LIMIT`.
 const BACKLOG_LIMIT: usize = 1000;
@@ -43,6 +45,8 @@ const KEEPALIVE: Duration = Duration::from_secs(30);
 /// How long an `Idempotency-Key` keeps naming its run.
 const IDEMPOTENCY_TTL: Duration = Duration::from_secs(3600);
 const TERMINAL: [&str; 4] = ["completed", "failed", "cancelled", "interrupted"];
+/// Upstream `_TOOL_COMPLETED_PREVIEW_MAX_CHARS`.
+const TOOL_PREVIEW_MAX_CHARS: usize = 500;
 
 fn now() -> f64 {
     SystemTime::now()
@@ -79,6 +83,13 @@ struct Run {
 }
 
 impl Run {
+    fn finished(&self) -> bool {
+        self.status
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|status| TERMINAL.contains(&status))
+    }
+
     fn settled(&self) -> bool {
         self.status
             .get("status")
@@ -128,6 +139,8 @@ enum Admission {
     Created(CancellationToken),
     Replay(String, Value),
     Conflict,
+    /// The concurrent-run cap is reached; carries the cap.
+    Limited(usize),
 }
 
 /// One frame of a run's event stream after a cursor.
@@ -141,12 +154,26 @@ enum Next {
     Closed,
 }
 
-#[derive(Default)]
 pub(super) struct RunRegistry {
     inner: Mutex<Inner>,
+    /// `gateway.api_server.max_concurrent_runs`; `0` disables the cap.
+    limit: usize,
+}
+
+impl Default for RunRegistry {
+    fn default() -> Self {
+        Self::with_limit(hermes_config::gateway::DEFAULT_MAX_CONCURRENT_RUNS)
+    }
 }
 
 impl RunRegistry {
+    pub(super) fn with_limit(limit: usize) -> Self {
+        Self {
+            inner: Mutex::default(),
+            limit,
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -177,6 +204,9 @@ impl RunRegistry {
                     );
                 }
             }
+            if self.at_limit(&inner) {
+                return Admission::Limited(self.limit);
+            }
             inner.idempotency.insert(
                 scoped,
                 IdempotentRun {
@@ -185,6 +215,9 @@ impl RunRegistry {
                     stored_at: Instant::now(),
                 },
             );
+        }
+        if key.is_none() && self.at_limit(&inner) {
+            return Admission::Limited(self.limit);
         }
         let created = now();
         let status = fields([
@@ -225,6 +258,12 @@ impl RunRegistry {
             .idempotency
             .retain(|_, entry| live.contains(&entry.run_id));
         Admission::Created(cancel)
+    }
+
+    /// Upstream counts `queued`, `running`, `waiting_for_approval` and `stopping` runs as
+    /// live work: a stopping run still holds its slot until the turn notices.
+    fn at_limit(&self, inner: &Inner) -> bool {
+        self.limit > 0 && inner.runs.values().filter(|run| !run.finished()).count() >= self.limit
     }
 
     /// Back to `running` unless the run is stopping or settled.
@@ -694,10 +733,10 @@ pub(super) async fn create(
             .expect("generated run IDs are valid session IDs"),
         Some(_) => return openai_error(StatusCode::BAD_REQUEST, "Invalid session ID", None),
     };
-    let model = body
-        .get("model")
-        .and_then(Value::as_str)
-        .map_or_else(|| state.model_name.to_string(), str::to_owned);
+    let requested_model = body.get("model").and_then(Value::as_str).map(str::to_owned);
+    let model = requested_model
+        .clone()
+        .unwrap_or_else(|| state.model_name.to_string());
     let key = (!idempotency_key.is_empty()).then(|| {
         (
             idempotency_key.as_str(),
@@ -719,6 +758,7 @@ pub(super) async fn create(
                 Some("idempotency_key_conflict"),
             );
         }
+        Admission::Limited(limit) => return limited(limit),
         Admission::Replay(original, status) => {
             let current = status["status"].as_str().unwrap_or("queued");
             return accepted(&original, current, session_key, true);
@@ -737,8 +777,27 @@ pub(super) async fn create(
         RequestedSession::Named(session_id),
         turn,
         cancel,
+        requested_model,
     ));
     accepted(&run_id, "started", session_key, false)
+}
+
+/// Upstream `_concurrency_limited_response`: 429 with `Retry-After: 1`.
+fn limited(limit: usize) -> Response {
+    let mut response = (
+        StatusCode::TOO_MANY_REQUESTS,
+        Json(json!({"error": {
+            "message": format!("Too many concurrent runs (max {limit})"),
+            "type": "rate_limit_error",
+            "param": null,
+            "code": "rate_limit_exceeded",
+        }})),
+    )
+        .into_response();
+    response
+        .headers_mut()
+        .insert("Retry-After", HeaderValue::from_static("1"));
+    response
 }
 
 fn uuid_hex() -> String {
@@ -776,6 +835,7 @@ async fn execute(
     session: RequestedSession,
     turn: ChatTurn,
     cancel: CancellationToken,
+    requested_model: Option<String>,
 ) {
     let runs = Arc::clone(&state.runs);
     let _approvals = RunGuard {
@@ -796,12 +856,15 @@ async fn execute(
     let mut prepared =
         match prepare_gateway_turn(&state.profile_root, session, Some(setup), &turn).await {
             Ok(prepared) => prepared,
-            Err(_) => {
-                fail(&runs, &run_id);
+            Err(error) => {
+                prepare_failed(&runs, &run_id, &error);
                 return;
             }
         };
     let calls = Arc::clone(&prepared.tools.calls);
+    let results = Arc::clone(&prepared.tools.results);
+    let served_model = prepared.model_name.clone();
+    let model_calls = prepared.max_model_calls;
     let (sender, mut receiver) = mpsc::channel(16);
     let task_cancel = cancel.clone();
     let content = turn.user_message;
@@ -869,6 +932,17 @@ async fn execute(
                     continue;
                 };
                 let name = call(&id).map(|call| call.name).unwrap_or_default();
+                let result = results
+                    .lock()
+                    .ok()
+                    .and_then(|mut results| results.remove(&id));
+                let failed = result
+                    .as_deref()
+                    .is_some_and(|result| is_failure(&name, result));
+                let preview = result
+                    .as_deref()
+                    .map(tool_result_preview)
+                    .unwrap_or_default();
                 let duration = (began.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
                 runs.emit(
                     &run_id,
@@ -878,8 +952,9 @@ async fn execute(
                         fields([
                             ("tool", json!(name)),
                             ("duration", json!(duration)),
-                            ("error", json!(false)),
+                            ("error", json!(failed)),
                             ("tool_call_id", json!(id)),
+                            ("preview", json!(preview)),
                         ]),
                     ),
                 );
@@ -892,20 +967,164 @@ async fn execute(
             let mut done = terminal_fields("completed");
             done.insert("output".to_owned(), json!(committed.response));
             done.insert("usage".to_owned(), usage_payload(usage));
+            done.insert(
+                "runtime".to_owned(),
+                runtime_metadata(&served_model, requested_model.as_deref()),
+            );
             runs.finish(&run_id, "completed", done);
         }
         Ok(Err(TurnError::Cancelled)) => {
             runs.finish(&run_id, "cancelled", terminal_fields("cancelled"));
         }
-        _ => fail(&runs, &run_id),
+        // Upstream's non-finished results carry `turn_exit_reason` and no `error`.
+        Ok(Err(TurnError::Budget)) => {
+            let mut failed = terminal_fields("failed");
+            failed.insert(
+                "turn_exit_reason".to_owned(),
+                json!(format!(
+                    "max_iterations_reached({model_calls}/{model_calls})"
+                )),
+            );
+            runs.finish(&run_id, "failed", failed);
+        }
+        Ok(Err(TurnError::Empty)) => {
+            let mut failed = terminal_fields("failed");
+            failed.insert(
+                "turn_exit_reason".to_owned(),
+                json!("empty_response_exhausted"),
+            );
+            runs.finish(&run_id, "failed", failed);
+        }
+        _ => fail(&runs, &run_id, "The configured model request failed"),
     }
 }
 
-fn fail(runs: &RunRegistry, run_id: &str) {
+/// Upstream `_sanitize_runtime_metadata`; the provider is not known to this port.
+fn runtime_metadata(served: &str, requested: Option<&str>) -> Value {
+    let mut runtime = fields([
+        ("provider", json!("")),
+        ("model", json!(served)),
+        (
+            "route_source",
+            json!(if requested.is_some() {
+                "raw_request"
+            } else {
+                "global"
+            }),
+        ),
+    ]);
+    if let Some(model) = requested {
+        runtime.insert(
+            "requested".to_owned(),
+            json!({"provider": "", "model": model}),
+        );
+    }
+    Value::Object(runtime)
+}
+
+/// Redact a block of text line by line, covering whole private-key blocks.
+fn redact_text(text: &str) -> String {
+    let mut blocks = PrivateKeyBlocks::default();
+    let mut lines = Vec::new();
+    for line in text.split('\n') {
+        match blocks.observe(line) {
+            KeyLine::Ordinary => lines.push(crate::redact::file_line(line).into_owned()),
+            KeyLine::Beginning => lines.push(PRIVATE_KEY_MARKER.to_owned()),
+            KeyLine::Covered => {}
+        }
+    }
+    lines.join("\n")
+}
+
+/// Upstream `_tool_completed_preview`: redacted first, then cut so a secret's prefix
+/// never survives truncation.
+fn tool_result_preview(result: &str) -> String {
+    let redacted = redact_text(result);
+    if redacted.chars().count() <= TOOL_PREVIEW_MAX_CHARS {
+        return redacted;
+    }
+    let mut preview: String = redacted.chars().take(TOOL_PREVIEW_MAX_CHARS - 3).collect();
+    preview.push_str("...");
+    preview
+}
+
+fn truthy(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::Number(number)) => number.as_f64() != Some(0.0),
+        Some(Value::String(text)) => !text.is_empty(),
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(Value::Object(map)) => !map.is_empty(),
+    }
+}
+
+/// The JSON-shape part of upstream `_detect_tool_failure`.
+fn is_failure(tool: &str, result: &str) -> bool {
+    let Ok(Value::Object(data)) = serde_json::from_str::<Value>(result) else {
+        return false;
+    };
+    if truthy(data.get("user_summary")) {
+        return true;
+    }
+    if tool == "terminal" {
+        return data
+            .get("exit_code")
+            .is_some_and(|code| !code.is_null() && code.as_f64() != Some(0.0));
+    }
+    let failed = data.get("success") == Some(&Value::Bool(false));
+    let error = if truthy(data.get("error")) {
+        data.get("error")
+    } else {
+        data.get("message")
+    };
+    truthy(error) && (failed || data.contains_key("error"))
+}
+
+fn prepare_failed(runs: &RunRegistry, run_id: &str, error: &anyhow::Error) {
+    fail(runs, run_id, &redact_text(&format!("{error:#}")));
+}
+
+fn fail(runs: &RunRegistry, run_id: &str, message: &str) {
     let mut failed = terminal_fields("failed");
-    failed.insert(
-        "error".to_owned(),
-        json!("The configured model request failed"),
-    );
+    failed.insert("error".to_owned(), json!(message));
     runs.finish(run_id, "failed", failed);
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{is_failure, tool_result_preview};
+
+    #[test]
+    fn failure_follows_the_top_level_json_shape() {
+        assert!(is_failure("read_file", r#"{"error": "No such file"}"#));
+        assert!(is_failure("x", r#"{"success": false, "message": "nope"}"#));
+        assert!(is_failure("x", r#"{"user_summary": "Denied"}"#));
+        assert!(is_failure("terminal", r#"{"exit_code": 2}"#));
+        assert!(!is_failure(
+            "terminal",
+            r#"{"exit_code": 0, "error": null}"#
+        ));
+        assert!(!is_failure("x", r#"{"success": false}"#));
+        assert!(!is_failure("x", r#"{"result": {"error": "nested"}}"#));
+        assert!(!is_failure("x", "plain text"));
+        assert!(!is_failure("x", r#"{"error": ""}"#));
+    }
+
+    #[test]
+    fn previews_are_redacted_then_bounded() {
+        let long = "a".repeat(600);
+        let preview = tool_result_preview(&long);
+        assert_eq!(preview.chars().count(), 500);
+        assert!(preview.ends_with("..."));
+        assert_eq!(tool_result_preview("short"), "short");
+        let masked = tool_result_preview(
+            &json!({"auth": "Authorization: Bearer sk-secretsecretsecretsecret1234"}).to_string(),
+        );
+        assert!(!masked.contains("secretsecretsecret"), "{masked}");
+        let key = "-----BEGIN PRIVATE KEY-----\nMIIabc\n-----END PRIVATE KEY-----";
+        assert!(!tool_result_preview(key).contains("MIIabc"));
+    }
 }

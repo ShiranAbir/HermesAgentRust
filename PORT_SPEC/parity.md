@@ -923,16 +923,35 @@ bracketed by `: open` and `: stream closed` comments. Resume with
 gets `replay.truncated`. Stop returns `{"run_id", "status": "stopping"}` and
 cancels the turn (including a pending approval), or the settled record.
 
+Admission is capped by `gateway.api_server.max_concurrent_runs` (default 10,
+`0` disables, negatives read as `0`, unreadable config keeps the default). A
+new run past the cap is 429 with `Retry-After: 1` and `{"error": {"message":
+"Too many concurrent runs (max N)", "type": "rate_limit_error", "param": null,
+"code": "rate_limit_exceeded"}}`; an idempotent replay or conflict resolves
+first, as upstream. `queued`, `running`, `waiting_for_approval` and `stopping`
+runs hold a slot. `tool.completed` carries `error` from the JSON shape of the
+result (`user_summary`, terminal `exit_code`, `error`/`message` with
+`success: false`) and a `preview` of the result, secret-redacted line by line
+before it is cut to 500 characters with a trailing `...`. A prepare failure
+reports its redacted error chain; a model failure keeps the generic `The
+configured model request failed`; a spent model-call budget or an empty
+response fails with `turn_exit_reason` (`max_iterations_reached(N/N)`,
+`empty_response_exhausted`) and no `error`, as upstream's non-finished results.
+A completed run carries `runtime` (`provider`, `model`, `route_source`, and
+`requested` when the body named a model).
+
 Open gaps: runs are in memory for this process only (no durable idempotency
-store, no `interrupted` restart recovery, no `max_concurrent_runs` 429);
-`/steer`, `/clarify`, `/resolve-unknown`, `resolve_all`, room grants,
-`previous_response_id` chains, model routing and request model overrides,
-`runtime` and `turn_exit_reason` fields, `message.interim`,
-`reasoning.available` and subagent events, `tool.completed` previews and
-tool error flags (always `false`), multimodal `input` parts, and the
-Responses and session-chat approval surfaces. `conversation_history` roles
-other than `user` and `assistant` are dropped. Prepare failures and model errors
-report the generic `The configured model request failed`.
+store, no `interrupted` restart recovery); the cap counts runs only, not chat
+and responses turns that upstream counts as agent work; `/steer`, `/clarify`,
+`/resolve-unknown`, `resolve_all`, room grants, `previous_response_id` chains,
+model routing and request model overrides (a body `model` is echoed, not used),
+the runtime `provider` (always empty) and `model_routes` sources,
+`turn_exit_reason` values other than the two above, `message.interim`,
+`reasoning.available` and subagent events, the `tool.completed` failure
+detection for non-JSON failure markers and the redactor's non-line patterns,
+multimodal `input` parts, and the Responses and session-chat approval
+surfaces. `conversation_history` roles other than `user` and `assistant` are
+dropped. Serialized JSON keys are alphabetical, not upstream's insertion order.
 
 `crates/cli/tests/gateway_tools.rs` covers a tool call followed by text in
 Chat Completions, Anthropic Messages and Responses (buffered), a streamed
@@ -940,7 +959,8 @@ Chat Completions turn, approval settings, streamed prompts answered once,
 for the session, always, denied and timed out, answer authentication, validation
 and request binding, the budget and toolset selection.
 `crates/cli/tests/gateway_runs.rs` covers run create, status, event replay and
-resume, approval park and resume, stop, idempotency and validation.
+resume, approval park and resume, stop, idempotency, validation, the
+concurrency cap, tool result previews and error flags, runtime, and exit reasons.
 `tests/compare_gateway_chat.py` also stages a pending approval in the pinned
 `_handle_run_approval` and compares status and body of twelve answers
 (unknown run, bad JSON, bad choice, bad or other request ID, alias, ended run)
