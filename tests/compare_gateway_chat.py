@@ -25,6 +25,8 @@ ANSWER = "Hello from provider"
 STREAM_PROMPT = "Stream me"
 STREAM_MODEL = "streamed-client-label"
 SOUL = "Persona: answer clearly and briefly."
+# Earlier comparisons check text-only turns, so the Rust profile disables the default tools.
+NO_TOOLS = "platform_toolsets:\n  api_server: []\n"
 REFERENCE = r"""
 import asyncio
 import json
@@ -385,7 +387,8 @@ def rust_gateway(binary, root, provider):
     profile = state / "profiles" / PROFILE
     profile.mkdir(parents=True)
     (profile / "config.yaml").write_text(
-        f"model:\n  default: {MODEL}\n  base_url: http://127.0.0.1:{provider.server_port}/v1/\n",
+        f"model:\n  default: {MODEL}\n  base_url: http://127.0.0.1:{provider.server_port}/v1/\n"
+        + NO_TOOLS,
         encoding="utf-8",
     )
     (profile / "SOUL.md").write_text(SOUL, encoding="utf-8")
@@ -424,7 +427,7 @@ def rust_native_stream(binary, root, provider, mode, credential_name, credential
     profile.mkdir(parents=True)
     (profile / "config.yaml").write_text(
         f"model:\n  default: {MODEL}\n  api_mode: {mode}\n"
-        f"  base_url: http://127.0.0.1:{provider.server_port}/v1/\n",
+        f"  base_url: http://127.0.0.1:{provider.server_port}/v1/\n" + NO_TOOLS,
         encoding="utf-8",
     )
     (profile / "SOUL.md").write_bytes(b"\xff")
@@ -602,7 +605,8 @@ def rust_multi_message(binary, root, provider, cases):
     profile = state / "profiles" / PROFILE
     profile.mkdir(parents=True)
     (profile / "config.yaml").write_text(
-        f"model:\n  default: {MODEL}\n  base_url: http://127.0.0.1:{provider.server_port}/v1/\n",
+        f"model:\n  default: {MODEL}\n  base_url: http://127.0.0.1:{provider.server_port}/v1/\n"
+        + NO_TOOLS,
         encoding="utf-8",
     )
     (profile / "SOUL.md").write_text(SOUL, encoding="utf-8")
@@ -721,7 +725,8 @@ def compare_derived_ids(upstream, binary, root):
     profile = state / "profiles" / PROFILE
     profile.mkdir(parents=True)
     (profile / "config.yaml").write_text(
-        f"model:\n  default: {MODEL}\n  base_url: http://127.0.0.1:{provider.server_port}/v1/\n",
+        f"model:\n  default: {MODEL}\n  base_url: http://127.0.0.1:{provider.server_port}/v1/\n"
+        + NO_TOOLS,
         encoding="utf-8",
     )
     env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT") if key in os.environ}
@@ -746,6 +751,199 @@ def compare_derived_ids(upstream, binary, root):
         thread.join(timeout=2)
 
 
+TOOL_CALLS = [
+    {"id": "call_1", "name": "read_file", "args": {"path": "dir/note.txt"}},
+    {"id": "call_2", "name": "read_file", "args": {"path": "dir/note.txt", "offset": 2, "limit": 3}},
+    {"id": "call_3", "name": "read_file", "args": {"path": "missing\\file.txt", "offset": 4}},
+    {"id": "call_4", "name": "search_files", "args": {"pattern": "needle  now"}},
+    {"id": "call_5", "name": "todo_list", "args": {}},
+    {"id": "call_6", "name": "todo_list", "args": {"todos": [{"id": "a", "content": "x",
+                                                                 "status": "pending"}]}},
+    {"id": "call_7", "name": "todo_list", "args": {"todos": [], "merge": True}},
+]
+# Tools the gateway blocks without approval emit no Rust progress, so only the label is checked.
+LABEL_ONLY_CALLS = [
+    {"id": "call_8", "name": "write_file", "args": {"path": "n.txt", "content": "x"}},
+    {"id": "call_9", "name": "patch", "args": {"path": "p.txt", "old_string": "a", "new_string": "b"}},
+]
+
+TOOLS_REFERENCE = r"""
+import asyncio
+import json
+import sys
+from types import MethodType
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+from gateway.config import PlatformConfig
+from gateway.platforms.api_server import APIServerAdapter
+import tools.file_tools, tools.todo_tool  # register the tool emoji like a live gateway
+
+key, calls = json.loads(sys.argv[1])
+adapter = APIServerAdapter(PlatformConfig(enabled=True, extra={"key": key}))
+
+async def implicit(self, request, session_id):
+    return session_id, None
+
+def select_route(self, body, **kwargs):
+    return None, {}, None
+
+async def no_session_store(self):
+    return None
+
+def synthetic_stream(self, stream_q, on_done=None, **kwargs):
+    async def produce():
+        start, done = kwargs["tool_start_callback"], kwargs["tool_complete_callback"]
+        for call in calls:
+            start(call["id"], call["name"], call["args"])
+            done(call["id"], call["name"], call["args"], "{}")
+        # A completion without a start and an underscore tool never reach the wire.
+        done("orphan", "read_file", {}, "{}")
+        start("hidden", "_internal", {"path": "x"})
+        done("hidden", "_internal", {"path": "x"}, "{}")
+        await asyncio.sleep(0.2)
+        stream_q.put_nowait("Done")
+        return ({"final_response": "Done", "completed": True, "session_id": kwargs["session_id"]},
+                {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2})
+    task = asyncio.create_task(produce())
+    def finished(future):
+        if on_done is not None:
+            on_done(future)
+        stream_q.put_nowait(None)
+    task.add_done_callback(finished)
+    return task, [None]
+
+adapter._implicit_chat_session = MethodType(implicit, adapter)
+adapter._select_request_route = MethodType(select_route, adapter)
+adapter._ensure_store_async = MethodType(no_session_store, adapter)
+adapter._spawn_stream_agent = MethodType(synthetic_stream, adapter)
+app = web.Application()
+app.router.add_post("/v1/chat/completions", adapter._handle_chat_completions)
+
+async def main():
+    async with TestClient(TestServer(app)) as client:
+        response = await client.post("/v1/chat/completions",
+            json={"stream": True, "messages": [{"role": "user", "content": "Use tools"}]},
+            headers={"Authorization": f"Bearer {key}"})
+        print(json.dumps(await response.text()))
+
+asyncio.run(main())
+"""
+
+
+class ToolProviderHandler(BaseHTTPRequestHandler):
+    requests = []
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        body = json.loads(self.rfile.read(length))
+        self.requests.append(body)
+        if len(self.requests) == 1:
+            frames = [{"choices": [{"index": 0, "finish_reason": None, "delta": {
+                "tool_calls": [{"index": index, "id": call["id"], "type": "function",
+                                "function": {"name": call["name"],
+                                             "arguments": json.dumps(call["args"])}}]}}]}
+                      for index, call in enumerate(TOOL_CALLS)]
+            frames.append({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]})
+        else:
+            frames = [{"choices": [{"index": 0, "delta": {"content": "Done"}, "finish_reason": None}]},
+                      {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}]
+        payload = ("".join(f"data: {json.dumps(frame)}\n\n" for frame in frames)
+                   + "data: [DONE]\n\n").encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, *_args):
+        pass
+
+
+def progress_events(text):
+    events = []
+    for block in text.split("\n\n"):
+        lines = block.splitlines()
+        if lines[:1] == ["event: hermes.tool.progress"]:
+            events.append(json.loads(lines[1].removeprefix("data: ")))
+    return events
+
+
+def content_and_finish(text):
+    chunks = [json.loads(line[6:]) for line in text.splitlines()
+              if line.startswith("data: ") and line != "data: [DONE]"]
+    return [(c["choices"][0]["delta"].get("content"), c["choices"][0]["finish_reason"])
+            for c in chunks if "choices" in c][-2:]
+
+
+def compare_tool_progress(upstream, binary, root):
+    """Stream a turn whose provider requests seven tool calls through the Rust gateway."""
+    expected_text = json.loads(subprocess.check_output(
+        [sys.executable, "-c", TOOLS_REFERENCE, json.dumps([KEY, TOOL_CALLS + LABEL_ONLY_CALLS])],
+        cwd=upstream, env=reference_env(root), text=True, timeout=60,
+    ))
+    expected = progress_events(expected_text)
+    check_equal("pinned stream carries start and completion events only for started tools",
+                len(expected), 2 * (len(TOOL_CALLS) + len(LABEL_ONLY_CALLS)))
+    check_equal("pinned write_file and patch labels are their paths",
+                [event["label"] for event in expected if event["status"] == "running"][-2:],
+                ["n.txt", "p.txt"])
+    expected = [event for event in expected
+                if event["toolCallId"] in {call["id"] for call in TOOL_CALLS}]
+
+    ToolProviderHandler.requests.clear()
+    provider = ThreadingHTTPServer(("127.0.0.1", 0), ToolProviderHandler)
+    thread = Thread(target=provider.serve_forever, daemon=True)
+    thread.start()
+    state = root / "rust-tools"
+    profile = state / "profiles" / PROFILE
+    profile.mkdir(parents=True)
+    workspace = root / "workspace"
+    (workspace / "dir").mkdir(parents=True)
+    (workspace / "dir" / "note.txt").write_text("one\ntwo\nneedle now\nfour\n", encoding="utf-8")
+    (profile / "config.yaml").write_text(
+        f"model:\n  default: {MODEL}\n  base_url: http://127.0.0.1:{provider.server_port}/v1/\n",
+        encoding="utf-8",
+    )
+    env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT") if key in os.environ}
+    env.update(API_SERVER_HOST="127.0.0.1", API_SERVER_PORT="0", API_SERVER_KEY=KEY,
+               HERMES_CHAT_COMPLETIONS_API_KEY="synthetic-provider-key")
+    process = subprocess.Popen(
+        [str(binary), "--state-dir", str(state), "--profile", PROFILE, "gateway"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, cwd=workspace,
+    )
+    try:
+        line = process.stdout.readline()
+        if not line:
+            raise AssertionError(f"Rust gateway failed to bind: {process.stderr.read()}")
+        base = line.strip().removeprefix("Gateway API listening at ")
+        payload = json.dumps({"stream": True,
+                              "messages": [{"role": "user", "content": "Use tools"}]}).encode()
+        with urlopen(Request(base + "/v1/chat/completions", data=payload, headers={
+                "Content-Type": "application/json", "Authorization": f"Bearer {KEY}"}),
+                timeout=20) as response:
+            actual_text = response.read().decode()
+        check_equal("tool progress events match the pinned stream",
+                    progress_events(actual_text), expected)
+        check_equal("stream ends with the final text and a stop chunk",
+                    content_and_finish(actual_text), content_and_finish(expected_text))
+        check_equal("the provider is called once per model round", len(ToolProviderHandler.requests), 2)
+        results = [m for m in ToolProviderHandler.requests[1]["messages"] if m["role"] == "tool"]
+        check_equal("tool results are replayed with their call IDs",
+                    [m["tool_call_id"] for m in results], [c["id"] for c in TOOL_CALLS])
+        check_equal("workspace file content reaches the model",
+                    "needle now" in results[0]["content"], True)
+        process.send_signal(signal.SIGINT)
+        if process.wait(timeout=5) != 0:
+            raise AssertionError("Rust gateway did not shut down cleanly")
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        provider.shutdown()
+        provider.server_close()
+        thread.join(timeout=2)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--upstream", required=True, type=Path)
@@ -764,6 +962,9 @@ def main():
         derive_root = Path(directory) / "derive"
         derive_root.mkdir()
         compare_derived_ids(upstream, binary, derive_root)
+        tools_root = Path(directory) / "tools"
+        tools_root.mkdir()
+        compare_tool_progress(upstream, binary, tools_root)
     print("Buffered and native provider SSE agree with the pinned Python chat writer.")
 
 

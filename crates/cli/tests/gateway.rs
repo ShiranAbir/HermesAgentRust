@@ -300,7 +300,23 @@ async fn gateway_chat_completions_uses_profile_provider_and_commits_session() {
             assert_eq!(request["model"], "profile-model");
             assert_eq!(request["messages"], expected);
             assert_eq!(request["stream"], streaming);
-            assert!(request.get("tools").is_none());
+            let mut tool_names: Vec<&str> = request["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tool| tool["function"]["name"].as_str().unwrap())
+                .collect();
+            tool_names.sort_unstable();
+            assert_eq!(
+                tool_names,
+                [
+                    "patch",
+                    "read_file",
+                    "search_files",
+                    "todo_list",
+                    "write_file"
+                ]
+            );
             let body = if streaming && fail_stream {
                 format!(
                     "data: {}\n\ndata: not-json\n\n",
