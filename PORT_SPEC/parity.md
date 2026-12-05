@@ -686,6 +686,24 @@ Prompt totals include cached input. The pinned gateway comparison checks nonzero
 usage in both envelopes and compares all three native provider modes.
 Structured status events remain open.
 
+## Fresh gateway request history
+
+A gateway chat request without `X-Hermes-Session-Id` opens a new session and
+saves the user message before the provider call, as pinned Python does. A
+success appends the assistant reply, giving [user, assistant] with the plain
+text `APIServerAdapter._build_response_conversation_history` stores for an
+empty prior history. A provider error or a truncated or invalid stream
+(Chat Completions, Anthropic Messages, Responses) keeps the user message and
+stores no partial reply, matching Python's unanswered-tail behavior. No Rust
+change was needed: the earlier implementation already matched. Native tests
+cover buffered and all three streamed modes, failure then success, and the
+pinned comparison checks persisted roles and content.
+
+Remaining difference: Python derives the session ID from the conversation
+fingerprint, so a retry resumes the same session; Rust generates a random ID
+per fresh request (implicit session IDs remain open), so a retry opens a new
+session and the failed one stays as an unanswered orphan.
+
 ## Imported session lineage
 
 Single and batch Python snapshot imports store parent session IDs and start

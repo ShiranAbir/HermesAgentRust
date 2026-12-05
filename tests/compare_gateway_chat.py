@@ -101,8 +101,13 @@ async def main():
         stream_data = [line[6:] for line in stream_text.splitlines() if line.startswith("data: ")]
         streamed_result = [streamed.status, stream_data,
                            streamed.headers.get("X-Hermes-Session-Id")]
+    history = APIServerAdapter._build_response_conversation_history(
+        [], prompt, {"final_response": "Hello from provider"}, "Hello from provider")
+    stream_history = APIServerAdapter._build_response_conversation_history(
+        [], "Stream me", {"final_response": "Stream answer"}, "Stream answer")
     print(json.dumps({"unauthorized": denied, "authorized": result,
-                      "continued": continued_result, "streamed": streamed_result}))
+                      "continued": continued_result, "streamed": streamed_result,
+                      "history": history, "stream_history": stream_history}))
 
 asyncio.run(main())
 """
@@ -328,6 +333,8 @@ def compare(upstream, binary, root):
             [sys.executable, "-c", REFERENCE, json.dumps([KEY, PROFILE, MODEL, PROMPT])],
             cwd=upstream, env=env, text=True, timeout=30,
         ))
+        expected_history = expected.pop("history")
+        expected_stream_history = expected.pop("stream_history")
         expected = {name: (result[0], result[1]) if name not in {"continued", "streamed"} else
                     (result[0], result[1], result[2]) for name, result in expected.items()}
         actual = rust_gateway(binary, root, provider)
@@ -378,6 +385,9 @@ def compare(upstream, binary, root):
         check_equal("profile SOUL is absent from durable conversation history",
                     [message["role"] for message in history],
                     ["user", "assistant", "user", "assistant", "user", "assistant"])
+        check_equal("fresh buffered request persists the pinned user and reply pair",
+                    [(m["role"], m["content"]) for m in history[:2]],
+                    [(m["role"], m["content"]) for m in expected_history])
     finally:
         provider.shutdown()
         provider.server_close()
@@ -424,6 +434,14 @@ def compare(upstream, binary, root):
             history = [json.loads(payload) for (payload,) in payloads]
             check_equal(f"{mode} profile SOUL is absent from durable conversation history",
                         [message["role"] for message in history], ["user", "assistant"])
+            check_equal(f"{mode} fresh stream persists the pinned user and reply pair",
+                        [(m["role"], m["content"]) for m in history],
+                        [(m["role"], m["content"]) for m in expected_stream_history])
+            with sqlite3.connect(database) as connection:
+                check_equal(f"{mode} fresh stream persists exactly one session",
+                            connection.execute(
+                                "SELECT COUNT(DISTINCT session_id), COUNT(*) FROM messages"
+                            ).fetchone(), (1, 2))
     finally:
         native_provider.shutdown()
         native_provider.server_close()
