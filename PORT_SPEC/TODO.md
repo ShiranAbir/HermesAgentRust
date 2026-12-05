@@ -94,6 +94,7 @@ Track the port against Nous Research Hermes Agent at
   - [x] Import multiple selected Python sessions in one destination transaction.
   - [x] Show profile path, configured model, and file presence without exposing credentials.
   - [x] Preserve session parent IDs and timestamps in atomic imports.
+  - [x] Preserve Python session source labels during atomic imports.
   - [ ] Import multimodal content, sidecar-backed snapshots, and session metadata; migrate profile and configuration state.
 - [ ] **Model providers and routing.** Inventory every bundled provider and
   port authentication, adapters, streaming, mixed text and tools, retry and

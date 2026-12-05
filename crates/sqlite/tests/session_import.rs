@@ -12,7 +12,7 @@ fn create_snapshot(path: &std::path::Path, rows: &[(i64, &str, Option<&str>)]) {
     let connection = Connection::open(path).unwrap();
     connection
         .execute_batch(
-            "CREATE TABLE sessions (id TEXT PRIMARY KEY, started_at REAL NOT NULL, parent_session_id TEXT, ended_at REAL);
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT NOT NULL, started_at REAL NOT NULL, parent_session_id TEXT, ended_at REAL);
              CREATE TABLE messages (
                  id INTEGER PRIMARY KEY,
                  session_id TEXT NOT NULL,
@@ -26,7 +26,7 @@ fn create_snapshot(path: &std::path::Path, rows: &[(i64, &str, Option<&str>)]) {
         .unwrap();
     connection
         .execute(
-            "INSERT INTO sessions(id, started_at) VALUES (?1, 1.0)",
+            "INSERT INTO sessions(id, source, started_at) VALUES (?1, 'cli', 1.0)",
             ["20260103_040506_ab12cd"],
         )
         .unwrap();
@@ -84,7 +84,7 @@ fn add_snapshot_session(path: &std::path::Path, session_id: &str, row_id: i64, c
     let connection = Connection::open(path).unwrap();
     connection
         .execute(
-            "INSERT INTO sessions(id, started_at) VALUES (?1, 2.0)",
+            "INSERT INTO sessions(id, source, started_at) VALUES (?1, 'tui', 2.0)",
             [session_id],
         )
         .unwrap();
@@ -171,14 +171,22 @@ fn single_import_stores_typed_lineage_and_timestamps() {
     assert_eq!(import_python_session(&source, &root, &id).unwrap(), 1);
 
     let connection = Connection::open(root.join("sessions.sqlite3")).unwrap();
-    let metadata: (Option<String>, Option<f64>, Option<f64>) = connection
+    let metadata: (Option<String>, Option<String>, Option<f64>, Option<f64>) = connection
         .query_row(
-            "SELECT parent_session_id, started_at, ended_at FROM session_metadata WHERE session_id = ?1",
+            "SELECT source, parent_session_id, started_at, ended_at FROM session_metadata WHERE session_id = ?1",
             [id.as_str()],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .unwrap();
-    assert_eq!(metadata, (Some(parent.to_string()), Some(1.0), Some(9.5)));
+    assert_eq!(
+        metadata,
+        (
+            Some("cli".to_owned()),
+            Some(parent.to_string()),
+            Some(1.0),
+            Some(9.5)
+        )
+    );
     let message_count: i64 = connection
         .query_row(
             "SELECT COUNT(*) FROM messages WHERE session_id = ?1",
@@ -209,14 +217,14 @@ fn snapshots_without_optional_metadata_columns_import_null_metadata() {
     let root = temp.path().join("rust-profile");
     assert_eq!(import_python_session(&source, &root, &id).unwrap(), 1);
     let connection = Connection::open(root.join("sessions.sqlite3")).unwrap();
-    let metadata: (Option<String>, Option<f64>, Option<f64>) = connection
+    let metadata: (Option<String>, Option<String>, Option<f64>, Option<f64>) = connection
         .query_row(
-            "SELECT parent_session_id, started_at, ended_at FROM session_metadata WHERE session_id = ?1",
+            "SELECT source, parent_session_id, started_at, ended_at FROM session_metadata WHERE session_id = ?1",
             [id.as_str()],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .unwrap();
-    assert_eq!(metadata, (None, None, None));
+    assert_eq!(metadata, (None, None, None, None));
 }
 
 #[test]
@@ -433,27 +441,37 @@ async fn imports_multiple_sessions_atomically_and_keeps_profiles_independent() {
         let imported = import_python_sessions(&source, &root, &ids).unwrap();
         assert_eq!(imported, vec![(ids[0].clone(), 1), (ids[1].clone(), 1)]);
         let connection = Connection::open(root.join("sessions.sqlite3")).unwrap();
-        let first_metadata: (Option<String>, Option<f64>, Option<f64>) = connection
+        let first_metadata: (Option<String>, Option<String>, Option<f64>, Option<f64>) = connection
             .query_row(
-                "SELECT parent_session_id, started_at, ended_at FROM session_metadata WHERE session_id = ?1",
+                "SELECT source, parent_session_id, started_at, ended_at FROM session_metadata WHERE session_id = ?1",
                 [ids[0].as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .unwrap();
-        let second_metadata: (Option<String>, Option<f64>, Option<f64>) = connection
+        let second_metadata: (Option<String>, Option<String>, Option<f64>, Option<f64>) = connection
             .query_row(
-                "SELECT parent_session_id, started_at, ended_at FROM session_metadata WHERE session_id = ?1",
+                "SELECT source, parent_session_id, started_at, ended_at FROM session_metadata WHERE session_id = ?1",
                 [ids[1].as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .unwrap();
         assert_eq!(
             first_metadata,
-            (Some("parent-id".to_owned()), Some(1.0), Some(3.5))
+            (
+                Some("cli".to_owned()),
+                Some("parent-id".to_owned()),
+                Some(1.0),
+                Some(3.5)
+            )
         );
         assert_eq!(
             second_metadata,
-            (Some(first_id.to_owned()), Some(2.0), Some(4.5))
+            (
+                Some("tui".to_owned()),
+                Some(first_id.to_owned()),
+                Some(2.0),
+                Some(4.5)
+            )
         );
         for (id, expected) in ids.iter().zip(["first session", "second session"]) {
             let session = SqliteSession::open(root.clone(), id.clone(), true)

@@ -54,7 +54,7 @@ def create_python_snapshot(snapshot, live_db, upstream):
             database.append_message(
                 SESSION, "tool", "lookup result", tool_call_id="call-a", tool_name="lookup"
             )
-            database.create_session(SECONDARY_SESSION, "cli", parent_session_id=SESSION)
+            database.create_session(SECONDARY_SESSION, "tui", parent_session_id=SESSION)
             database.append_message(SECONDARY_SESSION, "user", "second conversation")
             database.append_message(SECONDARY_SESSION, "assistant", "second answer")
             database.end_session(SECONDARY_SESSION, "metadata-fixture")
@@ -112,6 +112,7 @@ def create_python_snapshot(snapshot, live_db, upstream):
             for session_id in (SESSION, SECONDARY_SESSION):
                 record = database.get_session(session_id)
                 expected_metadata[session_id] = {
+                    "source": record["source"],
                     "parent_session_id": record["parent_session_id"],
                     "started_at": record["started_at"],
                     "ended_at": record["ended_at"],
@@ -138,13 +139,14 @@ def create_python_snapshot(snapshot, live_db, upstream):
     ).fetchall()
     for session_id, expected_record in expected_metadata.items():
         source_record = connection.execute(
-            "SELECT parent_session_id, started_at, ended_at FROM sessions WHERE id = ?",
+            "SELECT source, parent_session_id, started_at, ended_at FROM sessions WHERE id = ?",
             (session_id,),
         ).fetchone()
         source_metadata = {
-            "parent_session_id": source_record[0],
-            "started_at": source_record[1],
-            "ended_at": source_record[2],
+            "source": source_record[0],
+            "parent_session_id": source_record[1],
+            "started_at": source_record[2],
+            "ended_at": source_record[3],
         }
         if source_metadata != expected_record:
             raise AssertionError(f"pinned API and SQLite metadata disagree for {session_id}")
@@ -157,13 +159,13 @@ def create_python_snapshot(snapshot, live_db, upstream):
 def read_session_metadata(database, session_id):
     connection = sqlite3.connect(database)
     row = connection.execute(
-        "SELECT parent_session_id, started_at, ended_at FROM session_metadata WHERE session_id = ?",
+        "SELECT source, parent_session_id, started_at, ended_at FROM session_metadata WHERE session_id = ?",
         (session_id,),
     ).fetchone()
     connection.close()
     if row is None:
         raise AssertionError(f"missing imported metadata for {session_id}")
-    return {"parent_session_id": row[0], "started_at": row[1], "ended_at": row[2]}
+    return {"source": row[0], "parent_session_id": row[1], "started_at": row[2], "ended_at": row[3]}
 
 
 def input_directory_state(path):
@@ -248,6 +250,7 @@ def main():
     metadata_partial = connection.execute(
         "SELECT COUNT(*) FROM session_metadata WHERE session_id = ?", (SESSION,)
     ).fetchone()[0]
+    metadata_columns = {row[1] for row in connection.execute("PRAGMA table_info(session_metadata)")}
     connection.execute("DROP TRIGGER fail_final_message")
     connection.commit()
     connection.close()
@@ -255,6 +258,8 @@ def main():
         raise AssertionError("failed transaction left a partial destination transcript")
     if metadata_partial != 0:
         raise AssertionError("failed single-session import left partial metadata")
+    if "source" in metadata_columns:
+        raise AssertionError("failed import committed the metadata schema upgrade")
 
     imported = run(binary, state, "imported", "import-session", "--source", source, "--session", SESSION)
     if imported.returncode != 0:
@@ -336,6 +341,9 @@ def main():
     if failed_batch.returncode == 0 or "injected batch failure" not in failed_batch.stderr:
         raise AssertionError("mid-batch failure was not reported")
     connection = sqlite3.connect(rollback_db)
+    metadata_columns = {row[1] for row in connection.execute("PRAGMA table_info(session_metadata)")}
+    if "source" in metadata_columns:
+        raise AssertionError("failed batch committed the metadata schema upgrade")
     partial_batch = connection.execute(
         "SELECT COUNT(*) FROM messages WHERE session_id IN (?, ?)",
         (SESSION, SECONDARY_SESSION),
@@ -424,7 +432,7 @@ def main():
         raise AssertionError("structured multimodal content was not clearly refused")
     if input_directory_state(source) != original_source_state:
         raise AssertionError("source snapshot directory entries or bytes changed during import")
-    print("Single and multi-session imports match pinned Python SessionDB; lineage and timestamps, exact IDs, tool arguments/order, resume, atomic message/metadata rollback, profile isolation, refusals, and unchanged source entries/bytes passed.")
+    print("Single and multi-session imports match pinned Python SessionDB; source labels, lineage and timestamps, exact IDs, tool arguments/order, resume, atomic message/metadata rollback, profile isolation, refusals, and unchanged source entries/bytes passed.")
 
 
 if __name__ == "__main__":

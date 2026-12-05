@@ -689,8 +689,8 @@ Structured status events remain open.
 ## Imported session lineage
 
 Single and batch Python snapshot imports store parent session IDs and start
-and end timestamps in the same transaction as messages. Older schemas can
-omit these columns. The pinned session-import comparison covers exact IDs,
+and end timestamps in the same transaction as messages. Imports also preserve
+the Python session source label. Older schemas can omit these columns. The pinned session-import comparison covers exact IDs,
 lineage, timestamp preservation, and rollback. Other metadata remains open.
 
 ## Read-only cron listing
