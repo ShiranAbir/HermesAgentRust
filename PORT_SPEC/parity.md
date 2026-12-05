@@ -811,8 +811,13 @@ opening a new one.
 
 Single and batch Python snapshot imports store parent session IDs and start
 and end timestamps in the same transaction as messages. Imports also preserve
-the Python session source label. Older schemas can omit these columns. The pinned session-import comparison covers exact IDs,
-lineage, timestamp preservation, and rollback. Other metadata remains open.
+the Python session source label, title, model, end reason, and the input,
+output, cache-read, cache-write, and reasoning token counters. Older schemas can
+omit these columns, and the destination table gains missing columns inside the
+import transaction. The pinned session-import comparison covers exact IDs,
+lineage, timestamp, title, model, end-reason, and counter preservation, and
+rollback. Message-level metadata, cost and billing fields, cwd/git fields,
+origin and chat identifiers, and derived message and call counts remain open.
 
 ## Read-only cron listing
 

@@ -13,6 +13,12 @@ UPSTREAM = "403e21026342e4fb5856fee10926213e10b9e678"
 SESSION = "20260103_040506_ab12cd"
 SECONDARY_SESSION = "20260104_040506_cd34ef"
 PARENT_SESSION = "20260102_030405_ef56ab"
+META_COLUMNS = (
+    "source", "parent_session_id", "started_at", "ended_at", "title", "model",
+    "end_reason", "input_tokens", "output_tokens", "cache_read_tokens",
+    "cache_write_tokens", "reasoning_tokens",
+)
+META_SQL = ", ".join(META_COLUMNS)
 
 
 def run(binary, state, profile, *arguments):
@@ -32,7 +38,10 @@ def create_python_snapshot(snapshot, live_db, upstream):
         warnings.simplefilter("ignore", DeprecationWarning)
         with hermes_state.SessionDB(db_path=live_db) as database:
             database.create_session(PARENT_SESSION, "cli")
-            database.create_session(SESSION, "cli", parent_session_id=PARENT_SESSION)
+            database.create_session(
+                SESSION, "cli", parent_session_id=PARENT_SESSION, model="fixture/model-δ"
+            )
+            database.set_session_title(SESSION, "Imported title δ")
             database.append_message(SESSION, "user", "  question δ  ")
             database.append_message(SESSION, "assistant", "answer\nsecond line")
             database.append_message(SESSION, "user", "follow-up")
@@ -58,6 +67,16 @@ def create_python_snapshot(snapshot, live_db, upstream):
             database.append_message(SECONDARY_SESSION, "user", "second conversation")
             database.append_message(SECONDARY_SESSION, "assistant", "second answer")
             database.end_session(SECONDARY_SESSION, "metadata-fixture")
+            token_counts = {SESSION: (11, 22, 33, 44, 55), SECONDARY_SESSION: (1, 2, 3, 4, 5)}
+            counter_connection = sqlite3.connect(live_db)
+            for session_id, counts in token_counts.items():
+                counter_connection.execute(
+                    "UPDATE sessions SET input_tokens = ?, output_tokens = ?, cache_read_tokens = ?, "
+                    "cache_write_tokens = ?, reasoning_tokens = ? WHERE id = ?",
+                    (*counts, session_id),
+                )
+            counter_connection.commit()
+            counter_connection.close()
             database.create_session("unsupported-session", "cli")
             database.append_message("unsupported-session", "tool", "tool output")
             database.create_session("pending-session", "cli")
@@ -111,12 +130,7 @@ def create_python_snapshot(snapshot, live_db, upstream):
             expected_metadata = {}
             for session_id in (SESSION, SECONDARY_SESSION):
                 record = database.get_session(session_id)
-                expected_metadata[session_id] = {
-                    "source": record["source"],
-                    "parent_session_id": record["parent_session_id"],
-                    "started_at": record["started_at"],
-                    "ended_at": record["ended_at"],
-                }
+                expected_metadata[session_id] = {name: record[name] for name in META_COLUMNS}
 
     # Make the operator input a standalone SQLite backup, not a live Hermes store.
     source_connection = sqlite3.connect(live_db)
@@ -130,7 +144,7 @@ def create_python_snapshot(snapshot, live_db, upstream):
     connection = sqlite3.connect(f"file:{snapshot}?mode=ro", uri=True)
     session_columns = {row[1] for row in connection.execute("PRAGMA table_info(sessions)")}
     message_columns = {row[1] for row in connection.execute("PRAGMA table_info(messages)")}
-    if not {"id", "source", "started_at", "parent_session_id", "ended_at"} <= session_columns:
+    if not {"id", *META_COLUMNS} <= session_columns:
         raise AssertionError("Python fixture does not have the pinned lineage and timestamp schema")
     if not {"id", "session_id", "role", "content", "timestamp", "tool_calls"} <= message_columns:
         raise AssertionError("Python fixture does not have the pinned messages schema")
@@ -139,18 +153,17 @@ def create_python_snapshot(snapshot, live_db, upstream):
     ).fetchall()
     for session_id, expected_record in expected_metadata.items():
         source_record = connection.execute(
-            "SELECT source, parent_session_id, started_at, ended_at FROM sessions WHERE id = ?",
-            (session_id,),
+            f"SELECT {META_SQL} FROM sessions WHERE id = ?", (session_id,)
         ).fetchone()
-        source_metadata = {
-            "source": source_record[0],
-            "parent_session_id": source_record[1],
-            "started_at": source_record[2],
-            "ended_at": source_record[3],
-        }
+        source_metadata = dict(zip(META_COLUMNS, source_record))
         if source_metadata != expected_record:
             raise AssertionError(f"pinned API and SQLite metadata disagree for {session_id}")
     connection.close()
+    primary = expected_metadata[SESSION]
+    if (primary["title"], primary["model"], primary["reasoning_tokens"]) != (
+        "Imported title δ", "fixture/model-δ", 55
+    ) or expected_metadata[SECONDARY_SESSION]["end_reason"] != "metadata-fixture":
+        raise AssertionError("pinned fixture did not populate the metadata columns under test")
     if [role for role, _content in rows] != [row["role"] for row in reference_rows]:
         raise AssertionError("Python API and pinned SQLite message order disagree")
     return expected, expected_secondary, expected_metadata
@@ -159,13 +172,13 @@ def create_python_snapshot(snapshot, live_db, upstream):
 def read_session_metadata(database, session_id):
     connection = sqlite3.connect(database)
     row = connection.execute(
-        "SELECT source, parent_session_id, started_at, ended_at FROM session_metadata WHERE session_id = ?",
+        f"SELECT {META_SQL} FROM session_metadata WHERE session_id = ?",
         (session_id,),
     ).fetchone()
     connection.close()
     if row is None:
         raise AssertionError(f"missing imported metadata for {session_id}")
-    return {"source": row[0], "parent_session_id": row[1], "started_at": row[2], "ended_at": row[3]}
+    return dict(zip(META_COLUMNS, row))
 
 
 def input_directory_state(path):
@@ -432,7 +445,7 @@ def main():
         raise AssertionError("structured multimodal content was not clearly refused")
     if input_directory_state(source) != original_source_state:
         raise AssertionError("source snapshot directory entries or bytes changed during import")
-    print("Single and multi-session imports match pinned Python SessionDB; source labels, lineage and timestamps, exact IDs, tool arguments/order, resume, atomic message/metadata rollback, profile isolation, refusals, and unchanged source entries/bytes passed.")
+    print("Single and multi-session imports match pinned Python SessionDB; source labels, lineage, timestamps, title/model/end reason/token counters, exact IDs, tool arguments/order, resume, atomic message/metadata rollback, profile isolation, refusals, and unchanged source entries/bytes passed.")
 
 
 if __name__ == "__main__":
