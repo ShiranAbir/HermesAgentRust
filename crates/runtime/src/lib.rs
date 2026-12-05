@@ -437,11 +437,8 @@ pub async fn run_turn_steered(
                             &window.turns,
                             policy.redact,
                         );
-                        let summary = compaction::append_issue_anchor_index(
-                            &summary,
-                            &window.turns,
-                            policy.redact,
-                        );
+                        let summary =
+                            compaction::append_anchor_index(&summary, &window.turns, policy.redact);
                         Ok(summary)
                     }
                     Ok(_) => Err("LLM returned empty content".to_owned()),
@@ -463,7 +460,7 @@ pub async fn run_turn_steered(
                                 policy.redact,
                             );
                             Some((
-                                compaction::append_issue_anchor_index(
+                                compaction::append_anchor_index(
                                     &summary,
                                     &window.turns,
                                     policy.redact,

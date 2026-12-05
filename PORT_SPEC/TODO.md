@@ -177,7 +177,9 @@ Track the port against Nous Research Hermes Agent at
   - [x] Add exact issue and pull request identifiers to the lean compaction anchor index.
   - [x] Insert the deterministic fallback summary when the summary request fails, abort on
     terminal failures, and persist the summary-failure cooldown and anti-thrash strikes per session.
-  - [ ] Finish context compaction: remaining tool-result pruning, other anchor categories, the
+  - [x] Port the remaining lean anchor categories (commits, branches, files, errors, handles, URLs)
+    with upstream ordering, caps, noise filter and budget cut-off.
+  - [ ] Finish context compaction: remaining tool-result pruning, typed skill-scaffold anchor text, the
     main-model retry, structural no-op backoff, fallback-streak and feasibility skips, and
     status-code failure classification.
   - [x] Send compaction summary requests through the Anthropic Messages and
