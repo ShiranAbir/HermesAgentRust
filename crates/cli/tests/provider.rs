@@ -1353,6 +1353,10 @@ fn responses_reasoning_roundtrip(stream: bool) {
             let (_, request) = read_request(&socket);
             assert_eq!(request["store"], false);
             assert_eq!(request["include"], json!(["reasoning.encrypted_content"]));
+            assert_eq!(
+                request["reasoning"],
+                json!({"effort":"medium","summary":"auto"})
+            );
             let user = |text: &str| json!({"type":"message","role":"user","content":text});
             let first = json!({"type":"reasoning","encrypted_content":"blob-one","summary":[{"type":"summary_text","text":"plan"}]});
             let call = json!({"type":"function_call","call_id":"call_r","name":"fixture_echo","arguments":r#"{"text":"Echo result"}"#});
@@ -1455,4 +1459,209 @@ fn buffered_responses_replays_encrypted_reasoning_across_resume() {
 #[test]
 fn streamed_responses_replays_encrypted_reasoning_across_resume() {
     responses_reasoning_roundtrip(true);
+}
+
+/// Serve one scripted Responses reply per request and return the requests.
+fn serve_responses(
+    replies: Vec<Vec<serde_json::Value>>,
+    stream: bool,
+) -> (String, thread::JoinHandle<Vec<serde_json::Value>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let mut requests = Vec::new();
+        for items in replies {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            requests.push(read_request(&socket).1);
+            if stream {
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").unwrap();
+                for (index, item) in items.iter().enumerate() {
+                    let event = serde_json::json!({"type":"response.output_item.done","output_index":index,"item":item});
+                    write!(socket, "data: {event}\n\n").unwrap();
+                }
+                let event = serde_json::json!({"type":"response.completed","response":{"status":"completed","output":null}});
+                write!(socket, "data: {event}\n\n").unwrap();
+            } else {
+                let body = serde_json::json!({"status":"completed","output":items}).to_string();
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        }
+        requests
+    });
+    (base, server)
+}
+
+fn responses_chat(
+    home: &std::path::Path,
+    base: &str,
+    query: &str,
+    resume: Option<&str>,
+    stream: bool,
+) -> serde_json::Value {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hermes"));
+    command
+        .env("HERMES_RESPONSES_API_KEY", "test-only-key")
+        .arg("--state-dir")
+        .arg(home)
+        .args(["chat", "-q", query]);
+    if let Some(id) = resume {
+        command.args(["--resume", id]);
+    }
+    command.args([
+        "--model",
+        "test",
+        "--base-url",
+        base,
+        "--api-mode",
+        "codex_responses",
+        "--fixture-tools",
+        "--json",
+    ]);
+    if stream {
+        command.arg("--stream");
+    }
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    serde_json::from_str(stdout.lines().last().unwrap()).unwrap()
+}
+
+#[test]
+fn responses_reasoning_fields_follow_profile_effort() {
+    use serde_json::json;
+
+    let message =
+        json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]});
+    let enabled = |effort: &str| Some(json!({"effort":effort,"summary":"auto"}));
+    let encrypted = json!(["reasoning.encrypted_content"]);
+    for (config, reasoning, include) in [
+        (
+            "agent:\n  reasoning_effort: high\n",
+            enabled("high"),
+            encrypted.clone(),
+        ),
+        (
+            "agent:\n  reasoning_effort: ultra\n",
+            enabled("xhigh"),
+            encrypted.clone(),
+        ),
+        (
+            "agent:\n  reasoning_effort: none\n",
+            Some(json!({"effort":"none"})),
+            json!([]),
+        ),
+        (
+            "agent:\n  reasoning_effort: false\n",
+            Some(json!({"effort":"none"})),
+            json!([]),
+        ),
+        (
+            "agent:\n  reasoning_effort: hgih\n",
+            enabled("medium"),
+            encrypted,
+        ),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.yaml"), config).unwrap();
+        let (base, server) = serve_responses(vec![vec![message.clone()]], false);
+        responses_chat(home.path(), &base, "Hi", None, false);
+        let request = server.join().unwrap().remove(0);
+        assert_eq!(request.get("reasoning"), reasoning.as_ref(), "{config}");
+        assert_eq!(request["include"], include, "{config}");
+    }
+}
+
+const THINKING_NUDGE: &str = "[System: Your previous response contained only internal reasoning and never produced a visible answer or tool call. Do not keep thinking. Produce your final answer as plain text now (or make the tool call you were planning).]";
+
+fn reasoning_only_roundtrip(stream: bool) {
+    use serde_json::json;
+
+    let home = tempfile::tempdir().unwrap();
+    let only =
+        json!({"type":"reasoning","id":"rs_only","encrypted_content":"blob-only","summary":[]});
+    let answer = json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"Now answering."}]});
+    let (base, server) =
+        serve_responses(vec![vec![only.clone()], vec![only], vec![answer]], stream);
+    let reply = responses_chat(home.path(), &base, "Hi", None, stream);
+    assert_eq!(reply["response"], "Now answering.");
+    let requests = server.join().unwrap();
+    let user = |text: String| json!([{"type":"message","role":"user","content":text}]);
+    assert_eq!(requests[0]["input"], user("Hi".into()));
+    let nudged = user(format!("Hi\n\n{THINKING_NUDGE}"));
+    assert_eq!(requests[1]["input"], nudged);
+    assert_eq!(requests[2]["input"], nudged);
+}
+
+#[test]
+fn buffered_responses_keeps_reasoning_only_turns() {
+    reasoning_only_roundtrip(false);
+}
+
+#[test]
+fn streamed_responses_keeps_reasoning_only_turns() {
+    reasoning_only_roundtrip(true);
+}
+
+fn reasoning_after_call_roundtrip(stream: bool) {
+    use serde_json::json;
+
+    let home = tempfile::tempdir().unwrap();
+    let call = json!({"type":"function_call","status":"completed","call_id":"call_o","name":"fixture_echo","arguments":r#"{"text":"Echo result"}"#});
+    let after =
+        json!({"type":"reasoning","id":"rs_after","encrypted_content":"blob-after","summary":[]});
+    let before =
+        json!({"type":"reasoning","id":"rs_before","encrypted_content":"blob-before","summary":[]});
+    let done = json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done."}]});
+    let (base, server) = serve_responses(vec![vec![before, call, after], vec![done]], stream);
+    let reply = responses_chat(home.path(), &base, "Hi", None, stream);
+    assert_eq!(reply["response"], "Done.");
+    let requests = server.join().unwrap();
+    assert_eq!(
+        requests[1]["input"],
+        json!([
+            {"type":"message","role":"user","content":"Hi"},
+            {"type":"reasoning","encrypted_content":"blob-before","summary":[]},
+            {"type":"function_call","call_id":"call_o","name":"fixture_echo","arguments":r#"{"text":"Echo result"}"#},
+            {"type":"reasoning","encrypted_content":"blob-after","summary":[]},
+            {"type":"function_call_output","call_id":"call_o","output":"Echo result"},
+        ])
+    );
+}
+
+#[test]
+fn buffered_responses_replays_reasoning_after_call_by_output_index() {
+    reasoning_after_call_roundtrip(false);
+}
+
+#[test]
+fn streamed_responses_replays_reasoning_after_call_by_output_index() {
+    reasoning_after_call_roundtrip(true);
+}
+
+#[test]
+fn responses_reasoning_only_turns_fail_after_nudges_are_exhausted() {
+    let home = tempfile::tempdir().unwrap();
+    let only = serde_json::json!({"type":"reasoning","id":"rs_only","encrypted_content":"blob-only","summary":[]});
+    let (base, server) = serve_responses(
+        vec![vec![only.clone()], vec![only.clone()], vec![only]],
+        false,
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .env("HERMES_RESPONSES_API_KEY", "test-only-key")
+        .arg("--state-dir")
+        .arg(home.path())
+        .args(["chat", "-q", "Hi", "--model", "test", "--base-url", &base])
+        .args(["--api-mode", "codex_responses", "--fixture-tools", "--json"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("empty response"));
+    assert_eq!(server.join().unwrap().len(), 3);
 }

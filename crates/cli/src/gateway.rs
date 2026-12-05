@@ -481,13 +481,16 @@ async fn prepare_gateway_turn(
             definitions,
             system_prompt,
         )?),
-        ApiMode::CodexResponses => ChatModel::Responses(Responses::with_system_prompt(
-            &base_url,
-            model_name,
-            streaming,
-            definitions,
-            system_prompt,
-        )?),
+        ApiMode::CodexResponses => ChatModel::Responses(
+            Responses::with_system_prompt(
+                &base_url,
+                model_name,
+                streaming,
+                definitions,
+                system_prompt,
+            )?
+            .with_reasoning(config.reasoning),
+        ),
     };
     // A resumed session supplies its own history; request history only seeds a fresh one.
     let prefix = if is_resume {

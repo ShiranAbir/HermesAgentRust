@@ -5,11 +5,14 @@ use std::{
 
 use anyhow::{Result, ensure};
 use futures_util::StreamExt;
+use hermes_config::model::ReasoningConfig;
 use hermes_contracts::{Message, ModelReply, ToolCall};
 use hermes_runtime::{AdapterError, TextOutput};
 use reqwest::{Client, Url};
 use serde::Deserialize;
 use serde_json::{Value, json};
+
+mod reasoning;
 
 use super::{UsageMode, model_endpoint, read_response, report_normalized_usage, response_events};
 
@@ -21,9 +24,17 @@ pub struct Responses {
     tools: Vec<Value>,
     stream: bool,
     system_prompt: Option<String>,
+    base_url: String,
+    reasoning: Option<ReasoningConfig>,
 }
 
 impl Responses {
+    /// Apply the profile's `agent.reasoning_effort`.
+    pub fn with_reasoning(mut self, reasoning: Option<ReasoningConfig>) -> Self {
+        self.reasoning = reasoning;
+        self
+    }
+
     pub fn with_system_prompt(
         base_url: &str,
         model: String,
@@ -69,17 +80,54 @@ impl Responses {
             tools,
             stream,
             system_prompt,
+            base_url: base_url.to_owned(),
+            reasoning: None,
         })
     }
 
+    /// Mirrors upstream's recovery for turns that carry only reasoning: the
+    /// reasoning is not stored, and the request is retried with a nudge
+    /// appended to its tail user or tool message (a post-tool empty reply
+    /// gets one extra tool nudge first, then up to two completion nudges).
     pub async fn complete(
         &self,
         history: &[Message],
         output: &mut TextOutput<'_>,
     ) -> Result<ModelReply, AdapterError> {
+        let mut nudges = Vec::new();
+        if matches!(history.last(), Some(Message::Tool { .. })) {
+            nudges.push(EMPTY_TOOL_NUDGE);
+        }
+        nudges.extend([INCOMPLETE_NUDGE; 2]);
+        let mut nudges = nudges.into_iter();
+        let mut hint = None;
+        loop {
+            let (reply, thinking_only) = self.attempt(history, output, hint).await?;
+            match nudges.next() {
+                Some(next) if thinking_only => hint = Some(next),
+                _ => return Ok(reply),
+            }
+        }
+    }
+
+    async fn attempt(
+        &self,
+        history: &[Message],
+        output: &mut TextOutput<'_>,
+        hint: Option<&str>,
+    ) -> Result<(ModelReply, bool), AdapterError> {
         let tools_enabled = !self.tools.is_empty();
-        let input = responses_input(history, tools_enabled)?;
-        let mut body = json!({"model": self.model, "input": input, "store": false, "include": ["reasoning.encrypted_content"]});
+        let mut input = responses_input(history, tools_enabled)?;
+        if let Some(hint) = hint {
+            append_hint(&mut input, hint);
+        }
+        let (reasoning_field, include) =
+            reasoning::fields(&self.model, &self.base_url, self.reasoning.as_ref());
+        let mut body = json!({"model": self.model, "input": input, "store": false});
+        if let Some(field) = reasoning_field {
+            body["reasoning"] = field;
+        }
+        body["include"] = json!(include);
         if let Some(prompt) = &self.system_prompt {
             body["instructions"] = json!(prompt);
         }
@@ -118,9 +166,13 @@ impl Responses {
         let mut text_parts = Vec::new();
         let mut calls = Vec::new();
         let mut reasoning = Vec::new();
+        let mut saw_reasoning = false;
         for (index, item) in response.output.into_iter().enumerate() {
             match item.kind.as_str() {
-                "reasoning" => reasoning.extend(capture_reasoning(&item, index)),
+                "reasoning" => {
+                    saw_reasoning = true;
+                    reasoning.extend(capture_reasoning(&item, index, calls.len()));
+                }
                 "message" if item.role.as_deref().is_none_or(|r| r == "assistant") => {
                     let parts: Vec<String> = item
                         .content
@@ -168,7 +220,7 @@ impl Responses {
                 reasoning,
             };
             report_normalized_usage(output, usage.as_ref(), UsageMode::Responses).await?;
-            return Ok(reply);
+            return Ok((reply, false));
         }
         if !calls.is_empty() {
             return Err(io::Error::other(
@@ -176,15 +228,20 @@ impl Responses {
             )
             .into());
         }
+        // Upstream keeps a completed reasoning-only turn as empty content on
+        // endpoints that trust `status: completed`.
         let content = nonempty_text(text_parts)
-            .or_else(|| response.output_text.filter(|s| !s.trim().is_empty()))
-            .ok_or_else(|| io::Error::other("Responses API returned no text"))?;
+            .or_else(|| response.output_text.filter(|s| !s.trim().is_empty()));
+        if content.is_none() && !saw_reasoning {
+            return Err(io::Error::other("Responses API returned no text").into());
+        }
+        let thinking_only = content.is_none();
         let reply = ModelReply::Text {
-            chunks: vec![content],
+            chunks: content.into_iter().collect(),
             reasoning,
         };
         report_normalized_usage(output, usage.as_ref(), UsageMode::Responses).await?;
-        Ok(reply)
+        Ok((reply, thinking_only))
     }
 
     async fn read_stream(
@@ -192,7 +249,7 @@ impl Responses {
         response: reqwest::Response,
         output: &mut TextOutput<'_>,
         tools_enabled: bool,
-    ) -> Result<ModelReply, AdapterError> {
+    ) -> Result<(ModelReply, bool), AdapterError> {
         let mut events = Box::pin(response_events(response));
         let mut terminal = false;
         let mut text = String::new();
@@ -346,9 +403,13 @@ impl Responses {
         let mut calls = Vec::new();
         let mut reasoning = Vec::new();
         let mut terminal_text = String::new();
+        let mut saw_reasoning = false;
         for (index, item) in completed_items {
             match item.kind.as_str() {
-                "reasoning" => reasoning.extend(capture_reasoning(&item, index)),
+                "reasoning" => {
+                    saw_reasoning = true;
+                    reasoning.extend(capture_reasoning(&item, index, calls.len()));
+                }
                 "message" if item.role.as_deref().is_none_or(|r| r == "assistant") => {
                     let item_text = item
                         .content
@@ -406,17 +467,39 @@ impl Responses {
                 reasoning,
             };
             report_normalized_usage(output, usage.as_ref(), UsageMode::Responses).await?;
-            return Ok(reply);
+            return Ok((reply, false));
         }
+        let terminal_text_empty = terminal_text.trim().is_empty();
         if text.is_empty() && !terminal_text.is_empty() {
             output.push(terminal_text).await?;
         }
         report_normalized_usage(output, usage.as_ref(), UsageMode::Responses).await?;
-        Ok(ModelReply::Text {
-            chunks: Vec::new(),
-            reasoning,
-        })
+        let thinking_only = saw_reasoning && text.trim().is_empty() && terminal_text_empty;
+        Ok((
+            ModelReply::Text {
+                chunks: Vec::new(),
+                reasoning,
+            },
+            thinking_only,
+        ))
     }
+}
+
+const INCOMPLETE_NUDGE: &str = "[System: Your previous response contained only internal reasoning and never produced a visible answer or tool call. Do not keep thinking. Produce your final answer as plain text now (or make the tool call you were planning).]";
+const EMPTY_TOOL_NUDGE: &str = "You just executed tool calls but returned an empty response. Please process the tool results above and continue with the task.";
+
+/// `add_empty_response_retry_hint`: suffix only the outgoing tail.
+fn append_hint(input: &mut [Value], hint: &str) {
+    let Some(tail) = input.last_mut() else {
+        return;
+    };
+    let key = match tail["type"].as_str() {
+        Some("function_call_output") => "output",
+        Some("message") if tail["role"] == "user" => "content",
+        _ => return,
+    };
+    let text = tail[key].as_str().unwrap_or_default();
+    tail[key] = json!(format!("{text}\n\n{hint}"));
 }
 
 struct PendingCall {
@@ -447,22 +530,45 @@ fn responses_input(history: &[Message], tools_enabled: bool) -> io::Result<Vec<V
             }
             Message::Assistant { content, reasoning } => {
                 let replayed = replay_reasoning(reasoning, &mut seen);
-                let follower = replayed.is_empty() || !content.trim().is_empty();
-                input.extend(replayed);
-                let content = if follower { content.as_str() } else { " " };
-                input.push(json!({"type":"message","role":"assistant","content":content}))
+                // Upstream emits no message for empty content without replayed
+                // reasoning, and a single space after reasoning.
+                let content = if !content.trim().is_empty() {
+                    Some(content.as_str())
+                } else if replayed.is_empty() {
+                    None
+                } else {
+                    Some(" ")
+                };
+                input.extend(replayed.into_iter().map(|(_, item)| item));
+                if let Some(content) = content {
+                    input.push(json!({"type":"message","role":"assistant","content":content}));
+                }
             }
             Message::AssistantToolCalls {
                 calls,
                 content,
                 reasoning,
             } if tools_enabled => {
-                input.extend(replay_reasoning(reasoning, &mut seen));
+                // Upstream sorts reasoning, message and call items by output index;
+                // a reasoning item that followed calls stays after them.
+                let mut replayed = replay_reasoning(reasoning, &mut seen)
+                    .into_iter()
+                    .peekable();
+                while let Some((_, item)) = replayed.next_if(|(before, _)| *before == 0) {
+                    input.push(item);
+                }
                 if let Some(content) = content.as_ref().filter(|s| !s.trim().is_empty()) {
                     input.push(json!({"type":"message","role":"assistant","content":content}));
                 }
-                for call in calls {
+                for (position, call) in calls.iter().enumerate() {
                     input.push(json!({"type":"function_call","call_id":call.id,"name":call.name,"arguments":call.arguments.to_string()}));
+                    let done = position + 1;
+                    let last = done == calls.len();
+                    while let Some((_, item)) =
+                        replayed.next_if(|(before, _)| last || *before <= done as u64)
+                    {
+                        input.push(item);
+                    }
                 }
             }
             Message::Tool {
@@ -486,7 +592,7 @@ fn responses_input(history: &[Message], tools_enabled: bool) -> io::Result<Vec<V
 
 /// Mirrors `_capture_encrypted_item`: keep reasoning items that carry an
 /// encrypted blob (skipping transient `rs_tmp_` ids) with their output index.
-fn capture_reasoning(item: &OutputItem, index: usize) -> Option<Value> {
+fn capture_reasoning(item: &OutputItem, index: usize, calls_before: usize) -> Option<Value> {
     let encrypted = item
         .encrypted_content
         .as_deref()
@@ -498,8 +604,7 @@ fn capture_reasoning(item: &OutputItem, index: usize) -> Option<Value> {
     {
         return None;
     }
-    let mut raw =
-        json!({"type": "reasoning", "encrypted_content": encrypted, "_codex_output_index": index});
+    let mut raw = json!({"type": "reasoning", "encrypted_content": encrypted, "_codex_output_index": index, "_codex_calls_before": calls_before});
     if let Some(id) = item.id.as_deref().filter(|s| !s.trim().is_empty()) {
         raw["id"] = json!(id);
     }
@@ -516,7 +621,7 @@ fn capture_reasoning(item: &OutputItem, index: usize) -> Option<Value> {
 /// Mirrors `_replay_reasoning_items` plus `_preflight_encrypted`: drop
 /// blob-less or duplicate-id items, strip `id` and Hermes provenance fields,
 /// and order by the captured output index.
-fn replay_reasoning(items: &[Value], seen: &mut HashSet<String>) -> Vec<Value> {
+fn replay_reasoning(items: &[Value], seen: &mut HashSet<String>) -> Vec<(u64, Value)> {
     let mut wire = Vec::new();
     for item in items {
         let Some(encrypted) = item
@@ -543,13 +648,20 @@ fn replay_reasoning(items: &[Value], seen: &mut HashSet<String>) -> Vec<Value> {
             .filter(|v| v.is_array())
             .cloned()
             .unwrap_or_else(|| json!([]));
+        let calls_before = item
+            .get("_codex_calls_before")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         wire.push((
             index,
+            calls_before,
             json!({"type":"reasoning","encrypted_content":encrypted,"summary":summary}),
         ));
     }
-    wire.sort_by_key(|(index, _)| *index);
-    wire.into_iter().map(|(_, item)| item).collect()
+    wire.sort_by_key(|(index, _, _)| *index);
+    wire.into_iter()
+        .map(|(_, before, item)| (before, item))
+        .collect()
 }
 
 fn parse_tool_call(id: String, name: String, arguments: &str) -> io::Result<ToolCall> {
