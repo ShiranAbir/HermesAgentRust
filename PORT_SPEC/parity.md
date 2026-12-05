@@ -475,8 +475,67 @@ redaction to both sides and are capped at 100,000 bytes.
 line-trimmed matches,
 write baselines, invalid JSON, missing files, and output bytes against
 pinned `patch_tool`. Rust also verifies diff redaction. The current scope
-uses literal matching. Fuzzy recovery, already-applied guidance, lint results,
-non-UTF-8 files, and multi-file V4A operations remain open.
+uses literal matching. Lint results and non-UTF-8 files remain open;
+V4A patches are covered in "V4A multi-file patches" below.
+
+## V4A multi-file patches
+
+`patch` accepts a `patch` string instead of `path`/`old_string`/`new_string`, with
+upstream's shape selection (`patch_parser.patch_shape`): only non-empty values
+count, a call carrying both shapes needs `mode` to break the tie, and a call
+carrying neither returns the pinned shape error. The parser
+(`patch_parser.py` `parse_v4a_patch`) is ported: whole-line Begin/End markers,
+optional markers, CRLF tolerance, `@@ hint @@`, blank lines dropped,
+`\` markers skipped, and the same parse-error text. Header paths are
+collected with upstream's two header regexes (`file_tools.py` 139-140, 986-1012):
+a `..` component is refused with upstream's message, and every path passes the
+workspace scope and the write denylists. Binary-document extensions are refused
+only for Add and Update, as upstream does. Absolute paths stay refused, as for
+single-file `patch`.
+
+Validation (`_validate_operations`) is all-or-nothing and matches upstream:
+operations are simulated in order on an overlay, so a Move can feed a later
+Update and a Delete can free a later Add. Update hunks use the existing
+single-file chain (literal, `line_trimmed`, whitespace, escape, Unicode,
+hard-wrap) and the already-applied skip; addition-only hunks check their hint
+for uniqueness; Add refuses an existing file and Move refuses an existing
+destination; a patch with only context lines is refused. The message prefix
+`Patch validation failed (no files were modified):` and bullet format match.
+
+Apply (`apply_v4a_operations`) runs the operations in order. Update retries a
+failed hunk inside the pinned 500/2000-character window around its hint, then
+skips an already-applied hunk, as `_apply_update` does. Add writes the `+` lines
+joined by a line feed with no trailing newline. Output matches upstream: diffs are
+joined, `files_created` and `files_deleted` list resolved paths, `files_modified`
+lists every header path (both Move ends), `resolved_path` appears for exactly one
+path, a Delete diff is a unified diff to `/dev/null` (or `# Deleted:`), a Move
+reports `# Moved: a -> b`, and `_hint` follows `Could not find` errors. Diffs now
+emit lines verbatim like `difflib` (no "No newline" marker), which also applies to
+single-file patches.
+
+Every write, delete, and move goes through the workspace capability layer. Update
+and Delete require the file to still match the snapshot just read; Add uses
+create-new publication so an existing file is never overwritten; Move claims the
+destination with an atomic hard link and then removes the source, so it never
+replaces an entry. Approval remains one checkpoint per call.
+
+`tests/compare_patch_v4a.py` compares 29 cases (output and final file trees)
+against pinned `patch_tool`, including CRLF patch text and files, overlays,
+parse errors, windowed hints, and missing or occupied paths.
+
+Deliberate or open differences:
+
+- Upstream applies JSON/YAML/TOML syntax gates at write time, so an earlier file
+  may already be changed when a later one is refused. Native checks syntax on the
+  simulated result during validation and refuses the whole patch.
+- Open: `Did you mean` hints, similarity-strategy boundary notes, lint and LSP
+  fields, the stale-edit `_warning`, and the matching-lines listing in ambiguity
+  errors (native keeps the single-file text).
+- Deleting a file above the read limit is refused; upstream allows it without a diff.
+- A Move into a missing directory fails in the apply phase with native error text
+  (upstream's `mv` text differs).
+- A Move header with an empty destination lets upstream's whole-text header
+  regex span into the next line; native reports the parse error instead.
 
 ## Toolset scope refusals
 

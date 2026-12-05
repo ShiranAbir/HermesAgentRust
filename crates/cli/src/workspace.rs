@@ -263,6 +263,93 @@ impl Workspace {
         )
     }
 
+    pub fn resolved_path(&self, path: &Path) -> PathBuf {
+        self.path.join(path)
+    }
+
+    /// Remove a regular file only while it still matches the read snapshot.
+    pub fn remove_snapshot(
+        &self,
+        path: &Path,
+        snapshot: &FileSnapshot,
+        limit: u64,
+        cancel: &CancellationToken,
+    ) -> io::Result<WorkspaceWrite> {
+        check_cancelled(cancel)?;
+        let resolved = self.path.join(path);
+        let Some(baseline) = snapshot.version() else {
+            return Ok(WorkspaceWrite::Stale(resolved));
+        };
+        let (parent, name) = self
+            .parent_and_name(path, None)?
+            .ok_or_else(|| scope_error("expected a workspace file path"))?;
+        match read_snapshot(&parent, name, limit) {
+            Ok(current) if current.version().as_ref() == Some(&baseline) => {}
+            Ok(_) => return Ok(WorkspaceWrite::Stale(resolved)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(WorkspaceWrite::Stale(resolved));
+            }
+            Err(error) => return Err(error),
+        }
+        check_cancelled(cancel)?;
+        parent.remove_file(name)?;
+        Ok(WorkspaceWrite::Written {
+            path: resolved,
+            bytes_written: 0,
+        })
+    }
+
+    /// Move a regular file that still matches the read snapshot to a free
+    /// destination. The destination is claimed with an atomic hard link, so an
+    /// existing entry is never replaced, then the source entry is removed.
+    pub fn move_snapshot(
+        &self,
+        from: &Path,
+        snapshot: &FileSnapshot,
+        to: &Path,
+        limit: u64,
+        cancel: &CancellationToken,
+    ) -> io::Result<WorkspaceWrite> {
+        check_cancelled(cancel)?;
+        let resolved = self.path.join(to);
+        let Some(baseline) = snapshot.version() else {
+            return Ok(WorkspaceWrite::Stale(self.path.join(from)));
+        };
+        let (source_parent, source_name) = self
+            .parent_and_name(from, None)?
+            .ok_or_else(|| scope_error("expected a workspace file path"))?;
+        let (target_parent, target_name) = self
+            .parent_and_name(to, None)?
+            .ok_or_else(|| scope_error("expected a workspace file path"))?;
+        match read_snapshot(&source_parent, source_name, limit) {
+            Ok(current) if current.version().as_ref() == Some(&baseline) => {}
+            Ok(_) => return Ok(WorkspaceWrite::Stale(self.path.join(from))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(WorkspaceWrite::Stale(self.path.join(from)));
+            }
+            Err(error) => return Err(error),
+        }
+        check_cancelled(cancel)?;
+        match source_parent.hard_link(source_name, &target_parent, target_name) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "destination already exists — move would overwrite",
+                ));
+            }
+            Err(error) => return Err(error),
+        }
+        if let Err(error) = source_parent.remove_file(source_name) {
+            let _ = target_parent.remove_file(target_name);
+            return Err(error);
+        }
+        Ok(WorkspaceWrite::Written {
+            path: resolved,
+            bytes_written: 0,
+        })
+    }
+
     pub fn replace_snapshot(
         &self,
         path: &Path,
