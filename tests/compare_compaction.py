@@ -93,6 +93,26 @@ def generic_old_tool_result():
     return messages
 
 
+def oversized_previous_summary():
+    return [
+        user("[CONTEXT SUMMARY]: " + ("Earlier work retained as background. " * 5_500)),
+        *chat(10, 8),
+    ]
+
+
+def oversized_tool_batch_sampling():
+    messages = chat(6, 10)
+    calls = [(f"wide_{index}", "fixture_echo", {"text": "payload " * 300}) for index in range(18)]
+    messages.extend([
+        user("inspect this parallel batch"),
+        call_message("starting batch", calls),
+        *(tool(call_id, "ok") for call_id, _, _ in calls),
+        assistant("parallel batch complete"),
+    ])
+    messages.extend(tool_flow(24, 70))
+    return messages
+
+
 def unicode_chat():
     text = "Привет мир 你好世界 emoji \U0001F600 quote'\" back\\slash\ttab\nnewline "
     return [user(f"{index}: " + text * 120) if index % 2 == 0 else assistant(f"{index}: " + text * 120)
@@ -116,6 +136,9 @@ SCENARIOS = [
     ("plain chat protect_first_n 0", chat(50, 10), {"context_length": 20000, "protect_first_n": 0}),
     ("plain chat protect_last_n 4", chat(50, 10), {"context_length": 20000, "protect_last_n": 4}),
     ("tool batches", tool_flow(24, 18), {"context_length": 20000}),
+    ("oversized summary input", tool_flow(24, 70), {"context_length": 20000}),
+    ("oversized tool batch sampling", oversized_tool_batch_sampling(), {"context_length": 20000}),
+    ("oversized previous summary", oversized_previous_summary(), {"context_length": 20000}),
     ("generic old tool result", generic_old_tool_result(), {"context_length": 20000}),
     ("trailing tool round", trailing_tool_round(22, 18), {"context_length": 20000}),
     ("unicode and quoting", unicode_chat(), {"context_length": 20000}),

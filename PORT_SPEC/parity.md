@@ -1296,3 +1296,12 @@ and the retained window uses the projected rows. The source transcript is
 unchanged. Refused and failed results retain their outcome text. The pinned
 comparison exercises this projection with archival disabled. Specialized
 tool stubs, archive pointers, deduplication, and multimodal handling remain open.
+
+## Oversized compaction summary input
+
+Summary requests sample oversized records in evenly spaced slices anchored
+on the newest record. Gap and elision markers preserve the order of retained
+data. Typed reconstruction closes tool calls across gaps and carries orphan
+results as assistant data. Prior summaries are bounded separately, and the
+latest user language reference still uses the full source. Pinned differential
+scenarios cover oversized tool batches, sampled records, and prior summaries.
