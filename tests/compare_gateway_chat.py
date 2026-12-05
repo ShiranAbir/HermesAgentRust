@@ -21,6 +21,8 @@ PROFILE = "gateway-coder"
 MODEL = "profile-model"
 PROMPT = "Say hello"
 ANSWER = "Hello from provider"
+STREAM_PROMPT = "Stream me"
+STREAM_MODEL = "streamed-client-label"
 REFERENCE = r"""
 import asyncio
 import json
@@ -52,11 +54,27 @@ async def run_idempotent(self, request, body, compute, **kwargs):
 async def no_session_store(self):
     return None
 
+def synthetic_stream(self, stream_q, on_done=None, **kwargs):
+    async def produce():
+        stream_q.put_nowait("Stream ")
+        stream_q.put_nowait("answer")
+        return ({"final_response": "Stream answer", "completed": True,
+                 "session_id": kwargs["session_id"]},
+                {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0})
+    task = asyncio.create_task(produce())
+    def done(future):
+        if on_done is not None:
+            on_done(future)
+        stream_q.put_nowait(None)
+    task.add_done_callback(done)
+    return task, [None]
+
 adapter._implicit_chat_session = MethodType(implicit, adapter)
 adapter._select_request_route = MethodType(select_route, adapter)
 adapter._run_agent = MethodType(run_agent, adapter)
 adapter._run_idempotent = MethodType(run_idempotent, adapter)
 adapter._ensure_store_async = MethodType(no_session_store, adapter)
+adapter._spawn_stream_agent = MethodType(synthetic_stream, adapter)
 app = web.Application()
 app.router.add_post("/v1/chat/completions", adapter._handle_chat_completions)
 
@@ -73,8 +91,16 @@ async def main():
             headers={"Authorization": f"Bearer {key}", "X-Hermes-Session-Id": "python-session-id"})
         continued_result = [continued.status, await continued.json(),
                             continued.headers.get("X-Hermes-Session-Id")]
+        streamed = await client.post("/v1/chat/completions",
+            json={"model": "streamed-client-label", "stream": True,
+                  "messages": [{"role": "user", "content": "Stream me"}]},
+            headers={"Authorization": f"Bearer {key}", "X-Hermes-Session-Id": "python-session-id"})
+        stream_text = await streamed.text()
+        stream_data = [line[6:] for line in stream_text.splitlines() if line.startswith("data: ")]
+        streamed_result = [streamed.status, stream_data,
+                           streamed.headers.get("X-Hermes-Session-Id")]
     print(json.dumps({"unauthorized": denied, "authorized": result,
-                      "continued": continued_result}))
+                      "continued": continued_result, "streamed": streamed_result}))
 
 asyncio.run(main())
 """
@@ -87,10 +113,22 @@ class ProviderHandler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(length))
         self.requests.append({"path": self.path, "body": body, "authorization": self.headers.get("Authorization")})
-        payload = json.dumps({"choices": [{"message": {"role": "assistant", "content": ANSWER},
-                                          "finish_reason": "stop"}]}).encode()
+        if body.get("stream"):
+            frames = [
+                {"choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]},
+                {"choices": [{"index": 0, "delta": {"content": "Stream "}, "finish_reason": None}]},
+                {"choices": [{"index": 0, "delta": {"content": "answer"}, "finish_reason": None}]},
+                {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+            ]
+            payload = ("".join(f"data: {json.dumps(frame)}\n\n" for frame in frames)
+                       + "data: [DONE]\n\n").encode()
+            content_type = "text/event-stream"
+        else:
+            payload = json.dumps({"choices": [{"message": {"role": "assistant", "content": ANSWER},
+                                              "finish_reason": "stop"}]}).encode()
+            content_type = "application/json"
         self.send_response(200)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
@@ -99,8 +137,9 @@ class ProviderHandler(BaseHTTPRequestHandler):
         pass
 
 
-def request(base, token=None, *, session_id=None, prompt=PROMPT):
-    payload = json.dumps({"model": MODEL, "messages": [{"role": "user", "content": prompt}]}).encode()
+def request(base, token=None, *, session_id=None, prompt=PROMPT, model=MODEL, streaming=False):
+    payload = json.dumps({"model": model, "stream": streaming,
+                          "messages": [{"role": "user", "content": prompt}]}).encode()
     headers = {"Content-Type": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -112,7 +151,12 @@ def request(base, token=None, *, session_id=None, prompt=PROMPT):
     except HTTPError as error:
         response = error
     with response:
-        return response.status, json.loads(response.read()), response.headers.get("X-Hermes-Session-Id")
+        body = response.read().decode()
+        if streaming:
+            result = [line[6:] for line in body.splitlines() if line.startswith("data: ")]
+        else:
+            result = json.loads(body)
+        return response.status, result, response.headers.get("X-Hermes-Session-Id")
 
 
 def normalize(result):
@@ -125,6 +169,20 @@ def normalize(result):
         "choice": {"index": choice["index"], "message": choice["message"],
                    "finish_reason": choice["finish_reason"]},
     }
+
+
+def normalize_stream(result):
+    status, frames, _session_id = result
+    normalized = []
+    for frame in frames:
+        if frame == "[DONE]":
+            normalized.append(frame)
+        else:
+            value = json.loads(frame)
+            value.pop("id", None)
+            value.pop("created", None)
+            normalized.append(value)
+    return status, normalized
 
 
 def rust_gateway(binary, root, provider):
@@ -150,10 +208,13 @@ def rust_gateway(binary, root, provider):
         denied = request(base)
         result = request(base, KEY)
         continued = request(base, KEY, session_id=result[2], prompt="Follow up")
+        streamed = request(base, KEY, session_id=result[2], prompt=STREAM_PROMPT,
+                           model=STREAM_MODEL, streaming=True)
         process.send_signal(signal.SIGINT)
         if process.wait(timeout=5) != 0:
             raise AssertionError("Rust gateway did not shut down cleanly")
-        return {"unauthorized": denied, "authorized": result, "continued": continued}
+        return {"unauthorized": denied, "authorized": result,
+                "continued": continued, "streamed": streamed}
     finally:
         if process.poll() is None:
             process.kill()
@@ -170,7 +231,7 @@ def compare(upstream, binary, root):
             [sys.executable, "-c", REFERENCE, json.dumps([KEY, PROFILE, MODEL, PROMPT])],
             cwd=upstream, env=env, text=True, timeout=30,
         ))
-        expected = {name: (result[0], result[1]) if name != "continued" else
+        expected = {name: (result[0], result[1]) if name not in {"continued", "streamed"} else
                     (result[0], result[1], result[2]) for name, result in expected.items()}
         actual = rust_gateway(binary, root, provider)
         check_equal("unauthorized chat completion", actual["unauthorized"][:2], expected["unauthorized"])
@@ -181,8 +242,13 @@ def compare(upstream, binary, root):
                      expected["continued"][2] == "python-session-id"), (True, True))
         check_equal("continued chat completion response", normalize(actual["continued"][:2]),
                     normalize(expected["continued"]))
+        check_equal("streamed text-only chunks match pinned handler",
+                    normalize_stream(actual["streamed"]), normalize_stream(expected["streamed"]))
+        check_equal("streaming session header is returned and echoed",
+                    (actual["streamed"][2] == actual["authorized"][2],
+                     expected["streamed"][2] == "python-session-id"), (True, True))
         calls = ProviderHandler.requests
-        check_equal("provider receives two configured-model requests", len(calls), 2)
+        check_equal("provider receives three configured-model requests", len(calls), 3)
         check_equal("configured provider path", calls[0]["path"], "/v1/chat/completions")
         check_equal("configured provider auth", calls[0]["authorization"], "Bearer synthetic-provider-key")
         check_equal("first request body uses profile model and plain user text", calls[0]["body"], {
@@ -193,6 +259,9 @@ def compare(upstream, binary, root):
             {"role": "assistant", "content": ANSWER},
             {"role": "user", "content": "Follow up"},
         ])
+        check_equal("streamed request sends configured model and stream flag",
+                    (calls[2]["body"]["model"], calls[2]["body"]["stream"]),
+                    (MODEL, True))
     finally:
         provider.shutdown()
         provider.server_close()
@@ -211,7 +280,7 @@ def main():
     ).strip(), UPSTREAM)
     with TemporaryDirectory(prefix="hermes-gateway-chat-") as directory:
         compare(upstream, binary, Path(directory))
-    print("Authenticated chat-completions response and session-header behavior agree with pinned Python.")
+    print("Authenticated buffered and streamed chat completions agree with the pinned Python handler.")
 
 
 if __name__ == "__main__":

@@ -4,7 +4,7 @@ use std::future::Future;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::ApiMode;
 use crate::model::{ChatModel, Completions, Messages, Responses};
@@ -13,13 +13,17 @@ use crate::tools::Tools;
 use anyhow::{Context, Result, ensure};
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use futures_util::stream;
 use hermes_config::model::ModelConfig;
-use hermes_runtime::{TurnInput, TurnLimits, run_turn};
+use hermes_contracts::TurnEvent;
+use hermes_runtime::{CommittedTurn, Session, TurnError, TurnInput, TurnLimits, run_turn};
 use hermes_sqlite::{SessionNotFound, SqliteSession};
 use serde_json::{Value, json};
+use std::convert::Infallible;
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -42,6 +46,18 @@ impl fmt::Display for RequestedSessionNotFound {
 }
 
 impl std::error::Error for RequestedSessionNotFound {}
+
+#[derive(Debug)]
+struct UnsupportedStreamingProvider;
+
+impl fmt::Display for UnsupportedStreamingProvider {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .write_str("streaming is supported only for the configured Chat Completions API mode")
+    }
+}
+
+impl std::error::Error for UnsupportedStreamingProvider {}
 
 #[derive(Clone)]
 struct GatewayState {
@@ -165,13 +181,7 @@ async fn chat_completions(
             );
         }
     };
-    if request.stream == Some(true) {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "Streaming is not supported by this gateway route",
-            "invalid_request_error",
-        );
-    }
+    let streaming = request.stream.unwrap_or(false);
     let [message] = request.messages.as_slice() else {
         return api_error(
             StatusCode::BAD_REQUEST,
@@ -197,13 +207,26 @@ async fn chat_completions(
             "invalid_request_error",
         );
     };
+    let model_label = request
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .unwrap_or(state.model_name.as_ref())
+        .to_owned();
+    if streaming {
+        return match prepare_gateway_turn(&state.profile_root, session_id, true).await {
+            Ok(prepared) => stream_gateway_turn(prepared, content.to_owned(), model_label),
+            Err(error) => gateway_turn_error(error),
+        };
+    }
     match run_gateway_turn(&state.profile_root, content.to_owned(), session_id).await {
         Ok((session_id, answer)) => {
             let mut response = Json(json!({
             "id": format!("chatcmpl-{session_id}"),
             "object": "chat.completion",
             "created": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
-            "model": request.model.as_deref().map(str::trim).filter(|model| !model.is_empty()).unwrap_or(state.model_name.as_ref()),
+            "model": model_label,
             "choices": [{"index": 0, "message": {"role": "assistant", "content": answer}, "finish_reason": "stop"}],
             })).into_response();
             if let Ok(value) = HeaderValue::from_str(&session_id) {
@@ -211,16 +234,29 @@ async fn chat_completions(
             }
             response
         }
-        Err(error) if error.is::<RequestedSessionNotFound>() => api_error(
+        Err(error) => gateway_turn_error(error),
+    }
+}
+
+fn gateway_turn_error(error: anyhow::Error) -> Response {
+    if error.is::<RequestedSessionNotFound>() {
+        api_error(
             StatusCode::NOT_FOUND,
             "Session was not found",
             "invalid_request_error",
-        ),
-        Err(_) => api_error(
+        )
+    } else if error.is::<UnsupportedStreamingProvider>() {
+        api_error(
+            StatusCode::BAD_REQUEST,
+            "Streaming is supported only for the configured Chat Completions API mode",
+            "invalid_request_error",
+        )
+    } else {
+        api_error(
             StatusCode::BAD_GATEWAY,
             "The configured model request failed",
             "model_error",
-        ),
+        )
     }
 }
 
@@ -255,11 +291,18 @@ fn session_id_header(
         .map_err(|_| "Invalid session ID")
 }
 
-async fn run_gateway_turn(
+struct PreparedGatewayTurn {
+    session_id: String,
+    session: SqliteSession,
+    model: ChatModel,
+    tools: Tools,
+}
+
+async fn prepare_gateway_turn(
     profile_root: &Path,
-    content: String,
     requested_session: Option<hermes_contracts::SessionId>,
-) -> Result<(String, String)> {
+    streaming: bool,
+) -> Result<PreparedGatewayTurn> {
     let config = ModelConfig::parse(&profiles::read_config(profile_root)?)
         .context("read selected profile model settings")?;
     let base_url = config
@@ -271,9 +314,12 @@ async fn run_gateway_turn(
     let tools = Tools::new(false, &[], None, profile_root);
     let definitions = tools.definitions()?;
     let mode = ApiMode::resolve(None, config.api_mode.as_deref(), &base_url)?;
+    if streaming && !matches!(mode, ApiMode::ChatCompletions) {
+        return Err(anyhow::Error::new(UnsupportedStreamingProvider));
+    }
     let is_resume = requested_session.is_some();
     let id = requested_session.unwrap_or_else(hermes_contracts::SessionId::new_interactive);
-    let mut session = match SqliteSession::open(profile_root.to_path_buf(), id, is_resume).await {
+    let session = match SqliteSession::open(profile_root.to_path_buf(), id, is_resume).await {
         Ok(session) => session,
         Err(error) if is_resume && error.as_ref().downcast_ref::<SessionNotFound>().is_some() => {
             return Err(anyhow::Error::new(RequestedSessionNotFound));
@@ -282,10 +328,13 @@ async fn run_gateway_turn(
             return Err(anyhow::Error::from_boxed(error).context("open gateway session"));
         }
     };
-    let mut model = match mode {
-        ApiMode::ChatCompletions => {
-            ChatModel::Completions(Completions::new(&base_url, model_name, false, definitions)?)
-        }
+    let model = match mode {
+        ApiMode::ChatCompletions => ChatModel::Completions(Completions::new(
+            &base_url,
+            model_name,
+            streaming,
+            definitions,
+        )?),
         ApiMode::AnthropicMessages => {
             ChatModel::Messages(Messages::new(&base_url, model_name, false, definitions)?)
         }
@@ -293,11 +342,25 @@ async fn run_gateway_turn(
             ChatModel::Responses(Responses::new(&base_url, model_name, false, definitions)?)
         }
     };
+    Ok(PreparedGatewayTurn {
+        session_id: session.id().to_string(),
+        session,
+        model,
+        tools,
+    })
+}
+
+async fn run_gateway_turn(
+    profile_root: &Path,
+    content: String,
+    requested_session: Option<hermes_contracts::SessionId>,
+) -> Result<(String, String)> {
+    let mut prepared = prepare_gateway_turn(profile_root, requested_session, false).await?;
     let (sender, mut receiver) = mpsc::channel(16);
     let turn = run_turn(
-        &mut session,
-        &mut model,
-        &tools,
+        &mut prepared.session,
+        &mut prepared.model,
+        &prepared.tools,
         TurnInput::New(content),
         sender,
         CancellationToken::new(),
@@ -309,7 +372,175 @@ async fn run_gateway_turn(
     let drain = async { while receiver.recv().await.is_some() {} };
     let (outcome, ()) = tokio::join!(turn, drain);
     let outcome = outcome.context("run gateway model turn")?;
-    Ok((outcome.session_id.to_string(), outcome.response))
+    Ok((prepared.session_id, outcome.response))
+}
+
+struct GatewayStreamTask {
+    cancel: CancellationToken,
+    task: Option<tokio::task::JoinHandle<Result<CommittedTurn, TurnError>>>,
+    cleanup_grace: Duration,
+}
+
+impl Drop for GatewayStreamTask {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        let Some(mut task) = self.task.take() else {
+            return;
+        };
+        let cleanup_grace = self.cleanup_grace;
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                if tokio::time::timeout(cleanup_grace, &mut task)
+                    .await
+                    .is_err()
+                {
+                    task.abort();
+                }
+            });
+        } else {
+            task.abort();
+        }
+    }
+}
+
+struct ChatCompletionSse {
+    receiver: mpsc::Receiver<TurnEvent>,
+    task: GatewayStreamTask,
+    completion_id: String,
+    model: String,
+    created: u64,
+    role_sent: bool,
+    final_sent: bool,
+    done_sent: bool,
+}
+
+impl ChatCompletionSse {
+    fn chunk(&self, delta: Value, finish_reason: Option<&str>) -> Value {
+        json!({
+            "id": self.completion_id,
+            "object": "chat.completion.chunk",
+            "created": self.created,
+            "model": self.model,
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+        })
+    }
+
+    async fn next_event(&mut self) -> Option<Event> {
+        if !self.role_sent {
+            self.role_sent = true;
+            return Some(
+                Event::default().data(self.chunk(json!({"role":"assistant"}), None).to_string()),
+            );
+        }
+        if self.final_sent && !self.done_sent {
+            self.done_sent = true;
+            return Some(Event::default().data("[DONE]"));
+        }
+        if self.done_sent {
+            return None;
+        }
+
+        loop {
+            match self.receiver.recv().await {
+                Some(TurnEvent::Text { delta }) if !delta.is_empty() => {
+                    return Some(
+                        Event::default()
+                            .data(self.chunk(json!({"content":delta}), None).to_string()),
+                    );
+                }
+                Some(_) => {}
+                None => {
+                    let task_result = if let Some(task) = self.task.task.as_mut() {
+                        let result = task.await;
+                        self.task.task.take();
+                        Some(result)
+                    } else {
+                        None
+                    };
+                    let succeeded = matches!(task_result, Some(Ok(Ok(_))));
+                    let mut finish =
+                        self.chunk(json!({}), Some(if succeeded { "stop" } else { "error" }));
+                    finish["usage"] = json!({
+                        "prompt_tokens": 0,
+                        "completion_tokens": 0,
+                        "total_tokens": 0,
+                    });
+                    if !succeeded {
+                        finish["error"] = json!({
+                            "message": "The configured model request failed",
+                            "type": "model_error",
+                        });
+                    }
+                    self.final_sent = true;
+                    return Some(Event::default().data(finish.to_string()));
+                }
+            }
+        }
+    }
+}
+
+fn stream_gateway_turn(
+    mut prepared: PreparedGatewayTurn,
+    content: String,
+    model: String,
+) -> Response {
+    let session_id = prepared.session_id;
+    let completion_id = format!(
+        "chatcmpl-{}",
+        hermes_contracts::SessionId::new_interactive()
+    );
+    let created = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let cancel = CancellationToken::new();
+    let task_cancel = cancel.clone();
+    let (sender, receiver) = mpsc::channel(16);
+    let task = tokio::spawn(async move {
+        run_turn(
+            &mut prepared.session,
+            &mut prepared.model,
+            &prepared.tools,
+            TurnInput::New(content),
+            sender,
+            task_cancel,
+            TurnLimits {
+                max_model_calls: 1,
+                timeout: Duration::from_secs(60),
+            },
+        )
+        .await
+    });
+    let state = ChatCompletionSse {
+        receiver,
+        task: GatewayStreamTask {
+            cancel,
+            task: Some(task),
+            cleanup_grace: Duration::from_secs(2),
+        },
+        completion_id,
+        model,
+        created,
+        role_sent: false,
+        final_sent: false,
+        done_sent: false,
+    };
+    let body = stream::unfold(state, |mut state| async move {
+        state
+            .next_event()
+            .await
+            .map(|event| (Ok::<_, Infallible>(event), state))
+    });
+    let mut response = Sse::new(body)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
+        .into_response();
+    if let Ok(value) = HeaderValue::from_str(&session_id) {
+        response.headers_mut().insert("X-Hermes-Session-Id", value);
+    }
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    response
 }
 
 fn api_error(status: StatusCode, message: &str, kind: &str) -> Response {
@@ -431,7 +662,24 @@ async fn shutdown_signal() {
 
 #[cfg(test)]
 mod tests {
-    use super::{has_usable_api_key, resolve_model_name};
+    use std::time::Duration;
+
+    use hermes_runtime::{CommittedTurn, TurnError};
+    use tokio::sync::{mpsc, oneshot};
+    use tokio::task::JoinHandle;
+    use tokio_util::sync::CancellationToken;
+
+    use super::{ChatCompletionSse, GatewayStreamTask, has_usable_api_key, resolve_model_name};
+
+    struct DropSignal(Option<oneshot::Sender<()>>);
+
+    impl Drop for DropSignal {
+        fn drop(&mut self) {
+            if let Some(sender) = self.0.take() {
+                let _ = sender.send(());
+            }
+        }
+    }
 
     #[test]
     fn gateway_key_must_be_present_strong_and_non_placeholder() {
@@ -454,5 +702,50 @@ mod tests {
         );
         assert_eq!(resolve_model_name(Some("coder"), None), "coder");
         assert_eq!(resolve_model_name(Some("default"), None), "hermes-agent");
+    }
+
+    #[tokio::test]
+    async fn dropping_sse_while_turn_join_is_pending_aborts_after_cleanup_grace() {
+        let (sender, receiver) = mpsc::channel(1);
+        let (_hold_sender, hold_receiver) = oneshot::channel::<()>();
+        let (started_sender, started_receiver) = oneshot::channel();
+        let (drop_sender, drop_receiver) = oneshot::channel();
+        let cancel = CancellationToken::new();
+        let task: JoinHandle<Result<CommittedTurn, TurnError>> = tokio::spawn(async move {
+            let _drop_signal = DropSignal(Some(drop_sender));
+            drop(sender);
+            let _ = started_sender.send(());
+            let _ = hold_receiver.await;
+            Err(TurnError::Cancelled)
+        });
+        let mut stream = ChatCompletionSse {
+            receiver,
+            task: GatewayStreamTask {
+                cancel,
+                task: Some(task),
+                cleanup_grace: Duration::from_millis(20),
+            },
+            completion_id: "chatcmpl-test".to_owned(),
+            model: "test-model".to_owned(),
+            created: 1,
+            role_sent: false,
+            final_sent: false,
+            done_sent: false,
+        };
+
+        assert!(stream.next_event().await.is_some());
+        started_receiver.await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), stream.next_event())
+                .await
+                .is_err()
+        );
+        assert!(stream.task.task.is_some());
+        drop(stream);
+
+        tokio::time::timeout(Duration::from_secs(1), drop_receiver)
+            .await
+            .expect("cancelled stream task is aborted within its cleanup deadline")
+            .unwrap();
     }
 }
