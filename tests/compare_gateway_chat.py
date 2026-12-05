@@ -112,6 +112,137 @@ async def main():
 asyncio.run(main())
 """
 
+MULTI_REFERENCE = r"""
+import asyncio
+import json
+import sys
+from types import MethodType, SimpleNamespace
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+from gateway.config import PlatformConfig
+from gateway.platforms.api_server import APIServerAdapter
+import gateway.platforms.api_server_runs as runs
+
+key, stored, cases = json.loads(sys.argv[1])
+adapter = APIServerAdapter(PlatformConfig(enabled=True, extra={"key": key}))
+calls = []
+
+async def implicit(self, request, session_id):
+    return session_id, None
+
+def select_route(self, body, **kwargs):
+    return None, {}, None
+
+async def run_agent(self, **kwargs):
+    calls.append({name: kwargs.get(name) for name in
+                  ("user_message", "conversation_history", "ephemeral_system_prompt")})
+    return ({"final_response": "ok", "completed": True, "session_id": kwargs["session_id"]},
+            {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2})
+
+async def run_idempotent(self, request, body, compute, **kwargs):
+    return await compute(), None
+
+async def ensure_store(self):
+    return object()
+
+class Row:
+    def __init__(self, message):
+        self.message = message
+    def as_openai_message(self):
+        return self.message
+
+class Messages:
+    async def read_conversation(self, session_id):
+        return [Row(message) for message in stored]
+
+async def live_session(adapter, session_id):
+    return session_id
+
+runs._resolve_live_session_id = live_session
+adapter._store_beside = lambda store: SimpleNamespace(aio=SimpleNamespace(messages=Messages()))
+for name, function in [("_implicit_chat_session", implicit), ("_select_request_route", select_route),
+                       ("_run_agent", run_agent), ("_run_idempotent", run_idempotent),
+                       ("_ensure_store_async", ensure_store)]:
+    setattr(adapter, name, MethodType(function, adapter))
+app = web.Application()
+app.router.add_post("/v1/chat/completions", adapter._handle_chat_completions)
+
+async def main():
+    results = []
+    async with TestClient(TestServer(app)) as client:
+        for name, body, extra in cases:
+            calls.clear()
+            headers = {"Authorization": f"Bearer {key}", **extra}
+            if isinstance(body, str):
+                response = await client.post("/v1/chat/completions", data=body,
+                                             headers={**headers, "Content-Type": "application/json"})
+            else:
+                response = await client.post("/v1/chat/completions", json=body, headers=headers)
+            payload = await response.json()
+            results.append([name, response.status, payload if response.status != 200 else None,
+                            list(calls)])
+    print(json.dumps(results))
+
+asyncio.run(main())
+"""
+
+
+def multi_cases():
+    """(name, body, headers). Success cases must reach the agent; the rest must be rejected."""
+    def user(text):
+        return {"role": "user", "content": text}
+
+    def part(kind, **fields):
+        return {"type": kind, **fields}
+
+    return [
+        ["system, developer, history and current turn", {"messages": [
+            {"role": "system", "content": "Rule A"}, {"role": "developer", "content": "ignored"},
+            user("first"), {"role": "assistant", "content": "earlier"},
+            {"role": "system", "content": "Rule B"}, user("second")]}, {}],
+        ["history is replaced by the stored session", {"messages": [
+            {"role": "system", "content": "Rule C"}, user("client copy"),
+            {"role": "assistant", "content": "client reply"}, user("third")]},
+         {"X-Hermes-Session-Id": "SESSION"}],
+        ["last assistant message is the current turn", {"messages": [
+            user("q"), {"role": "assistant", "content": "tail"}]}, {}],
+        ["tool messages are ignored", {"messages": [user("q"), {"role": "tool", "content": "x"}]}, {}],
+        ["text parts flatten", {"messages": [{"role": "user", "content": [
+            part("text", text="a"), part(" INPUT_text ", text="b"), "c", 5,
+            part("text", text=0), part("text", text="")]}]}, {}],
+        ["system parts flatten", {"messages": [
+            {"role": "system", "content": [part("text", text="s"), part("text", text=0), ["n"]]},
+            user("u")]}, {}],
+        ["empty system message keeps its separator", {"messages": [
+            {"role": "system", "content": "A"}, {"role": "system", "content": ""}, user("u")]}, {}],
+        ["null assistant content stays in history", {"messages": [
+            user("q"), {"role": "assistant", "content": None, "tool_calls": [{"id": "1"}]},
+            user("u")]}, {}],
+        ["scalar content is stringified", {"messages": [user(42)]}, {}],
+        ["numeric stream flag", {"stream": 0, "messages": [user("u")]}, {}],
+        ["missing messages", {}, {}],
+        ["empty messages", {"messages": []}, {}],
+        ["string messages", {"messages": "hi"}, {}],
+        ["system only", {"messages": [{"role": "system", "content": "s"}]}, {}],
+        ["blank user", {"messages": [user("  ")]}, {}],
+        ["null content", {"messages": [user(None)]}, {}],
+        ["missing content", {"messages": [{"role": "user"}]}, {}],
+        ["role case matters", {"messages": [{"role": "User", "content": "x"}]}, {}],
+        ["file part in history", {"messages": [
+            {"role": "assistant", "content": [part("file")]}, user("u")]}, {}],
+        ["unknown part type", {"messages": [{"role": "user", "content": [part("audio")]}]}, {}],
+        ["missing part type", {"messages": [{"role": "user", "content": [{"text": "x"}]}]}, {}],
+        ["bad image scheme", {"messages": [{"role": "user", "content": [
+            part("image_url", image_url={"url": "ftp://x"})]}]}, {}],
+        ["empty image url", {"messages": [{"role": "user", "content": [
+            part("input_image", image_url="")]}]}, {}],
+        ["non-image data url", {"messages": [{"role": "user", "content": [
+            part("image_url", image_url={"url": "data:text/plain,x"})]}]}, {}],
+        ["bad image detail", {"messages": [{"role": "user", "content": [
+            part("image_url", image_url={"url": "http://x/y.png", "detail": " "})]}]}, {}],
+        ["invalid JSON", "{", {}],
+    ]
+
 
 class ProviderHandler(BaseHTTPRequestHandler):
     requests = []
@@ -448,6 +579,114 @@ def compare(upstream, binary, root):
         native_thread.join(timeout=2)
 
 
+class MultiProviderHandler(ProviderHandler):
+    requests = []
+
+
+def post_raw(base, body, session_id=None):
+    payload = body.encode() if isinstance(body, str) else json.dumps(body).encode()
+    headers = {"Content-Type": "application/json", "Authorization": f"Bearer {KEY}"}
+    if session_id:
+        headers["X-Hermes-Session-Id"] = session_id
+    try:
+        response = urlopen(Request(base + "/v1/chat/completions", data=payload, headers=headers),
+                           timeout=10)
+    except HTTPError as error:
+        response = error
+    with response:
+        return response.status, json.loads(response.read()), response.headers.get("X-Hermes-Session-Id")
+
+
+def rust_multi_message(binary, root, provider, cases):
+    state = root / "rust-multi"
+    profile = state / "profiles" / PROFILE
+    profile.mkdir(parents=True)
+    (profile / "config.yaml").write_text(
+        f"model:\n  default: {MODEL}\n  base_url: http://127.0.0.1:{provider.server_port}/v1/\n",
+        encoding="utf-8",
+    )
+    (profile / "SOUL.md").write_text(SOUL, encoding="utf-8")
+    env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT") if key in os.environ}
+    env.update(API_SERVER_HOST="127.0.0.1", API_SERVER_PORT="0", API_SERVER_KEY=KEY,
+               HERMES_CHAT_COMPLETIONS_API_KEY="synthetic-provider-key")
+    process = subprocess.Popen(
+        [str(binary), "--state-dir", str(state), "--profile", PROFILE, "gateway"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+    )
+    try:
+        line = process.stdout.readline()
+        if not line:
+            raise AssertionError(f"Rust gateway failed to bind: {process.stderr.read()}")
+        base = line.strip().removeprefix("Gateway API listening at ")
+        seed = post_raw(base, {"messages": [{"role": "user", "content": PROMPT}]})
+        results = []
+        for name, body, headers in cases:
+            session = seed[2] if headers else None
+            before = len(MultiProviderHandler.requests)
+            status, payload, _ = post_raw(base, body, session)
+            sent = None
+            if status == 200:
+                messages = MultiProviderHandler.requests[before]["body"]["messages"]
+                prompt = messages[0]["content"] if messages[0]["role"] == "system" else None
+                extra = None
+                if prompt is not None and prompt != SOUL:
+                    extra = prompt.removeprefix(SOUL + "\n\n")
+                rest = messages[1:] if prompt is not None else messages
+                sent = {"user_message": rest[-1]["content"], "conversation_history": rest[:-1],
+                        "ephemeral_system_prompt": extra}
+            results.append([name, status, payload if status != 200 else None, sent])
+        process.send_signal(signal.SIGINT)
+        if process.wait(timeout=5) != 0:
+            raise AssertionError("Rust gateway did not shut down cleanly")
+        return results, state
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+
+
+def compare_multi_message(upstream, binary, root):
+    cases = multi_cases()
+    stored = [{"role": "user", "content": PROMPT}, {"role": "assistant", "content": ANSWER}]
+    expected = json.loads(subprocess.check_output(
+        [sys.executable, "-c", MULTI_REFERENCE, json.dumps([KEY, stored, cases])],
+        cwd=upstream, env=reference_env(root), text=True, timeout=60,
+    ))
+    provider = ThreadingHTTPServer(("127.0.0.1", 0), MultiProviderHandler)
+    thread = Thread(target=provider.serve_forever, daemon=True)
+    thread.start()
+    try:
+        actual, state = rust_multi_message(binary, root, provider, cases)
+    finally:
+        provider.shutdown()
+        provider.server_close()
+        thread.join(timeout=2)
+    check_equal("multi-message case count", len(actual), len(expected))
+    for want, got in zip(expected, actual):
+        name, status, error, calls = want
+        check_equal(f"multi-message {name}: status", got[1], status)
+        if status != 200:
+            check_equal(f"multi-message {name}: error body", got[2], error)
+            continue
+        (call,) = calls
+        check_equal(f"multi-message {name}: agent inputs", got[3], {
+            "user_message": call["user_message"],
+            "conversation_history": call["conversation_history"],
+            # The agent strips the layered prompt (agent/turn_context.py), trimming the tail.
+            "ephemeral_system_prompt": (call["ephemeral_system_prompt"] or "").strip() or None,
+        })
+    # Upstream flushes only rows outside conversation_history, so client supplied history is sent
+    # to the model but never stored; Rust stores just the current user and assistant messages.
+    with sqlite3.connect(state / "profiles" / PROFILE / "sessions.sqlite3") as connection:
+        rows = connection.execute(
+            "SELECT json_extract(payload, '$.role'), json_extract(payload, '$.content') "
+            "FROM messages ORDER BY sequence").fetchall()
+    stored_text = {content for _, content in rows}
+    check_equal("client history is never stored",
+                stored_text & {"client copy", "client reply", "earlier", "first"}, set())
+    check_equal("current user messages are stored", {"second", "third", "tail"} <= stored_text, True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--upstream", required=True, type=Path)
@@ -460,6 +699,9 @@ def main():
     ).strip(), UPSTREAM)
     with TemporaryDirectory(prefix="hermes-gateway-chat-") as directory:
         compare(upstream, binary, Path(directory))
+        multi_root = Path(directory) / "multi"
+        multi_root.mkdir()
+        compare_multi_message(upstream, binary, multi_root)
     print("Buffered and native provider SSE agree with the pinned Python chat writer.")
 
 

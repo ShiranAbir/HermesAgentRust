@@ -614,7 +614,7 @@ It requires a non-placeholder
 the pinned precedence: `API_SERVER_MODEL_NAME`, selected named profile, then
 `hermes-agent`. Ctrl+C requests Axum graceful shutdown.
 
-The buffered chat route accepts one plain-text user message, authenticates
+The chat route accepts the multi-message shape described below, authenticates
 before reading model settings or opening a session, and stores the turn in
 the selected profile's SQLite database. The selected profile supplies the
 provider URL, mode, and model. The request's optional model label is reflected
@@ -636,14 +636,60 @@ second turn against the pinned Python handler.
   --upstream /path/to/hermes-upstream --rust-binary /path/to/hermes
 ```
 
-Implicit session ID derivation, streaming, tool execution, multi-message
-requests, `/v1/responses`, runs and sessions, profile multiplexing, and
+Implicit session ID derivation, tool execution, `/v1/responses`, runs and sessions, profile multiplexing, and
 managed service lifecycle remain open.
 
 The Anthropic differential can launch through these settings with
 `--from-profile` and compares the resulting request to the pinned adapter.
 Implicit provider discovery, provider-defined endpoint defaults, managed
 configuration, environment interpolation, and model inference remain open.
+
+## Gateway multi-message chat requests
+
+`POST /v1/chat/completions` parses `messages` like the pinned
+`_parse_chat_messages` and `_handle_chat_completions`. All `system` messages
+join with a newline into the request's ephemeral system prompt. Rust layers it
+after the selected profile SOUL.md with a blank line and strips the result, as
+the pinned agent does. `developer`, `tool` and unknown roles are ignored; roles
+are case sensitive. The last `user` or `assistant` message is the current turn,
+even when it is an assistant message, and the rest of that sequence is client
+history. Content is normalized like `_normalize_multimodal_content`: text,
+`input_text` and `output_text` parts join with a newline, `null` becomes the
+empty string, and scalar or object content is stringified with Python `str`.
+Text is capped at 65,536 characters and part lists at 1,000 items.
+
+Validation errors return 400 with the pinned bodies: bare `{message, type}` for
+missing, non-list or empty `messages` and for no visible final user message;
+and the OpenAI envelope with `param` `messages[i].content` and codes
+`unsupported_content_type`, `invalid_image_url` or `invalid_content_part` for
+file parts, unknown part types, bad image URLs and bad image detail. Malformed
+JSON returns `Invalid JSON in request body` with null `param` and `code`. The
+body is validated before the session header, as upstream does, and the body
+limit is 10 MB. `stream` uses the pinned `_coerce_request_bool` rules.
+
+With `X-Hermes-Session-Id` the stored session supplies history and the body's
+history is discarded, as upstream replaces it from the store. Without the
+header the gateway starts a new session and sends the client history to the
+model for that turn. Only the current user message and the assistant reply are
+stored: the pinned agent flush stamps `conversation_history` rows as already
+durable and never writes them. `_build_response_conversation_history` governs
+the Responses store, which is a separate route and is not ported here.
+
+`tests/compare_gateway_chat.py` runs 26 request shapes through the pinned
+handler with agent execution replaced, and compares status, error body and the
+agent's user message, history and ephemeral prompt with the Rust provider
+request. `crates/cli/tests/gateway_messages.rs` covers provider requests,
+stored rows and the error table.
+
+Open gaps: image parts pass upstream validation but Rust returns 400
+`unsupported_content_type` because the model adapters send text only. A non
+object body or message entry returns 400 here while the pinned handler fails
+with an unhandled 500. Python `str` of an object or float uses sorted keys and
+Rust number formatting, so nested objects with unsorted keys and exponent
+floats can differ. Oversized bodies are not compared against the pinned 413
+shape. Tool calls and tool role messages, implicit fingerprinted session IDs,
+idempotency keys, `X-Hermes-Session-Key`, per-request model routing and the
+`hermes_notification_category` field remain open.
 
 ## Provider token usage
 

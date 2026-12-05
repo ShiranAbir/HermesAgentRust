@@ -130,8 +130,9 @@ Track the port against Nous Research Hermes Agent at
   - [x] Stream authenticated gateway text replies from Anthropic Messages and Responses providers.
   - [x] Apply the selected profile persona to authenticated gateway text turns.
   - [x] Cover fresh gateway request history ordering and failure semantics.
-  - [ ] Port tool calls, multi-message requests, and implicit
-    session IDs.
+  - [x] Port gateway multi-message requests: system messages, client history,
+    and validation errors.
+  - [ ] Port gateway tool calls and implicit session IDs.
 - [ ] **Plugins, skills, and integrations.** Port bundled tools and plugins,
   media, execution backends, MCP, skills, and discovery catalogs. Verify
   permission and lifecycle behavior and the opt-in external Python bridge.
