@@ -27,13 +27,29 @@ struct Job {
     occurrence: String,
 }
 
-fn job(root: &std::path::Path, id: &str) -> Result<Job> {
+fn lookup(root: &std::path::Path, id: &str) -> Result<Value> {
     let jobs = cron_list::read_jobs(root)?;
     let mut matches = jobs
         .into_iter()
         .filter(|j| j.get("id").and_then(Value::as_str) == Some(id));
     let value = matches.next().context("job not found")?;
     ensure!(matches.next().is_none(), "duplicate job ID");
+    Ok(value)
+}
+
+fn occurrence(value: &Value) -> Result<String> {
+    let next = value
+        .get("next_run_at")
+        .and_then(Value::as_str)
+        .context("job requires next_run_at; supply --occurrence for historical status")?;
+    Ok(DateTime::parse_from_rfc3339(next)
+        .context("next_run_at must include an offset")?
+        .with_timezone(&Utc)
+        .to_rfc3339())
+}
+
+fn job(root: &std::path::Path, id: &str) -> Result<Job> {
+    let value = lookup(root, id)?;
     let object = value.as_object().context("invalid job")?;
     // Refuse unknown fields instead of silently dropping execution instructions.
     const ALLOWED: &[&str] = &[
@@ -50,6 +66,11 @@ fn job(root: &std::path::Path, id: &str) -> Result<Job> {
         "created_at",
         "updated_at",
         "catch_up",
+        "skills",
+        "no_agent",
+        "repeat",
+        "failure_streak",
+        "deliver",
     ];
     for (key, value) in object {
         ensure!(
@@ -57,6 +78,30 @@ fn job(root: &std::path::Path, id: &str) -> Result<Job> {
             "unsupported job field: {key}"
         );
     }
+    ensure!(
+        object
+            .get("skills")
+            .is_none_or(|v| v.is_null() || v.as_array().is_some_and(Vec::is_empty)),
+        "unsupported job field: skills"
+    );
+    ensure!(
+        object
+            .get("no_agent")
+            .is_none_or(|v| v.is_null() || v == false),
+        "unsupported job field: no_agent"
+    );
+    ensure!(
+        object
+            .get("failure_streak")
+            .is_none_or(|v| v.is_null() || v.as_u64() == Some(0)),
+        "unsupported job field: failure_streak"
+    );
+    ensure!(
+        object
+            .get("deliver")
+            .is_none_or(|v| v.is_null() || v.as_str() == Some("local")),
+        "unsupported job field: deliver"
+    );
     ensure!(
         match object.get("enabled") {
             None | Some(Value::Null) => true,
@@ -66,11 +111,9 @@ fn job(root: &std::path::Path, id: &str) -> Result<Job> {
         "job is disabled or has invalid enabled state"
     );
     ensure!(
-        !matches!(
-            object.get("state").and_then(Value::as_str),
-            Some("completed" | "error" | "paused")
-        ),
-        "job is not scheduled"
+        matches!(object.get("state"), None | Some(Value::Null))
+            || object.get("state").and_then(Value::as_str) == Some("scheduled"),
+        "job is not scheduled or has invalid state"
     );
     ensure!(
         object.get("paused_at").is_none_or(Value::is_null),
@@ -94,14 +137,14 @@ fn job(root: &std::path::Path, id: &str) -> Result<Job> {
         "once" => ensure!(
             schedule
                 .keys()
-                .all(|k| matches!(k.as_str(), "kind" | "run_at")),
+                .all(|k| matches!(k.as_str(), "kind" | "run_at" | "display")),
             "unsupported one-shot schedule field"
         ),
         "interval" => {
             ensure!(
                 schedule
                     .keys()
-                    .all(|k| matches!(k.as_str(), "kind" | "minutes")),
+                    .all(|k| matches!(k.as_str(), "kind" | "minutes" | "display")),
                 "unsupported interval schedule field"
             );
             ensure!(
@@ -113,6 +156,21 @@ fn job(root: &std::path::Path, id: &str) -> Result<Job> {
             );
         }
         _ => bail!("only one-shot and interval jobs are supported"),
+    }
+    if let Some(repeat) = object.get("repeat").filter(|v| !v.is_null()) {
+        let repeat = repeat.as_object().context("invalid repeat")?;
+        ensure!(
+            repeat.len() == 2 && repeat.get("completed").and_then(Value::as_u64) == Some(0),
+            "unsupported repeat state"
+        );
+        let times = repeat.get("times").context("invalid repeat times")?;
+        ensure!(
+            times.is_null() || (kind == "once" && times.as_u64() == Some(1)),
+            "unsupported repeat limit"
+        );
+    }
+    if let Some(display) = schedule.get("display") {
+        ensure!(display.is_string(), "invalid schedule display");
     }
     let next = object
         .get("next_run_at")
@@ -199,9 +257,17 @@ pub async fn run(root: PathBuf, id: &str, fixture: Option<PathBuf>) -> Result<()
         "Cron claim {} occurrence {}; session {}",
         claim.token, claim.occurrence, session_id
     );
-    let mut session = SqliteSession::open(root, session_id, false)
-        .await
-        .map_err(adapter)?;
+    let mut session = match SqliteSession::open(root, session_id, false).await {
+        Ok(session) => session,
+        Err(error) => {
+            let reason = adapter(error);
+            return match claims.release(&claim).await {
+                Ok(true) => Err(reason.context("session setup failed before dispatch; claim released")),
+                Ok(false) => Err(reason.context(format!("session setup failed before dispatch; claim changed, inspect token {}", claim.token))),
+                Err(release_error) => Err(reason.context(format!("session setup failed before dispatch; claim release failed ({release_error}), inspect token {}", claim.token))),
+            };
+        }
+    };
     let (tx, mut rx) = mpsc::channel(32);
     let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
     let result = run_turn(
@@ -233,13 +299,19 @@ pub async fn run(root: PathBuf, id: &str, fixture: Option<PathBuf>) -> Result<()
     Ok(())
 }
 
-pub async fn status(root: PathBuf, id: &str) -> Result<()> {
-    let job = job(&root, id)?;
+pub async fn status(root: PathBuf, id: &str, explicit: Option<&str>) -> Result<()> {
+    let occurrence = match explicit {
+        Some(value) => DateTime::parse_from_rfc3339(value)
+            .context("occurrence must include an offset")?
+            .with_timezone(&Utc)
+            .to_rfc3339(),
+        None => occurrence(&lookup(&root, id)?)?,
+    };
     let store = SqliteCronClaims::open(root).await.map_err(adapter)?;
-    let outcome = store.outcome(id, &job.occurrence).await.map_err(adapter)?;
+    let outcome = store.outcome(id, &occurrence).await.map_err(adapter)?;
     println!(
         "occurrence: {}\noutcome: {}",
-        job.occurrence,
+        occurrence,
         match outcome {
             Some(CronOutcome::Succeeded) => "succeeded",
             Some(CronOutcome::Failed) => "failed",

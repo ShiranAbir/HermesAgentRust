@@ -172,7 +172,12 @@ enum CronAction {
         confirm_python_scheduler_stopped: bool,
     },
     /// Inspect the Rust outcome for the current job occurrence.
-    Status { job: String },
+    Status {
+        job: String,
+        /// Inspect a specific RFC 3339 occurrence, even after the job changes or is deleted.
+        #[arg(long)]
+        occurrence: Option<String>,
+    },
     /// Inspect an unfinished claim after interruption.
     Claim { job: String },
     /// Resolve a stopped claim after inspecting its session and effects.
@@ -614,9 +619,9 @@ async fn main() -> Result<()> {
                 let root = profiles.select(cli.profile.as_deref())?;
                 cron_run::run(root, &job, fixture).await?;
             }
-            CronAction::Status { job } => {
+            CronAction::Status { job, occurrence } => {
                 let root = profiles.select(cli.profile.as_deref())?;
-                cron_run::status(root, &job).await?;
+                cron_run::status(root, &job, occurrence.as_deref()).await?;
             }
             CronAction::Claim { job } => {
                 let root = profiles.select(cli.profile.as_deref())?;

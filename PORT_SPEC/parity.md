@@ -1259,7 +1259,10 @@ with no tools or outbound delivery. It supports prompt-only one-shot and positiv
 interval schedules with offset-qualified timestamps and rejects unknown job fields.
 The occurrence is normalized to UTC. Rust claims and terminal outcomes prevent
 replaying that occurrence, including after a failure or restart. `cron status JOB`
-shows its Rust outcome. The model response goes to stdout after the turn and outcome
+shows its Rust outcome without requiring the job to be runnable. Supply
+`--occurrence TIMESTAMP` to inspect a prior occurrence or a deleted job.
+A session setup failure before dispatch releases the exact claim; a failed or
+stale release is reported for manual recovery. The model response goes to stdout after the turn and outcome
 are committed, and the session ID appears on stderr.
 
 The JSON job store remains unchanged: this command does not advance intervals,
