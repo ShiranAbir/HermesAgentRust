@@ -21,10 +21,6 @@ pub struct Responses {
 }
 
 impl Responses {
-    pub fn new(base_url: &str, model: String, stream: bool, tools: Vec<Value>) -> Result<Self> {
-        Self::with_system_prompt(base_url, model, stream, tools, None)
-    }
-
     pub fn with_system_prompt(
         base_url: &str,
         model: String,

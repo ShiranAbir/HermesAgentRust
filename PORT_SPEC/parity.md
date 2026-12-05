@@ -741,7 +741,7 @@ cover named-profile selection, streamed and buffered turns, and a missing
 persona. Anthropic Messages sends the persona in the top-level `system`
 field, while Responses uses `instructions`. Pinned comparisons cover
 buffered and streamed requests, tool replay, and no-persona cases. Distribution
-ownership rules, gateway, contextual truncation, legacy roster handling, and
+ownership rules, contextual truncation, legacy roster handling, and
 injection scanning remain open.
 
 ## Profile-local skill discovery
@@ -751,3 +751,8 @@ injection scanning remain open.
 refuse links. The pinned catalog comparison checks shared name, description,
 and category fields. Other sources, filters, installation, and invocation
 remain open.
+
+Authenticated gateway chat uses the same profile persona reader in all three
+provider modes. The pinned gateway comparison verifies that unauthorized
+requests do not read the persona, request fields cannot override it, and the
+persona stays out of stored history.

@@ -126,6 +126,7 @@ Track the port against Nous Research Hermes Agent at
   - [x] Stream authenticated gateway text replies from Chat Completions providers.
   - [x] Report prompt, completion, and total usage in gateway chat responses.
   - [x] Stream authenticated gateway text replies from Anthropic Messages and Responses providers.
+  - [x] Apply the selected profile persona to authenticated gateway text turns.
   - [ ] Port tool calls, multi-message requests, and implicit
     session IDs.
 - [ ] **Plugins, skills, and integrations.** Port bundled tools and plugins,
