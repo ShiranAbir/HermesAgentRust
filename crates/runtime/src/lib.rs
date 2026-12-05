@@ -298,6 +298,11 @@ pub async fn run_turn(
                         &window.turns,
                         policy.redact,
                     );
+                    let summary = compaction::append_issue_anchor_index(
+                        &summary,
+                        &window.turns,
+                        policy.redact,
+                    );
                     let replacement = compaction::assemble(&transcript, &window, &summary);
                     let covered = stored_base + (transcript.len() - view_base);
                     let record = compaction::Compaction {

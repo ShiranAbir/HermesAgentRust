@@ -150,7 +150,8 @@ Track the port against Nous Research Hermes Agent at
   - [x] Project eligible old generic tool results before the compaction window is chosen.
   - [x] Sample oversized compaction input with bounded prior summaries and ordered tool results.
   - [x] Ground the historical task snapshot in the latest redacted user turn being compacted.
-  - [ ] Finish context compaction: remaining tool-result pruning, anchor sections, the
+  - [x] Add exact issue and pull request identifiers to the lean compaction anchor index.
+  - [ ] Finish context compaction: remaining tool-result pruning, other anchor categories, the
     failure fallback and anti-thrash state.
   - [x] Send compaction summary requests through the Anthropic Messages and
     Responses adapters (upstream request body per api_mode, tool history as

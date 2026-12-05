@@ -132,6 +132,13 @@ def gateway_reply_context():
     return messages
 
 
+def issue_anchor_scenario():
+    messages = chat(50, 10)
+    messages[4] = user("Resolve tracked issues #1234, #5678, and #1234 in this change.")
+    messages[5] = assistant("The relevant refs are #1234 and #9876.")
+    return messages
+
+
 def unicode_chat():
     text = "Привет мир 你好世界 emoji \U0001F600 quote'\" back\\slash\ttab\nnewline "
     return [user(f"{index}: " + text * 120) if index % 2 == 0 else assistant(f"{index}: " + text * 120)
@@ -160,6 +167,7 @@ SCENARIOS = [
     ("oversized previous summary", oversized_previous_summary(), {"context_length": 20000}),
     ("long latest user task", long_latest_user_task(), {"context_length": 20000}),
     ("gateway reply context", gateway_reply_context(), {"context_length": 20000}),
+    ("issue anchor index", issue_anchor_scenario(), {"context_length": 20000}),
     ("generic old tool result", generic_old_tool_result(), {"context_length": 20000}),
     ("trailing tool round", trailing_tool_round(22, 18), {"context_length": 20000}),
     ("unicode and quoting", unicode_chat(), {"context_length": 20000}),
@@ -317,6 +325,17 @@ def historical_task_snapshot(messages):
     return None
 
 
+def issue_anchor_line(messages):
+    for message in messages or []:
+        content = message.get("content")
+        if not isinstance(content, str):
+            continue
+        for line in content.splitlines():
+            if line.startswith("PRs/issues: "):
+                return line
+    return None
+
+
 def compare(name, messages, settings, module, binary, directory, summary_body):
     py = run_python(module, messages, settings, summary_body)
     rs = run_rust(binary, directory, messages, settings)
@@ -341,6 +360,11 @@ def compare(name, messages, settings, module, binary, directory, summary_body):
         if py_snapshot and "User asked (deterministic, from compacted turns):" in py_snapshot:
             rs_snapshot = historical_task_snapshot(from_rust(rs["compacted"]))
             assert py_snapshot == rs_snapshot, f"{name}: task snapshot differs\nPython: {py_snapshot!r}\nRust: {rs_snapshot!r}"
+        if name == "issue anchor index":
+            py_anchor = issue_anchor_line(py["compacted"])
+            rs_anchor = issue_anchor_line(from_rust(rs["compacted"]))
+            assert py_anchor == "PRs/issues: #1234(x3), #9876, #5678", (py_anchor, rs_anchor)
+            assert rs_anchor == py_anchor, f"{name}: issue anchor differs: {py_anchor!r} != {rs_anchor!r}"
         assert py["request"] == rs["request"], f"{name}: summary request differs: {first_difference(py['request'], rs['request'])}"
     return py, rs
 
