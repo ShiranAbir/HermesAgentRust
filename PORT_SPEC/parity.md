@@ -1246,9 +1246,9 @@ differential test applies to this distinct storage contract.
 ## Numeric cron expression calculation
 
 `hermes_runtime::cron_expression` computes the next occurrence without starting
-scheduling or delivery. It supports five numeric fields with wildcards, lists,
-ascending ranges, and steps, using IANA wall time and the pinned Python fold and
-gap behavior. Expressions with names, aliases, equal or descending ranges,
+scheduling or delivery. It supports five fields with numeric values, three-letter month and weekday
+names, wildcards, lists, ascending ranges, and steps, using IANA wall time and the pinned Python fold and
+gap behavior. Expressions with longer names, schedule aliases, equal or descending ranges,
 weekday 7 with a step, steps starting at the field maximum, seconds, years, and special day modifiers are rejected
 explicitly. An impossible schedule returns a separate no-occurrence error after
 50 years. The generated reference fixtures use croniter 6.2.4 and the pinned
