@@ -143,11 +143,11 @@ fn messages(history: &[Message], tools_enabled: bool) -> io::Result<Vec<Value>> 
     for message in history {
         let (role, content) = match message {
             Message::User { content } => ("user", json!(nonblank(content, "(empty message)"))),
-            Message::Assistant { content } => (
+            Message::Assistant { content, .. } => (
                 "assistant",
                 json!([text_block(nonblank(content, "(empty message)"))]),
             ),
-            Message::AssistantToolCalls { calls, content } if tools_enabled => {
+            Message::AssistantToolCalls { calls, content, .. } if tools_enabled => {
                 let mut blocks = Vec::with_capacity(calls.len() + usize::from(content.is_some()));
                 if let Some(content) = content {
                     blocks.push(text_block(content.as_str()));
@@ -262,10 +262,15 @@ impl Reply {
         match self.stop_reason.as_str() {
             "tool_use" if tools_enabled && !calls.is_empty() => {
                 let content = (!chunks.is_empty()).then(|| chunks.join("\n"));
-                Ok(ModelReply::ToolCalls { calls, content })
+                Ok(ModelReply::ToolCalls {
+                    reasoning: Vec::new(),
+                    calls,
+                    content,
+                })
             }
             "end_turn" | "stop_sequence" if calls.is_empty() && !chunks.is_empty() => {
                 Ok(ModelReply::Text {
+                    reasoning: Vec::new(),
                     chunks: vec![chunks.join("\n")],
                 })
             }

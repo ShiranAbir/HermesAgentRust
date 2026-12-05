@@ -152,10 +152,11 @@ pub enum TurnInput {
 }
 
 enum ModelStep {
-    Text(String),
+    Text(String, Vec<serde_json::Value>),
     Tools {
         calls: Vec<ToolCall>,
         content: Option<String>,
+        reasoning: Vec<serde_json::Value>,
     },
 }
 
@@ -253,7 +254,7 @@ pub async fn run_turn(
                 .await
                 .map_err(adapter("model"))?;
             match reply {
-                ModelReply::Text { chunks } => {
+                ModelReply::Text { chunks, reasoning } => {
                     if output.response.trim().is_empty()
                         && chunks.iter().all(|chunk| chunk.trim().is_empty())
                     {
@@ -262,15 +263,20 @@ pub async fn run_turn(
                     for delta in chunks {
                         output.push(delta).await?;
                     }
-                    Ok(ModelStep::Text(output.response))
+                    Ok(ModelStep::Text(output.response, reasoning))
                 }
-                ModelReply::ToolCalls { calls, content } => {
+                ModelReply::ToolCalls {
+                    calls,
+                    content,
+                    reasoning,
+                } => {
                     if let Some(content) = content.filter(|text| !text.trim().is_empty()) {
                         output.push(content).await?;
                     }
                     Ok(ModelStep::Tools {
                         calls,
                         content: (!output.response.trim().is_empty()).then_some(output.response),
+                        reasoning,
                     })
                 }
             }
@@ -282,9 +288,10 @@ pub async fn run_turn(
             result = step => result?,
         };
         match outcome {
-            ModelStep::Text(response) => {
+            ModelStep::Text(response, reasoning) => {
                 let message = Message::Assistant {
                     content: response.clone(),
+                    reasoning,
                 };
                 session
                     .append(&[message])
@@ -295,7 +302,11 @@ pub async fn run_turn(
                     response,
                 });
             }
-            ModelStep::Tools { calls, content } => {
+            ModelStep::Tools {
+                calls,
+                content,
+                reasoning,
+            } => {
                 if calls.is_empty()
                     || calls
                         .iter()
@@ -306,6 +317,7 @@ pub async fn run_turn(
                 let intent = Message::AssistantToolCalls {
                     calls: calls.clone(),
                     content,
+                    reasoning,
                 };
                 let calls = prepare_tools(calls, tools)?;
                 session
@@ -509,6 +521,7 @@ mod pending_tool_history_tests {
 
     fn history(calls: Vec<ToolCall>, results: Vec<Message>) -> Vec<Message> {
         let mut messages = vec![Message::AssistantToolCalls {
+            reasoning: Vec::new(),
             calls,
             content: Some("checking".to_owned()),
         }];

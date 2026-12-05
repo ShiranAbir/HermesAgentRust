@@ -1337,3 +1337,122 @@ fn provider_advertises_and_invokes_only_the_selected_native_toolset() {
     assert_eq!(output.stdout, b"I will check the list.\nNo tasks.\n");
     server.join().unwrap();
 }
+
+fn responses_reasoning_roundtrip(stream: bool) {
+    use serde_json::json;
+
+    let home = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        for turn in 0..3 {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let (_, request) = read_request(&socket);
+            assert_eq!(request["store"], false);
+            assert_eq!(request["include"], json!(["reasoning.encrypted_content"]));
+            let user = |text: &str| json!({"type":"message","role":"user","content":text});
+            let first = json!({"type":"reasoning","encrypted_content":"blob-one","summary":[{"type":"summary_text","text":"plan"}]});
+            let call = json!({"type":"function_call","call_id":"call_r","name":"fixture_echo","arguments":r#"{"text":"Echo result"}"#});
+            let result =
+                json!({"type":"function_call_output","call_id":"call_r","output":"Echo result"});
+            let second = json!({"type":"reasoning","encrypted_content":"blob-two","summary":[]});
+            let answer = json!({"type":"message","role":"assistant","content":"Done."});
+            let (expected, items) = match turn {
+                0 => (
+                    vec![user("Hi")],
+                    vec![
+                        json!({"type":"reasoning","id":"rs_1","encrypted_content":"blob-one","summary":[{"type":"summary_text","text":"plan"}]}),
+                        json!({"type":"reasoning","id":"rs_tmp_skip","encrypted_content":"transient","summary":[]}),
+                        json!({"type":"reasoning","id":"rs_plain","summary":[]}),
+                        json!({"type":"function_call","status":"completed","call_id":"call_r","name":"fixture_echo","arguments":r#"{"text":"Echo result"}"#}),
+                    ],
+                ),
+                1 => (
+                    vec![user("Hi"), first, call, result],
+                    vec![
+                        json!({"type":"reasoning","id":"rs_2","encrypted_content":"blob-two"}),
+                        json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done."}]}),
+                    ],
+                ),
+                _ => (
+                    vec![
+                        user("Hi"),
+                        first,
+                        call,
+                        result,
+                        second,
+                        answer,
+                        user("Again"),
+                    ],
+                    vec![
+                        json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"Fine."}]}),
+                    ],
+                ),
+            };
+            assert_eq!(request["input"], json!(expected), "turn {turn}");
+            if stream {
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").unwrap();
+                for (index, item) in items.iter().enumerate() {
+                    let event = json!({"type":"response.output_item.done","output_index":index,"item":item});
+                    write!(socket, "data: {event}\n\n").unwrap();
+                }
+                let event = json!({"type":"response.completed","response":{"status":"completed","output":null}});
+                write!(socket, "data: {event}\n\n").unwrap();
+            } else {
+                let body = json!({"status":"completed","output":items}).to_string();
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        }
+    });
+    let run = |query: &str, resume: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_hermes"));
+        command
+            .env("HERMES_RESPONSES_API_KEY", "test-only-key")
+            .arg("--state-dir")
+            .arg(home.path())
+            .args(["chat", "-q", query]);
+        if let Some(id) = resume {
+            command.args(["--resume", id]);
+        }
+        command.args([
+            "--model",
+            "test",
+            "--base-url",
+            &base,
+            "--api-mode",
+            "codex_responses",
+            "--fixture-tools",
+            "--json",
+        ]);
+        if stream {
+            command.arg("--stream");
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        serde_json::from_str::<serde_json::Value>(stdout.lines().last().unwrap()).unwrap()
+    };
+    let committed = run("Hi", None);
+    assert_eq!(committed["response"], "Done.");
+    let id = committed["session_id"].as_str().unwrap().to_owned();
+    let committed = run("Again", Some(&id));
+    assert_eq!(committed["response"], "Fine.");
+    server.join().unwrap();
+}
+
+#[test]
+fn buffered_responses_replays_encrypted_reasoning_across_resume() {
+    responses_reasoning_roundtrip(false);
+}
+
+#[test]
+fn streamed_responses_replays_encrypted_reasoning_across_resume() {
+    responses_reasoning_roundtrip(true);
+}

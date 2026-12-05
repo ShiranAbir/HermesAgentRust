@@ -73,11 +73,15 @@ pub enum Message {
     },
     Assistant {
         content: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        reasoning: Vec<Value>,
     },
     AssistantToolCalls {
         calls: Vec<ToolCall>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         content: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        reasoning: Vec<Value>,
     },
     Tool {
         tool_call_id: String,
@@ -100,11 +104,15 @@ pub struct TokenUsage {
 pub enum ModelReply {
     Text {
         chunks: Vec<String>,
+        #[serde(default)]
+        reasoning: Vec<Value>,
     },
     ToolCalls {
         calls: Vec<ToolCall>,
         #[serde(default)]
         content: Option<String>,
+        #[serde(default)]
+        reasoning: Vec<Value>,
     },
 }
 

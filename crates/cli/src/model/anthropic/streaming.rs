@@ -165,11 +165,15 @@ pub async fn complete(
             Event::MessageStop if started && pending.is_none() => {
                 let reply = match finish.as_deref() {
                     Some("tool_use") if !calls.is_empty() => ModelReply::ToolCalls {
+                        reasoning: Vec::new(),
                         calls,
                         content: None,
                     },
                     Some("end_turn" | "stop_sequence") if calls.is_empty() && text_blocks > 0 => {
-                        ModelReply::Text { chunks: Vec::new() }
+                        ModelReply::Text {
+                            reasoning: Vec::new(),
+                            chunks: Vec::new(),
+                        }
                     }
                     _ => {
                         return Err(io::Error::other(

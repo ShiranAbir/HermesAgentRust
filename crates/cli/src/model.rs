@@ -84,10 +84,10 @@ impl Completions {
         for message in history {
             let wire_message = match message {
                 Message::User { content } => json!({"role": "user", "content": content}),
-                Message::Assistant { content } => {
+                Message::Assistant { content, .. } => {
                     json!({"role": "assistant", "content": content})
                 }
-                Message::AssistantToolCalls { calls, content } if tools_enabled => {
+                Message::AssistantToolCalls { calls, content, .. } if tools_enabled => {
                     let calls: Vec<_> = calls.iter().map(|call| json!({
                         "id": call.id, "type": "function",
                         "function": {"name": call.name, "arguments": call.arguments.to_string()}
@@ -150,6 +150,7 @@ impl Completions {
                 .map(WireCall::into_call)
                 .collect::<Result<_, _>>()?;
             let reply = ModelReply::ToolCalls {
+                reasoning: Vec::new(),
                 calls,
                 content: message.content,
             };
@@ -165,6 +166,7 @@ impl Completions {
             .content
             .ok_or_else(|| io::Error::other("model returned no text"))?;
         let reply = ModelReply::Text {
+            reasoning: Vec::new(),
             chunks: vec![content],
         };
         report_normalized_usage(output, usage.as_ref(), UsageMode::Chat).await?;
@@ -503,7 +505,10 @@ async fn read_stream(
     }
     let reply = match finish.as_deref() {
         Some(reason) if reason.eq_ignore_ascii_case("stop") && calls.is_empty() => {
-            ModelReply::Text { chunks: Vec::new() }
+            ModelReply::Text {
+                reasoning: Vec::new(),
+                chunks: Vec::new(),
+            }
         }
         Some(reason) if reason.eq_ignore_ascii_case("tool_calls") && !calls.is_empty() => {
             let calls = calls
@@ -511,6 +516,7 @@ async fn read_stream(
                 .map(|call| parse_call(call.id, call.name, &call.arguments))
                 .collect::<Result<_, _>>()?;
             ModelReply::ToolCalls {
+                reasoning: Vec::new(),
                 calls,
                 content: None,
             }

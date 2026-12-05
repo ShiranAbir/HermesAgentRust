@@ -379,11 +379,16 @@ fn read_python_session_messages(
                         .iter()
                         .map(|call| (call.id.clone(), call.name.clone()))
                         .collect::<HashMap<_, _>>();
-                    messages.push(Message::AssistantToolCalls { calls, content });
+                    messages.push(Message::AssistantToolCalls {
+                        calls,
+                        content,
+                        reasoning: Vec::new(),
+                    });
                     pending = Some(outstanding);
                 } else {
                     messages.push(Message::Assistant {
                         content: python_text_content(raw_content, row_id)?,
+                        reasoning: Vec::new(),
                     });
                 }
             }

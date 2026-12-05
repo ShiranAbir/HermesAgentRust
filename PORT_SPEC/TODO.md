@@ -119,7 +119,8 @@ Track the port against Nous Research Hermes Agent at
     use an explicit Hermes key for custom endpoints.
   - [x] Add buffered generic OpenAI Responses requests, assistant text before function calls, and function-output replay.
   - [x] Stream generic OpenAI Responses text and replay completed function calls after a successful terminal event.
-  - [ ] Port Codex OAuth, endpoint routing quirks, reasoning and encrypted-item replay, cache and reasoning controls, and full request policy.
+  - [x] Capture, persist, and replay encrypted Responses reasoning items (buffered and streamed) and request `include: ["reasoning.encrypted_content"]`.
+  - [ ] Port Codex OAuth, endpoint routing quirks, issuer stamping and cross-model drop, compaction items, message-item id replay, cache and reasoning-effort controls, and full request policy.
   - [x] Infer supported native API modes from the selected provider URL.
   - [x] Emit normalized token usage for completed buffered provider replies.
   - [x] Emit normalized token usage for successful provider streams.

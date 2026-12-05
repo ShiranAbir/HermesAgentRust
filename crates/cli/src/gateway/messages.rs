@@ -115,7 +115,10 @@ pub(super) fn parse_chat_messages(body: &Value) -> Result<ChatTurn, ChatRequestE
         } else if is_user {
             history.push(Message::User { content });
         } else {
-            history.push(Message::Assistant { content });
+            history.push(Message::Assistant {
+                reasoning: Vec::new(),
+                content,
+            });
         }
     }
     Ok(ChatTurn {
@@ -398,6 +401,7 @@ mod tests {
                     content: "u1".into()
                 },
                 Message::Assistant {
+                    reasoning: Vec::new(),
                     content: "a1".into()
                 }
             ]

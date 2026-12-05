@@ -120,9 +120,11 @@ async fn imports_ordered_text_with_exact_session_id_and_refuses_duplicates() {
                 content: "  question δ  ".to_owned(),
             },
             Message::Assistant {
+                reasoning: Vec::new(),
                 content: "answer\nsecond line".to_owned(),
             },
             Message::Assistant {
+                reasoning: Vec::new(),
                 content: "final".to_owned(),
             },
             Message::User {
@@ -341,6 +343,7 @@ fn imports_completed_tool_batch_and_adjacent_results() {
                 content: "question".to_owned()
             },
             Message::AssistantToolCalls {
+                reasoning: Vec::new(),
                 calls: vec![
                     hermes_contracts::ToolCall {
                         id: "call-a".to_owned(),
