@@ -1,7 +1,11 @@
 #![forbid(unsafe_code)]
 
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Command, Output};
+use std::thread;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -144,4 +148,168 @@ fn disabled_compression_sends_the_full_history() {
     let rows: Vec<Value> =
         serde_json::from_str(text(&run(root, &["transcript", &session]))).unwrap();
     assert_eq!(rows.len(), 12);
+}
+
+fn read_request(socket: &std::net::TcpStream) -> Value {
+    let mut reader = BufReader::new(socket);
+    let headers: Vec<_> = (&mut reader)
+        .lines()
+        .map_while(Result::ok)
+        .take_while(|line| !line.is_empty())
+        .collect();
+    let length = headers
+        .iter()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().unwrap())
+        })
+        .unwrap();
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+/// Seed a session past the compaction trigger with the fixture model, then resume it against
+/// a loopback endpoint in `mode`. The first request must be the tool-less summary call.
+fn native_summary(mode: &str, key_name: &str, summary: Value, reply: Value) -> Vec<Value> {
+    let directory = TempDir::new().expect("temporary profile");
+    let root = directory.path();
+    std::fs::create_dir_all(root.join("state")).unwrap();
+    std::fs::write(
+        root.join("state/config.yaml"),
+        "model: {context_length: 4000}\ncompression: {protect_first_n: 1}\n",
+    )
+    .unwrap();
+    let first = chat(root, None, &query(0), json!([self::reply("answer 0")]));
+    let session = first["session_id"].as_str().unwrap().to_owned();
+    for index in 1..5 {
+        chat(
+            root,
+            Some(&session),
+            &query(index),
+            json!([self::reply("answer")]),
+        );
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let mut requests = Vec::new();
+        for body in [summary, reply] {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            requests.push(read_request(&socket));
+            let body = body.to_string();
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+        requests
+    });
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hermes"));
+    // A cleared environment must still carry what Windows needs to start the process.
+    command.env_clear().env(key_name, "loopback-key");
+    for name in ["SystemRoot", "WINDIR", "PATH"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    let output = command
+        .arg("--state-dir")
+        .arg(root.join("state"))
+        .args([
+            "chat",
+            "-q",
+            &query(5),
+            "--resume",
+            &session,
+            "--model",
+            "test",
+            "--base-url",
+            &base,
+            "--api-mode",
+            mode,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let requests = server.join().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    requests
+}
+
+#[test]
+fn anthropic_messages_summary_request_has_system_no_tools_and_the_output_limit() {
+    let requests = native_summary(
+        "anthropic_messages",
+        "HERMES_ANTHROPIC_MESSAGES_API_KEY",
+        json!({"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"## Historical Task Snapshot\nNATIVE ANTHROPIC SUMMARY"}]}),
+        json!({"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"done"}]}),
+    );
+    let summary = &requests[0];
+    assert!(
+        summary["system"]
+            .as_str()
+            .unwrap()
+            .contains("summarization agent")
+    );
+    assert_eq!(summary["max_tokens"], 128000);
+    assert!(summary.get("tools").is_none() && summary.get("stream").is_none());
+    assert_eq!(summary["messages"][0]["role"], "user");
+    let last = summary["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["role"], "user");
+    assert!(
+        last["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("TURNS TO SUMMARIZE:")
+    );
+    let next = requests[1]["messages"].to_string();
+    assert!(next.contains("NATIVE ANTHROPIC SUMMARY"), "{next}");
+}
+
+#[test]
+fn responses_summary_request_has_instructions_store_false_and_no_tools() {
+    let requests = native_summary(
+        "codex_responses",
+        "HERMES_RESPONSES_API_KEY",
+        json!({"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"## Historical Task Snapshot\nNATIVE RESPONSES SUMMARY"}]}]}),
+        json!({"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}]}),
+    );
+    let summary = &requests[0];
+    assert!(
+        summary["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("summarization agent")
+    );
+    assert_eq!(summary["store"], false);
+    for field in [
+        "tools",
+        "include",
+        "reasoning",
+        "stream",
+        "max_output_tokens",
+    ] {
+        assert!(summary.get(field).is_none(), "{field}");
+    }
+    assert_eq!(summary["input"][0]["role"], "user");
+    let last = summary["input"].as_array().unwrap().last().unwrap();
+    assert!(
+        last["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("TURNS TO SUMMARIZE:")
+    );
+    let next = requests[1]["input"].to_string();
+    assert!(next.contains("NATIVE RESPONSES SUMMARY"), "{next}");
 }

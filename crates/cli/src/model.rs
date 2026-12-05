@@ -435,12 +435,81 @@ impl Model for ChatModel {
         match self {
             Self::Fixture(model) => model.summarize(messages).await,
             Self::Completions(model) => model.summarize(messages).await,
-            // Anthropic Messages and Responses compaction requests are not ported yet.
-            Self::Messages(_) | Self::Responses(_) => {
-                Err(io::Error::other("summary requests are not supported on this API mode").into())
-            }
+            Self::Messages(model) => model.summarize(messages).await,
+            Self::Responses(model) => model.summarize(messages).await,
         }
     }
+}
+
+/// The body an adapter sends for a compaction request, for `hermes compaction plan --wire-api`.
+pub fn summary_wire_body(mode: &str, model: &str, request: &[Value]) -> Result<Value> {
+    let base = "http://127.0.0.1:9/v1";
+    match mode {
+        "anthropic_messages" => {
+            Ok(
+                Messages::with_system_prompt(base, model.to_owned(), false, Vec::new(), None)?
+                    .summary_body(request)?,
+            )
+        }
+        "codex_responses" => {
+            Ok(
+                Responses::with_system_prompt(base, model.to_owned(), false, Vec::new(), None)?
+                    .summary_body(request)?,
+            )
+        }
+        _ => anyhow::bail!("unsupported wire api"),
+    }
+}
+
+/// Split a chat-shaped compaction request into its system text and typed history so each
+/// adapter can reuse its normal request builder (upstream converts the same `[system, ...]`
+/// messages per api_mode).
+fn summary_history(messages: &[Value]) -> io::Result<(Option<String>, Vec<Message>)> {
+    let bad = || io::Error::other("invalid summary request");
+    let mut system = None;
+    let mut history = Vec::new();
+    for message in messages {
+        let content = message["content"].as_str().unwrap_or_default().to_owned();
+        match message["role"].as_str() {
+            Some("system") => system = Some(content),
+            Some("user") => history.push(Message::User { content }),
+            Some("tool") => history.push(Message::Tool {
+                tool_call_id: message["tool_call_id"].as_str().ok_or_else(bad)?.to_owned(),
+                content,
+                effect_disposition: None,
+            }),
+            Some("assistant") => match message["tool_calls"].as_array() {
+                Some(calls) if !calls.is_empty() => {
+                    let calls = calls
+                        .iter()
+                        .map(|call| {
+                            let function = &call["function"];
+                            Ok(ToolCall {
+                                id: call["id"].as_str().ok_or_else(bad)?.to_owned(),
+                                name: function["name"].as_str().ok_or_else(bad)?.to_owned(),
+                                arguments: function["arguments"]
+                                    .as_str()
+                                    .and_then(|raw| serde_json::from_str(raw).ok())
+                                    .filter(Value::is_object)
+                                    .unwrap_or_else(|| json!({})),
+                            })
+                        })
+                        .collect::<io::Result<Vec<_>>>()?;
+                    history.push(Message::AssistantToolCalls {
+                        calls,
+                        content: (!content.is_empty()).then_some(content),
+                        reasoning: Vec::new(),
+                    });
+                }
+                _ => history.push(Message::Assistant {
+                    content,
+                    reasoning: Vec::new(),
+                }),
+            },
+            _ => return Err(bad()),
+        }
+    }
+    Ok((system, history))
 }
 
 #[derive(Deserialize)]
