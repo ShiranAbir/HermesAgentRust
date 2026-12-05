@@ -1054,8 +1054,18 @@ output, cache-read, cache-write, and reasoning token counters. Older schemas can
 omit these columns, and the destination table gains missing columns inside the
 import transaction. The pinned session-import comparison covers exact IDs,
 lineage, timestamp, title, model, end-reason, and counter preservation, and
-rollback. Message-level metadata, cost and billing fields, cwd/git fields,
-origin and chat identifiers, and derived message and call counts remain open.
+rollback. Cost and billing fields, cwd/git fields, origin and chat
+identifiers, and derived message and call counts remain open.
+
+Imports also store each message's timestamp, token count, finish reason,
+reasoning, reasoning content, and reasoning details in nullable columns on the
+Rust `messages` table, added in place to older destination tables. Absent
+columns or NULL values stay NULL. A non-numeric timestamp, a negative or
+non-integer token count, a non-text finish reason or reasoning field, or
+reasoning details that are not valid JSON rejects the whole import with an
+error naming the row and field, and nothing is written. The preserved values
+are stored beside the message payload and are not yet replayed into model
+requests. Codex reasoning and message items remain open.
 
 ## Read-only cron listing
 

@@ -46,6 +46,35 @@ pub struct SessionMetadata {
     pub reasoning_tokens: Option<i64>,
 }
 
+/// Message-level columns preserved from a Python snapshot. Every field is optional.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MessageMetadata {
+    pub timestamp: Option<f64>,
+    pub token_count: Option<i64>,
+    pub finish_reason: Option<String>,
+    pub reasoning: Option<String>,
+    pub reasoning_content: Option<String>,
+    /// JSON text exactly as stored by Python (validated to parse).
+    pub reasoning_details: Option<String>,
+}
+
+/// Columns added to the Rust `messages` table after the initial schema: (name, SQL type).
+const EXTRA_MESSAGE_COLUMNS: [(&str, &str); 6] = [
+    ("timestamp", "REAL"),
+    ("token_count", "INTEGER"),
+    ("finish_reason", "TEXT"),
+    ("reasoning", "TEXT"),
+    ("reasoning_content", "TEXT"),
+    ("reasoning_details", "TEXT"),
+];
+
+type ImportedSession = (
+    SessionId,
+    SessionMetadata,
+    Vec<Message>,
+    Vec<MessageMetadata>,
+);
+
 /// Columns added to `session_metadata` after the lineage slice: (name, SQL type).
 const EXTRA_METADATA_COLUMNS: [(&str, &str); 9] = [
     ("source", "TEXT"),
@@ -74,7 +103,7 @@ pub fn read_python_sessions(
     read_python_sessions_with_metadata(source, ids).map(|sessions| {
         sessions
             .into_iter()
-            .map(|(id, _metadata, messages)| (id, messages))
+            .map(|(id, _metadata, messages, _message_metadata)| (id, messages))
             .collect()
     })
 }
@@ -82,7 +111,7 @@ pub fn read_python_sessions(
 fn read_python_sessions_with_metadata(
     source: &Path,
     ids: &[SessionId],
-) -> Result<Vec<(SessionId, SessionMetadata, Vec<Message>)>, AdapterError> {
+) -> Result<Vec<ImportedSession>, AdapterError> {
     if ids.is_empty() {
         return Err(io::Error::other("at least one Python session ID is required").into());
     }
@@ -261,8 +290,16 @@ fn read_python_sessions_with_metadata(
     } else {
         "NULL"
     };
+    let message_metadata_columns = EXTRA_MESSAGE_COLUMNS
+        .map(
+            |(name, _)| {
+                if columns.contains(name) { name } else { "NULL" }
+            },
+        )
+        .join(", ");
     let sql = format!(
-        "SELECT id, role, content, {tool_call_id}, {tool_calls}, {tool_name}, {effect_disposition} \
+        "SELECT id, role, content, {tool_call_id}, {tool_calls}, {tool_name}, {effect_disposition}, \
+         {message_metadata_columns} \
          FROM messages WHERE session_id = ?1 ORDER BY id"
     );
     let mut message_rows = transaction.prepare(&sql).map_err(|error| {
@@ -270,8 +307,8 @@ fn read_python_sessions_with_metadata(
     })?;
     let mut imported = Vec::with_capacity(ids.len());
     for (id, metadata) in selected {
-        let messages = read_python_session_messages(&mut message_rows, &id)?;
-        imported.push((id, metadata, messages));
+        let (messages, message_metadata) = read_python_session_messages(&mut message_rows, &id)?;
+        imported.push((id, metadata, messages, message_metadata));
     }
     drop(message_rows);
     transaction.commit()?;
@@ -281,7 +318,7 @@ fn read_python_sessions_with_metadata(
 fn read_python_session_messages(
     statement: &mut rusqlite::Statement<'_>,
     id: &SessionId,
-) -> Result<Vec<Message>, AdapterError> {
+) -> Result<(Vec<Message>, Vec<MessageMetadata>), AdapterError> {
     let rows = statement.query_map([id.as_str()], |row| {
         Ok((
             row.get::<_, i64>(0)?,
@@ -291,13 +328,31 @@ fn read_python_session_messages(
             row.get::<_, rusqlite::types::Value>(4)?,
             row.get::<_, rusqlite::types::Value>(5)?,
             row.get::<_, rusqlite::types::Value>(6)?,
+            [
+                row.get::<_, rusqlite::types::Value>(7)?,
+                row.get::<_, rusqlite::types::Value>(8)?,
+                row.get::<_, rusqlite::types::Value>(9)?,
+                row.get::<_, rusqlite::types::Value>(10)?,
+                row.get::<_, rusqlite::types::Value>(11)?,
+                row.get::<_, rusqlite::types::Value>(12)?,
+            ],
         ))
     })?;
     let mut messages = Vec::new();
+    let mut message_metadata = Vec::new();
     let mut pending: Option<HashMap<String, String>> = None;
     for row in rows {
-        let (row_id, raw_role, raw_content, raw_call_id, raw_calls, raw_tool_name, raw_effect) =
-            row?;
+        let (
+            row_id,
+            raw_role,
+            raw_content,
+            raw_call_id,
+            raw_calls,
+            raw_tool_name,
+            raw_effect,
+            raw_metadata,
+        ) = row?;
+        message_metadata.push(python_message_metadata(raw_metadata, row_id)?);
         let role = match raw_role {
             rusqlite::types::Value::Text(role) => role,
             _ => {
@@ -420,7 +475,57 @@ fn read_python_session_messages(
     if messages.is_empty() {
         return Err(io::Error::other("Python session has no messages to import").into());
     }
-    Ok(messages)
+    Ok((messages, message_metadata))
+}
+
+fn python_message_metadata(
+    raw: [rusqlite::types::Value; 6],
+    row_id: i64,
+) -> io::Result<MessageMetadata> {
+    use rusqlite::types::Value;
+    let [
+        timestamp,
+        token_count,
+        finish_reason,
+        reasoning,
+        reasoning_content,
+        reasoning_details,
+    ] = raw;
+    let timestamp = match timestamp {
+        Value::Null => None,
+        Value::Real(value) if value.is_finite() => Some(value),
+        Value::Integer(value) => Some(value as f64),
+        _ => {
+            return Err(io::Error::other(format!(
+                "malformed Python message at row {row_id}: timestamp is not a finite number"
+            )));
+        }
+    };
+    let token_count = match token_count {
+        Value::Null => None,
+        Value::Integer(value) if value >= 0 => Some(value),
+        _ => {
+            return Err(io::Error::other(format!(
+                "malformed Python message at row {row_id}: token_count is not a non-negative integer"
+            )));
+        }
+    };
+    let reasoning_details = python_optional_text(reasoning_details, "reasoning_details", row_id)?;
+    if let Some(details) = &reasoning_details
+        && serde_json::from_str::<serde_json::Value>(details).is_err()
+    {
+        return Err(io::Error::other(format!(
+            "malformed Python message at row {row_id}: reasoning_details is not valid JSON"
+        )));
+    }
+    Ok(MessageMetadata {
+        timestamp,
+        token_count,
+        finish_reason: python_optional_text(finish_reason, "finish_reason", row_id)?,
+        reasoning: python_optional_text(reasoning, "reasoning", row_id)?,
+        reasoning_content: python_optional_text(reasoning_content, "reasoning_content", row_id)?,
+        reasoning_details,
+    })
 }
 
 /// Import several explicitly selected sessions atomically into one profile.
@@ -471,7 +576,7 @@ fn import_python_sessions_impl(
     let mut connection = connect(&db_path)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     initialize_session_schema(&transaction)?;
-    for (id, _, _) in &sessions {
+    for (id, _, _, _) in &sessions {
         let exists: bool = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM messages WHERE session_id = ?1) \
              OR EXISTS(SELECT 1 FROM started_tools WHERE session_id = ?1) \
@@ -495,7 +600,7 @@ fn import_python_sessions_impl(
              cache_write_tokens, reasoning_tokens) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         )?;
-        for (id, metadata, _) in &sessions {
+        for (id, metadata, _, _) in &sessions {
             insert_metadata.execute(params![
                 id.as_str(),
                 metadata.source.as_deref(),
@@ -514,11 +619,23 @@ fn import_python_sessions_impl(
         }
     }
     {
-        let mut insert =
-            transaction.prepare("INSERT INTO messages(session_id, payload) VALUES (?1, ?2)")?;
-        for (id, _, messages) in &sessions {
-            for message in messages {
-                insert.execute(params![id.as_str(), serde_json::to_string(message)?])?;
+        let mut insert = transaction.prepare(
+            "INSERT INTO messages(session_id, payload, timestamp, token_count, finish_reason, \
+             reasoning, reasoning_content, reasoning_details) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )?;
+        for (id, _, messages, message_metadata) in &sessions {
+            for (message, meta) in messages.iter().zip(message_metadata) {
+                insert.execute(params![
+                    id.as_str(),
+                    serde_json::to_string(message)?,
+                    meta.timestamp,
+                    meta.token_count,
+                    meta.finish_reason.as_deref(),
+                    meta.reasoning.as_deref(),
+                    meta.reasoning_content.as_deref(),
+                    meta.reasoning_details.as_deref(),
+                ])?;
             }
         }
     }
@@ -526,7 +643,7 @@ fn import_python_sessions_impl(
     drop(locks);
     Ok(sessions
         .into_iter()
-        .map(|(id, _, messages)| (id, messages.len()))
+        .map(|(id, _, messages, _)| (id, messages.len()))
         .collect())
 }
 
@@ -773,6 +890,19 @@ CREATE TABLE IF NOT EXISTS session_metadata (
 
 fn initialize_session_schema(transaction: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
     transaction.execute_batch(SESSION_SCHEMA)?;
+    for (name, sql_type) in EXTRA_MESSAGE_COLUMNS {
+        let present: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name = ?1)",
+            [name],
+            |row| row.get(0),
+        )?;
+        if !present {
+            transaction.execute(
+                &format!("ALTER TABLE messages ADD COLUMN {name} {sql_type}"),
+                [],
+            )?;
+        }
+    }
     for (name, sql_type) in EXTRA_METADATA_COLUMNS {
         let present: bool = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('session_metadata') WHERE name = ?1)",
