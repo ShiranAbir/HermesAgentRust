@@ -1,4 +1,4 @@
-"""Compare buffered and native provider SSE with the pinned Python chat writer."""
+"""Compare buffered and native provider SSE and streamed approval answers with pinned Python."""
 
 import argparse
 import json
@@ -1130,6 +1130,213 @@ def compare_tool_progress(upstream, binary, root):
         thread.join(timeout=2)
 
 
+APPROVAL_REFERENCE = r"""
+import asyncio
+import json
+import sys
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+from gateway.config import PlatformConfig
+from gateway.platforms.api_server import APIServerAdapter
+from approval import gate
+from approval.gateway_wait import _ApprovalEntry
+
+key, cases = json.loads(sys.argv[1])
+adapter = APIServerAdapter(PlatformConfig(enabled=True, extra={"key": key}))
+RUN = "chatcmpl-reference"
+
+class Queue:
+    def put_threadsafe(self, item):
+        pass
+
+async def setup(request):
+    mode = request.match_info["mode"]
+    gate._gateway_queues.pop(RUN, None)
+    adapter._register_stream_approval(request, RUN, Queue(), "session-id")
+    if mode == "pending":
+        gate._gateway_queues.setdefault(RUN, []).append(
+            _ApprovalEntry({"command": "c", "request_id": "req-1"}))
+    elif mode == "ended":
+        adapter._run_approval_sessions.pop(RUN, None)
+    return web.Response(text="ok")
+
+app = web.Application()
+app.router.add_post("/setup/{mode}", setup)
+app.router.add_post("/v1/runs/{run_id}/approval", adapter._handle_run_approval)
+
+async def main():
+    out = []
+    async with TestClient(TestServer(app)) as client:
+        for name, mode, run, auth, body in cases:
+            await client.post(f"/setup/{mode}")
+            headers = {"Authorization": f"Bearer {key}"} if auth else {}
+            response = await client.post(f"/v1/runs/{run or RUN}/approval", data=body, headers=headers)
+            out.append([name, response.status, await response.json()])
+    print(json.dumps(out))
+
+asyncio.run(main())
+"""
+
+
+def approval_cases():
+    """(name, upstream state, run or None, authenticated, raw body); `REQ` is the pending request."""
+    def body(**fields):
+        return json.dumps(fields)
+
+    return [
+        ("missing key", "pending", None, False, body(choice="once", request_id="REQ")),
+        ("unknown run", "pending", "chatcmpl-unknown", True, body(choice="once")),
+        ("invalid JSON", "pending", None, True, "{"),
+        ("empty body object", "pending", None, True, body()),
+        ("unknown choice", "pending", None, True, body(choice="maybe")),
+        ("non-string choice", "pending", None, True, body(choice=["once"])),
+        ("blank request id", "pending", None, True, body(choice="once", request_id="  ")),
+        ("long request id", "pending", None, True, body(choice="once", request_id="x" * 257)),
+        ("numeric request id", "pending", None, True, body(choice="once", request_id=7)),
+        ("other request id", "pending", None, True, body(choice="once", request_id="other")),
+        ("approve alias", "pending", None, True, body(choice=" Approve ", request_id="REQ")),
+        ("run already ended", "ended", None, True, body(choice="once", request_id="REQ")),
+    ]
+
+
+class ApprovalProviderHandler(BaseHTTPRequestHandler):
+    calls = 0
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        self.rfile.read(length)
+        type(self).calls += 1
+        if type(self).calls == 1:
+            frames = [
+                {"choices": [{"index": 0, "delta": {"tool_calls": [{
+                    "index": 0, "id": "call_1", "type": "function", "function": {
+                        "name": "write_file",
+                        "arguments": json.dumps({"path": "out.txt", "content": "x"})}}]},
+                    "finish_reason": None}]},
+                {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+            ]
+        else:
+            frames = [
+                {"choices": [{"index": 0, "delta": {"content": "Done"}, "finish_reason": None}]},
+                {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+            ]
+        payload = "".join(f"data: {json.dumps(frame)}\n\n" for frame in frames) + "data: [DONE]\n\n"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        self.wfile.write(payload.encode())
+
+    def log_message(self, *_args):
+        pass
+
+
+def post_approval(base, run_id, body, authenticated):
+    headers = {"Content-Type": "application/json"}
+    if authenticated:
+        headers["Authorization"] = f"Bearer {KEY}"
+    request_ = Request(f"{base}/v1/runs/{run_id}/approval", data=body.encode(), headers=headers)
+    try:
+        response = urlopen(request_, timeout=10)
+    except HTTPError as error:
+        response = error
+    with response:
+        return response.status, json.loads(response.read())
+
+
+def rust_approval(binary, root, provider, cases):
+    state = root / "rust-approval"
+    workspace = root / "rust-approval-workspace"
+    workspace.mkdir()
+    profile = state / "profiles" / PROFILE
+    profile.mkdir(parents=True)
+    (profile / "config.yaml").write_text(
+        f"model:\n  default: {MODEL}\n  base_url: http://127.0.0.1:{provider.server_port}/v1/\n",
+        encoding="utf-8",
+    )
+    env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "WINDIR") if key in os.environ}
+    env.update(API_SERVER_HOST="127.0.0.1", API_SERVER_PORT="0", API_SERVER_KEY=KEY,
+               HERMES_CHAT_COMPLETIONS_API_KEY="synthetic-provider-key")
+    process = subprocess.Popen(
+        [str(binary), "--state-dir", str(state), "--profile", PROFILE, "gateway"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, cwd=workspace,
+    )
+    try:
+        line = process.stdout.readline()
+        if not line:
+            raise AssertionError(f"Rust gateway failed to bind: {process.stderr.read()}")
+        base = line.strip().removeprefix("Gateway API listening at ")
+        payload = json.dumps({"stream": True, "messages": [
+            {"role": "user", "content": "Write it"}]}).encode()
+        stream = urlopen(Request(base + "/v1/chat/completions", data=payload, headers={
+            "Content-Type": "application/json", "Authorization": f"Bearer {KEY}"}), timeout=15)
+        event = None
+        for raw in stream:
+            if raw.decode().startswith("event: approval.request"):
+                event = json.loads(stream.readline().decode()[len("data: "):])
+                break
+        if event is None:
+            raise AssertionError("Rust stream ended without an approval.request event")
+        results = []
+        for name, state_name, run, authenticated, body in cases:
+            if state_name == "ended":
+                continue
+            status, answer = post_approval(
+                base, run or event["run_id"], body.replace("REQ", event["request_id"]),
+                authenticated)
+            results.append([name, status, answer])
+        stream.read()
+        stream.close()
+        results.append(["run already ended", *post_approval(
+            base, event["run_id"], json.dumps({"choice": "once"}), True)])
+        process.send_signal(signal.SIGINT)
+        if process.wait(timeout=5) != 0:
+            raise AssertionError("Rust gateway did not shut down cleanly")
+        return results, event
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+
+
+def normalize_approval(result, run_id, request_id):
+    name, status, body = result
+    text = json.dumps(body).replace(run_id, "RUN").replace(request_id, "REQ")
+    return [name, status, json.loads(text)]
+
+
+def compare_approval_answers(upstream, binary, root):
+    cases = approval_cases()
+    expected = json.loads(subprocess.check_output(
+        [sys.executable, "-c", APPROVAL_REFERENCE, json.dumps([KEY, [
+            [name, state, run, auth, body.replace("REQ", "req-1")]
+            for name, state, run, auth, body in cases]])],
+        cwd=upstream, env=reference_env(root), text=True, timeout=60,
+    ))
+    ApprovalProviderHandler.calls = 0
+    provider = ThreadingHTTPServer(("127.0.0.1", 0), ApprovalProviderHandler)
+    thread = Thread(target=provider.serve_forever, daemon=True)
+    thread.start()
+    try:
+        actual, event = rust_approval(binary, root, provider, cases)
+    finally:
+        provider.shutdown()
+        provider.server_close()
+        thread.join(timeout=2)
+    check_equal("approval answer case names", [item[0] for item in actual],
+                [item[0] for item in expected])
+    wanted = {item[0]: item for item in expected}
+    for item in actual:
+        got = normalize_approval(item, event["run_id"], event["request_id"])
+        want = normalize_approval(wanted[item[0]], "chatcmpl-reference", "req-1")
+        check_equal(f"approval answer {item[0]}: status", got[1], want[1])
+        if item[0] == "missing key":
+            # Rust words its own authentication error, as in the other gateway routes.
+            continue
+        check_equal(f"approval answer {item[0]}: body", got[2], want[2])
+    check_equal("approved write ran",
+                (root / "rust-approval-workspace" / "out.txt").exists(), True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--upstream", required=True, type=Path)
@@ -1154,6 +1361,9 @@ def main():
         idem_root = Path(directory) / "idem"
         idem_root.mkdir()
         compare_idempotency(upstream, binary, idem_root)
+        approval_root = Path(directory) / "approval"
+        approval_root.mkdir()
+        compare_approval_answers(upstream, binary, approval_root)
     print("Buffered and native provider SSE agree with the pinned Python chat writer.")
 
 

@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -44,13 +45,27 @@ pub trait PermanentApprovals: Sync {
     async fn grant(&self, tool: &str, rule: &str) -> Result<(), AdapterError>;
 }
 
+enum Permanent<'a> {
+    Borrowed(&'a dyn PermanentApprovals),
+    Shared(Arc<dyn PermanentApprovals + Send + Sync>),
+}
+
+impl Permanent<'_> {
+    fn store(&self) -> &dyn PermanentApprovals {
+        match self {
+            Self::Borrowed(store) => *store,
+            Self::Shared(store) => store.as_ref(),
+        }
+    }
+}
+
 /// In-memory grants for one live conversation in one profile. The host drops
 /// this instance when that conversation closes, even if its transcript survives.
 pub struct SessionApprovals<'a> {
     session: SessionId,
     timeout: Duration,
     grants: Mutex<HashMap<String, HashSet<String>>>,
-    permanent: Option<&'a dyn PermanentApprovals>,
+    permanent: Option<Permanent<'a>>,
 }
 
 impl<'a> SessionApprovals<'a> {
@@ -64,8 +79,22 @@ impl<'a> SessionApprovals<'a> {
     }
 
     pub fn with_permanent_grants(mut self, store: &'a dyn PermanentApprovals) -> Self {
-        self.permanent = Some(store);
+        self.permanent = Some(Permanent::Borrowed(store));
         self
+    }
+
+    /// Bind to a permanent store the service co-owns, so it needs no borrow.
+    pub fn with_shared_grants(
+        session: SessionId,
+        timeout: Duration,
+        store: Arc<dyn PermanentApprovals + Send + Sync>,
+    ) -> SessionApprovals<'static> {
+        SessionApprovals {
+            session,
+            timeout,
+            grants: Mutex::default(),
+            permanent: Some(Permanent::Shared(store)),
+        }
     }
 
     pub async fn decide(
@@ -80,7 +109,7 @@ impl<'a> SessionApprovals<'a> {
 
         let (scope, rule) = match request.scope {
             ApprovalScope::Permanent(rule) if !rule.is_empty() => {
-                if let Some(store) = self.permanent {
+                if let Some(store) = self.permanent.as_ref().map(Permanent::store) {
                     match store.contains(request.tool_name, rule).await {
                         Ok(true) => return ApprovalDecision::Approved,
                         Ok(false) => {}
@@ -126,7 +155,9 @@ impl<'a> SessionApprovals<'a> {
                 ApprovalDecision::Approved
             }
             Ok(PromptChoice::Always) => {
-                let (ApprovalScope::Permanent(rule), Some(store)) = (scope, self.permanent) else {
+                let (ApprovalScope::Permanent(rule), Some(store)) =
+                    (scope, self.permanent.as_ref().map(Permanent::store))
+                else {
                     return ApprovalDecision::Denied;
                 };
                 match store.grant(request.tool_name, rule).await {
