@@ -45,6 +45,26 @@ pub struct SessionMetadata {
     pub cache_read_tokens: Option<i64>,
     pub cache_write_tokens: Option<i64>,
     pub reasoning_tokens: Option<i64>,
+    pub estimated_cost_usd: Option<f64>,
+    pub actual_cost_usd: Option<f64>,
+    pub cost_status: Option<String>,
+    pub cost_source: Option<String>,
+    pub pricing_version: Option<String>,
+    pub billing_provider: Option<String>,
+    pub billing_base_url: Option<String>,
+    pub billing_mode: Option<String>,
+    pub api_call_count: Option<i64>,
+    pub cwd: Option<String>,
+    pub git_branch: Option<String>,
+    pub git_repo_root: Option<String>,
+    pub user_id: Option<String>,
+    pub session_key: Option<String>,
+    pub chat_id: Option<String>,
+    pub chat_type: Option<String>,
+    pub thread_id: Option<String>,
+    pub display_name: Option<String>,
+    /// JSON text exactly as stored by Python (validated to parse).
+    pub origin_json: Option<String>,
 }
 
 /// Message-level columns preserved from a Python snapshot. Every field is optional.
@@ -77,7 +97,7 @@ type ImportedSession = (
 );
 
 /// Columns added to `session_metadata` after the lineage slice: (name, SQL type).
-const EXTRA_METADATA_COLUMNS: [(&str, &str); 18] = [
+const EXTRA_METADATA_COLUMNS: [(&str, &str); 30] = [
     ("source", "TEXT"),
     ("title", "TEXT"),
     ("model", "TEXT"),
@@ -96,6 +116,18 @@ const EXTRA_METADATA_COLUMNS: [(&str, &str); 18] = [
     ("billing_base_url", "TEXT"),
     ("billing_mode", "TEXT"),
     ("api_call_count", "INTEGER"),
+    ("cwd", "TEXT"),
+    ("git_branch", "TEXT"),
+    ("git_repo_root", "TEXT"),
+    ("user_id", "TEXT"),
+    ("session_key", "TEXT"),
+    ("chat_id", "TEXT"),
+    ("chat_type", "TEXT"),
+    ("thread_id", "TEXT"),
+    ("display_name", "TEXT"),
+    ("origin_json", "TEXT"),
+    ("message_count", "INTEGER"),
+    ("tool_call_count", "INTEGER"),
 ];
 
 /// Read the pinned Python Hermes SQLite session format without opening it for writes.
@@ -203,81 +235,26 @@ fn read_python_sessions_with_metadata(
             "NULL".to_owned()
         }
     };
-    let selected_columns = [
-        "source",
-        "parent_session_id",
-        "started_at",
-        "ended_at",
-        "title",
-        "model",
-        "end_reason",
-        "input_tokens",
-        "output_tokens",
-        "cache_read_tokens",
-        "cache_write_tokens",
-        "reasoning_tokens",
-    ]
-    .map(select)
-    .join(", ");
+    let selected_columns = PYTHON_SESSION_COLUMNS
+        .map(|(name, _)| select(name))
+        .join(", ");
     let session_sql = format!("SELECT {selected_columns} FROM sessions WHERE id = ?1");
     let mut session_rows = transaction.prepare(&session_sql)?;
     let mut selected = Vec::with_capacity(ids.len());
     for id in ids {
         let raw = session_rows
             .query_row([id.as_str()], |row| {
-                Ok((
-                    row.get::<_, Option<String>>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<f64>>(2)?,
-                    row.get::<_, Option<f64>>(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                    row.get::<_, Option<String>>(5)?,
-                    row.get::<_, Option<String>>(6)?,
-                    [7, 8, 9, 10, 11]
-                        .map(|index| row.get::<_, Option<i64>>(index))
-                        .into_iter()
-                        .collect::<Result<Vec<_>, _>>()?,
-                ))
+                (0..PYTHON_SESSION_COLUMNS.len())
+                    .map(|index| row.get::<_, rusqlite::types::Value>(index))
+                    .collect::<Result<Vec<_>, _>>()
             })
             .optional()?;
-        let Some((
-            source,
-            parent_session_id,
-            started_at,
-            ended_at,
-            title,
-            model,
-            end_reason,
-            tokens,
-        )) = raw
-        else {
+        let Some(raw) = raw else {
             return Err(
                 io::Error::new(io::ErrorKind::NotFound, "Python session was not found").into(),
             );
         };
-        let parent_session_id = parent_session_id
-            .map(SessionId::try_from)
-            .transpose()
-            .map_err(|_| {
-                io::Error::other("unsupported Python session metadata: invalid parent_session_id")
-            })?;
-        selected.push((
-            id.clone(),
-            SessionMetadata {
-                source,
-                parent_session_id,
-                started_at,
-                ended_at,
-                title,
-                model,
-                end_reason,
-                input_tokens: tokens[0],
-                output_tokens: tokens[1],
-                cache_read_tokens: tokens[2],
-                cache_write_tokens: tokens[3],
-                reasoning_tokens: tokens[4],
-            },
-        ));
+        selected.push((id.clone(), python_session_metadata(id, raw)?));
     }
     drop(session_rows);
     let tool_call_id = if columns.contains("tool_call_id") {
@@ -323,6 +300,129 @@ fn read_python_sessions_with_metadata(
     drop(message_rows);
     transaction.commit()?;
     Ok(imported)
+}
+
+#[derive(Clone, Copy)]
+enum SessionColumn {
+    Text,
+    Real,
+    Count,
+}
+
+/// Python `sessions` columns read for import, in selection order.
+const PYTHON_SESSION_COLUMNS: [(&str, SessionColumn); 31] = [
+    ("source", SessionColumn::Text),
+    ("parent_session_id", SessionColumn::Text),
+    ("started_at", SessionColumn::Real),
+    ("ended_at", SessionColumn::Real),
+    ("title", SessionColumn::Text),
+    ("model", SessionColumn::Text),
+    ("end_reason", SessionColumn::Text),
+    ("input_tokens", SessionColumn::Count),
+    ("output_tokens", SessionColumn::Count),
+    ("cache_read_tokens", SessionColumn::Count),
+    ("cache_write_tokens", SessionColumn::Count),
+    ("reasoning_tokens", SessionColumn::Count),
+    ("estimated_cost_usd", SessionColumn::Real),
+    ("actual_cost_usd", SessionColumn::Real),
+    ("cost_status", SessionColumn::Text),
+    ("cost_source", SessionColumn::Text),
+    ("pricing_version", SessionColumn::Text),
+    ("billing_provider", SessionColumn::Text),
+    ("billing_base_url", SessionColumn::Text),
+    ("billing_mode", SessionColumn::Text),
+    ("api_call_count", SessionColumn::Count),
+    ("cwd", SessionColumn::Text),
+    ("git_branch", SessionColumn::Text),
+    ("git_repo_root", SessionColumn::Text),
+    ("user_id", SessionColumn::Text),
+    ("session_key", SessionColumn::Text),
+    ("chat_id", SessionColumn::Text),
+    ("chat_type", SessionColumn::Text),
+    ("thread_id", SessionColumn::Text),
+    ("display_name", SessionColumn::Text),
+    ("origin_json", SessionColumn::Text),
+];
+
+fn python_session_metadata(
+    id: &SessionId,
+    raw: Vec<rusqlite::types::Value>,
+) -> io::Result<SessionMetadata> {
+    use rusqlite::types::Value;
+    let bad = |column: &str, expected: &str| {
+        io::Error::other(format!(
+            "unsupported Python session metadata: session {:?} column {column} is not {expected}",
+            id.as_str()
+        ))
+    };
+    let mut text = std::collections::HashMap::new();
+    let mut real = std::collections::HashMap::new();
+    let mut count = std::collections::HashMap::new();
+    for ((name, kind), value) in PYTHON_SESSION_COLUMNS.iter().zip(raw) {
+        match (kind, value) {
+            (_, Value::Null) => {}
+            (SessionColumn::Text, Value::Text(value)) => {
+                text.insert(*name, value);
+            }
+            (SessionColumn::Text, _) => return Err(bad(name, "text")),
+            (SessionColumn::Real, Value::Real(value)) if value.is_finite() => {
+                real.insert(*name, value);
+            }
+            (SessionColumn::Real, Value::Integer(value)) => {
+                real.insert(*name, value as f64);
+            }
+            (SessionColumn::Real, _) => return Err(bad(name, "a finite number")),
+            (SessionColumn::Count, Value::Integer(value)) if value >= 0 => {
+                count.insert(*name, value);
+            }
+            (SessionColumn::Count, _) => return Err(bad(name, "a non-negative integer")),
+        }
+    }
+    if let Some(origin) = text.get("origin_json")
+        && serde_json::from_str::<serde_json::Value>(origin).is_err()
+    {
+        return Err(bad("origin_json", "valid JSON"));
+    }
+    let parent_session_id = text
+        .remove("parent_session_id")
+        .map(SessionId::try_from)
+        .transpose()
+        .map_err(|_| {
+            io::Error::other("unsupported Python session metadata: invalid parent_session_id")
+        })?;
+    Ok(SessionMetadata {
+        source: text.remove("source"),
+        parent_session_id,
+        started_at: real.remove("started_at"),
+        ended_at: real.remove("ended_at"),
+        title: text.remove("title"),
+        model: text.remove("model"),
+        end_reason: text.remove("end_reason"),
+        input_tokens: count.remove("input_tokens"),
+        output_tokens: count.remove("output_tokens"),
+        cache_read_tokens: count.remove("cache_read_tokens"),
+        cache_write_tokens: count.remove("cache_write_tokens"),
+        reasoning_tokens: count.remove("reasoning_tokens"),
+        estimated_cost_usd: real.remove("estimated_cost_usd"),
+        actual_cost_usd: real.remove("actual_cost_usd"),
+        cost_status: text.remove("cost_status"),
+        cost_source: text.remove("cost_source"),
+        pricing_version: text.remove("pricing_version"),
+        billing_provider: text.remove("billing_provider"),
+        billing_base_url: text.remove("billing_base_url"),
+        billing_mode: text.remove("billing_mode"),
+        api_call_count: count.remove("api_call_count"),
+        cwd: text.remove("cwd"),
+        git_branch: text.remove("git_branch"),
+        git_repo_root: text.remove("git_repo_root"),
+        user_id: text.remove("user_id"),
+        session_key: text.remove("session_key"),
+        chat_id: text.remove("chat_id"),
+        chat_type: text.remove("chat_type"),
+        thread_id: text.remove("thread_id"),
+        display_name: text.remove("display_name"),
+        origin_json: text.remove("origin_json"),
+    })
 }
 
 fn read_python_session_messages(
@@ -607,10 +707,22 @@ fn import_python_sessions_impl(
         let mut insert_metadata = transaction.prepare(
             "INSERT INTO session_metadata(session_id, source, parent_session_id, started_at, ended_at, \
              title, model, end_reason, input_tokens, output_tokens, cache_read_tokens, \
-             cache_write_tokens, reasoning_tokens) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+             cache_write_tokens, reasoning_tokens, estimated_cost_usd, actual_cost_usd, \
+             cost_status, cost_source, pricing_version, billing_provider, billing_base_url, \
+             billing_mode, api_call_count, cwd, git_branch, git_repo_root, user_id, session_key, \
+             chat_id, chat_type, thread_id, display_name, origin_json, message_count, \
+             tool_call_count) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
+             ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34)",
         )?;
-        for (id, metadata, _, _) in &sessions {
+        for (id, metadata, messages, _) in &sessions {
+            let tool_calls: usize = messages
+                .iter()
+                .map(|message| match message {
+                    Message::AssistantToolCalls { calls, .. } => calls.len(),
+                    _ => 0,
+                })
+                .sum();
             insert_metadata.execute(params![
                 id.as_str(),
                 metadata.source.as_deref(),
@@ -625,6 +737,27 @@ fn import_python_sessions_impl(
                 metadata.cache_read_tokens,
                 metadata.cache_write_tokens,
                 metadata.reasoning_tokens,
+                metadata.estimated_cost_usd,
+                metadata.actual_cost_usd,
+                metadata.cost_status.as_deref(),
+                metadata.cost_source.as_deref(),
+                metadata.pricing_version.as_deref(),
+                metadata.billing_provider.as_deref(),
+                metadata.billing_base_url.as_deref(),
+                metadata.billing_mode.as_deref(),
+                metadata.api_call_count,
+                metadata.cwd.as_deref(),
+                metadata.git_branch.as_deref(),
+                metadata.git_repo_root.as_deref(),
+                metadata.user_id.as_deref(),
+                metadata.session_key.as_deref(),
+                metadata.chat_id.as_deref(),
+                metadata.chat_type.as_deref(),
+                metadata.thread_id.as_deref(),
+                metadata.display_name.as_deref(),
+                metadata.origin_json.as_deref(),
+                messages.len() as i64,
+                tool_calls as i64,
             ])?;
         }
     }

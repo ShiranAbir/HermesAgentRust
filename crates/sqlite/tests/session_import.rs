@@ -826,3 +826,179 @@ fn malformed_message_metadata_is_rejected_without_writing() {
         assert!(!root.join("sessions.sqlite3").exists(), "{assignment}");
     }
 }
+
+const FULL_SESSION_COLUMNS: &str = "ALTER TABLE sessions ADD COLUMN estimated_cost_usd REAL;
+     ALTER TABLE sessions ADD COLUMN actual_cost_usd REAL;
+     ALTER TABLE sessions ADD COLUMN cost_status TEXT;
+     ALTER TABLE sessions ADD COLUMN cost_source TEXT;
+     ALTER TABLE sessions ADD COLUMN pricing_version TEXT;
+     ALTER TABLE sessions ADD COLUMN billing_provider TEXT;
+     ALTER TABLE sessions ADD COLUMN billing_base_url TEXT;
+     ALTER TABLE sessions ADD COLUMN billing_mode TEXT;
+     ALTER TABLE sessions ADD COLUMN api_call_count INTEGER DEFAULT 0;
+     ALTER TABLE sessions ADD COLUMN input_tokens INTEGER DEFAULT 0;
+     ALTER TABLE sessions ADD COLUMN cwd TEXT;
+     ALTER TABLE sessions ADD COLUMN git_branch TEXT;
+     ALTER TABLE sessions ADD COLUMN git_repo_root TEXT;
+     ALTER TABLE sessions ADD COLUMN user_id TEXT;
+     ALTER TABLE sessions ADD COLUMN session_key TEXT;
+     ALTER TABLE sessions ADD COLUMN chat_id TEXT;
+     ALTER TABLE sessions ADD COLUMN chat_type TEXT;
+     ALTER TABLE sessions ADD COLUMN thread_id TEXT;
+     ALTER TABLE sessions ADD COLUMN display_name TEXT;
+     ALTER TABLE sessions ADD COLUMN origin_json TEXT;";
+
+#[test]
+fn import_preserves_cost_billing_workspace_origin_and_derived_counts() {
+    let temp = TempDir::new().unwrap();
+    let source = temp.path().join("python-snapshot.sqlite3");
+    create_snapshot(
+        &source,
+        &[(1, "user", Some("hi")), (2, "assistant", Some("yo"))],
+    );
+    let connection = Connection::open(&source).unwrap();
+    connection.execute_batch(FULL_SESSION_COLUMNS).unwrap();
+    connection
+        .execute_batch(
+            "UPDATE sessions SET estimated_cost_usd = 0.125, actual_cost_usd = 0.5,
+                 cost_status = 'estimated', cost_source = 'official_docs_snapshot',
+                 pricing_version = 'v9', billing_provider = 'anthropic',
+                 billing_base_url = 'https://api.anthropic.com', billing_mode = 'api',
+                 api_call_count = 7, input_tokens = 100, cwd = '/work/é',
+                 git_branch = 'main', git_repo_root = '/work', user_id = 'u1',
+                 session_key = 'agent:main:tg:1', chat_id = 'c1', chat_type = 'dm',
+                 thread_id = 't1', display_name = 'Ann',
+                 origin_json = '{\"platform\":\"telegram\"}';",
+        )
+        .unwrap();
+    drop(connection);
+    let id = SessionId::from_str("20260103_040506_ab12cd").unwrap();
+    let root = temp.path().join("rust-profile");
+    import_python_session(&source, &root, &id).unwrap();
+    let connection = Connection::open(root.join("sessions.sqlite3")).unwrap();
+    let floats: (f64, f64) = connection
+        .query_row(
+            "SELECT estimated_cost_usd, actual_cost_usd FROM session_metadata",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(floats, (0.125, 0.5));
+    let texts: Vec<String> = connection
+        .query_row(
+            "SELECT cost_status, cost_source, pricing_version, billing_provider, billing_base_url, \
+             billing_mode, cwd, git_branch, git_repo_root, user_id, session_key, chat_id, chat_type, \
+             thread_id, display_name, origin_json FROM session_metadata",
+            [],
+            |row| (0..16).map(|i| row.get(i)).collect(),
+        )
+        .unwrap();
+    assert_eq!(
+        texts,
+        [
+            "estimated",
+            "official_docs_snapshot",
+            "v9",
+            "anthropic",
+            "https://api.anthropic.com",
+            "api",
+            "/work/é",
+            "main",
+            "/work",
+            "u1",
+            "agent:main:tg:1",
+            "c1",
+            "dm",
+            "t1",
+            "Ann",
+            "{\"platform\":\"telegram\"}"
+        ]
+    );
+    let counts: (i64, i64, i64, i64) = connection
+        .query_row(
+            "SELECT api_call_count, input_tokens, message_count, tool_call_count \
+             FROM session_metadata",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(counts, (7, 100, 2, 0));
+}
+
+#[test]
+fn import_counts_tool_calls_and_leaves_absent_columns_null() {
+    let temp = TempDir::new().unwrap();
+    let source = temp.path().join("python-snapshot.sqlite3");
+    create_snapshot(&source, &[(1, "user", Some("go"))]);
+    insert_python_row(
+        &source,
+        2,
+        "assistant",
+        None,
+        None,
+        Some(
+            r#"[{"id":"c1","type":"function","function":{"name":"t","arguments":"{}"}},{"id":"c2","type":"function","function":{"name":"t","arguments":"{}"}}]"#,
+        ),
+        None,
+    );
+    insert_python_row(&source, 3, "tool", Some("r1"), Some("c1"), None, Some("t"));
+    insert_python_row(&source, 4, "tool", Some("r2"), Some("c2"), None, Some("t"));
+    let id = SessionId::from_str("20260103_040506_ab12cd").unwrap();
+    let root = temp.path().join("rust-profile");
+    import_python_session(&source, &root, &id).unwrap();
+    let connection = Connection::open(root.join("sessions.sqlite3")).unwrap();
+    let row: (i64, i64, Option<f64>, Option<String>, Option<i64>) = connection
+        .query_row(
+            "SELECT message_count, tool_call_count, estimated_cost_usd, cwd, api_call_count \
+             FROM session_metadata",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(row, (4, 2, None, None, None));
+}
+
+#[test]
+fn malformed_session_columns_are_rejected_naming_session_and_column() {
+    for (update_sql, expected) in [
+        (
+            "UPDATE sessions SET api_call_count = -1",
+            "api_call_count is not a non-negative integer",
+        ),
+        (
+            "UPDATE sessions SET estimated_cost_usd = 'free'",
+            "estimated_cost_usd is not a finite number",
+        ),
+        ("UPDATE sessions SET cwd = X'0102'", "cwd is not text"),
+        (
+            "UPDATE sessions SET origin_json = '{nope'",
+            "origin_json is not valid JSON",
+        ),
+    ] {
+        let temp = TempDir::new().unwrap();
+        let source = temp.path().join("python-snapshot.sqlite3");
+        create_snapshot(&source, &[(1, "user", Some("hi"))]);
+        let connection = Connection::open(&source).unwrap();
+        connection.execute_batch(FULL_SESSION_COLUMNS).unwrap();
+        connection.execute_batch(update_sql).unwrap();
+        drop(connection);
+        let id = SessionId::from_str("20260103_040506_ab12cd").unwrap();
+        let root = temp.path().join("rust-profile");
+        let error = import_python_session(&source, &root, &id)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(expected) && error.contains("20260103_040506_ab12cd"),
+            "{error}"
+        );
+        assert!(!root.join("sessions.sqlite3").exists(), "{update_sql}");
+    }
+}

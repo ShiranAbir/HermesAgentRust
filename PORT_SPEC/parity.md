@@ -1155,8 +1155,18 @@ output, cache-read, cache-write, and reasoning token counters. Older schemas can
 omit these columns, and the destination table gains missing columns inside the
 import transaction. The pinned session-import comparison covers exact IDs,
 lineage, timestamp, title, model, end-reason, and counter preservation, and
-rollback. Cost and billing fields, cwd/git fields, origin and chat
-identifiers, and derived message and call counts remain open.
+rollback. Imports also carry `estimated_cost_usd`, `actual_cost_usd`,
+`cost_status`, `cost_source`, `pricing_version`, `billing_provider`,
+`billing_base_url`, `billing_mode` and `api_call_count` into the same columns
+the durable usage accounting writes, so later calls keep adding to imported
+totals. They also carry `cwd`, `git_branch`, `git_repo_root`, `user_id`,
+`session_key`, `chat_id`, `chat_type`, `thread_id`, `display_name` and
+`origin_json`, and store `message_count` and `tool_call_count` derived from the
+imported messages as upstream's import does. Missing source columns stay NULL;
+a wrongly typed value (non-text, negative count, non-finite cost, invalid
+`origin_json`) rejects the whole import with an error naming the session and
+column. System prompt, model config, archive/pin flags, activity and
+compression state remain open.
 
 Imports also store each message's timestamp, token count, finish reason,
 reasoning, reasoning content, and reasoning details in nullable columns on the
