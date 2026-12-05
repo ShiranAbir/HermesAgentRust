@@ -1213,7 +1213,7 @@ execute: a scheduler must persist repairs and claims and enforce fencing atomica
 `plan_cron_due` adds tentative due/missed and provisional advancement for the
 supported numeric cron subset in a supplied IANA timezone. The caller supplies
 resolved effective grace, including upstream cadence and cache behavior, and must
-verify that the stored occurrence matches the expression. A failed cron advance
+verify that a nonmanual stored occurrence matches the expression. A failed cron advance
 returns `NeedsRecovery` instead of assuming a dispatch is safe. Resolving naive
 timestamps, missing or stale next-run recovery, job store access, scheduler
 integration, ledger writes, execution and delivery remain unimplemented. No

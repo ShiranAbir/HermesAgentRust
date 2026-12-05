@@ -69,6 +69,12 @@ fn timezone_transition_and_recovery_are_explicit() {
             provisional_next: Some(expected)
         }
     );
+    if let DuePlan::Missed {
+        provisional_next: Some(next),
+    } = plan
+    {
+        assert_eq!(next.to_rfc3339(), "2026-03-08T02:30:00-05:00");
+    }
     input.eligible = false;
     assert_eq!(plan_cron_due(now, input), DuePlan::Ineligible);
 }

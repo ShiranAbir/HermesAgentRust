@@ -84,9 +84,9 @@ pub struct DueInput {
 pub enum DuePlan {
     Ineligible,
     Future,
-    /// Invalid interval or time arithmetic; the scheduler must investigate.
+    /// Invalid schedule advancement or time arithmetic; the scheduler must investigate.
     NeedsRecovery,
-    /// An eligible occurrence, with an optional provisional interval advancement.
+    /// An eligible occurrence, with an optional provisional recurring advancement.
     Due {
         provisional_next: Option<DateTime<FixedOffset>>,
     },
@@ -150,8 +150,8 @@ pub fn plan_due(now: DateTime<FixedOffset>, input: DueInput) -> DuePlan {
     }
 }
 
-/// Inputs for one already-normalized numeric cron occurrence. The caller must
-/// validate that `next_run` belongs to the expression and resolve eligibility,
+/// Inputs for one already-normalized numeric cron occurrence. For nonmanual jobs,
+/// the caller must validate that `next_run` belongs to the expression and resolve eligibility,
 /// effective catch-up policy, and effective grace using upstream's cadence rules.
 /// In particular, cadence may depend on the profile timezone and upstream's cache;
 /// this API does not infer it from the next two job-zone occurrences.
