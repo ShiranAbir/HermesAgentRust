@@ -24,6 +24,8 @@ impl Drop for ChildGuard {
 struct Reply {
     content_type: &'static str,
     body: String,
+    /// Hold the response until this is notified.
+    hold: Option<std::sync::Arc<tokio::sync::Notify>>,
 }
 
 fn sse(frames: &[Value]) -> String {
@@ -68,6 +70,9 @@ async fn provider(
                 bytes.extend_from_slice(&chunk[..read]);
             }
             requests.push(serde_json::from_slice(&bytes[header_end..]).unwrap());
+            if let Some(hold) = &reply.hold {
+                hold.notified().await;
+            }
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 reply.content_type,
@@ -142,6 +147,7 @@ fn client() -> reqwest::Client {
 fn stream_tool_call(id: &str, name: &str, arguments: &Value) -> Reply {
     Reply {
         content_type: "text/event-stream",
+        hold: None,
         body: sse(&[
             json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":id,
                 "type":"function","function":{"name":name,
@@ -154,6 +160,7 @@ fn stream_tool_call(id: &str, name: &str, arguments: &Value) -> Reply {
 fn stream_text(text: &str) -> Reply {
     Reply {
         content_type: "text/event-stream",
+        hold: None,
         body: sse(&[
             json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":null}]}),
             json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
@@ -738,4 +745,231 @@ async fn a_budget_stop_names_its_exit_reason_and_a_prepare_failure_its_cause() {
     let error = record["error"].as_str().unwrap();
     assert!(error.contains("model.base_url is required"), "{error}");
     assert!(record.get("turn_exit_reason").is_none());
+}
+
+fn held(mut reply: Reply) -> (Reply, std::sync::Arc<tokio::sync::Notify>) {
+    let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+    reply.hold = Some(std::sync::Arc::clone(&gate));
+    (reply, gate)
+}
+
+async fn running(base: &str, run_id: &str) {
+    for _ in 0..100 {
+        let (_, record) = status(base, run_id).await;
+        if record["status"] == "running" {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("run {run_id} never ran");
+}
+
+#[tokio::test]
+async fn a_steer_is_delivered_as_a_user_message_after_the_tool_batch() {
+    let (first, gate) = held(stream_tool_call(
+        "call_1",
+        "read_file",
+        &json!({"path": "missing.txt"}),
+    ));
+    let gateway = gateway_with(vec![first, stream_text("Done")], "").await;
+    let base = &gateway.base;
+    let run_id = start(base, &json!({"input": "Read it"})).await;
+    running(base, &run_id).await;
+    let path = format!("/v1/runs/{run_id}/steer");
+    let (code, body) = post(
+        base,
+        &path,
+        json!({"input": [{"type": "text", "text": "  use the other file  "}]}),
+    )
+    .await;
+    assert_eq!(code, reqwest::StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({"object": "hermes.run.steer", "run_id": run_id, "accepted": true})
+    );
+    let (_, record) = status(base, &run_id).await;
+    assert_eq!(record["last_event"], "run.steered");
+    gate.notify_one();
+    let mut response = events(base, &run_id).await;
+    let mut seen = String::new();
+    read_to_end(&mut response, &mut seen).await;
+    let all = payloads(&seen);
+    let order = names(&all);
+    let position = |name: &str| order.iter().position(|seen| *seen == name).unwrap();
+    assert!(
+        position("run.steered") < position("tool.started"),
+        "{order:?}"
+    );
+    let steered = &all[position("run.steered")];
+    assert_eq!(steered["accepted"], true);
+    assert_eq!(order.last().copied(), Some("run.completed"));
+    assert!(all.last().unwrap().get("pending_steer").is_none());
+    let requests = gateway.provider.await.unwrap();
+    let messages = requests[1]["messages"].as_array().unwrap();
+    let last = messages.last().unwrap();
+    assert_eq!(last["role"], "user");
+    let content = last["content"].as_str().unwrap();
+    assert!(content.starts_with("[OUT-OF-BAND USER MESSAGE \u{2014} a direct message"));
+    assert!(content.contains("\nuse the other file\n"));
+    assert!(content.ends_with("[/OUT-OF-BAND USER MESSAGE]"));
+    assert_eq!(messages[messages.len() - 2]["role"], "tool");
+}
+
+#[tokio::test]
+async fn a_steer_after_the_last_tool_batch_rides_on_the_terminal_event() {
+    let (last, gate) = held(stream_text("Done"));
+    let gateway = gateway_with(vec![last], "").await;
+    let base = &gateway.base;
+    let run_id = start(base, &json!({"input": "Go"})).await;
+    running(base, &run_id).await;
+    let (code, _) = post(
+        base,
+        &format!("/v1/runs/{run_id}/steer"),
+        json!({"text": "one"}),
+    )
+    .await;
+    assert_eq!(code, reqwest::StatusCode::OK);
+    let (code, _) = post(
+        base,
+        &format!("/v1/runs/{run_id}/steer"),
+        json!({"message": "two"}),
+    )
+    .await;
+    assert_eq!(code, reqwest::StatusCode::OK);
+    gate.notify_one();
+    let record = settled(base, &run_id).await;
+    assert_eq!(record["status"], "completed");
+    assert_eq!(record["pending_steer"], "one\ntwo");
+    let mut response = events(base, &run_id).await;
+    let mut seen = String::new();
+    read_to_end(&mut response, &mut seen).await;
+    assert_eq!(payloads(&seen).last().unwrap()["pending_steer"], "one\ntwo");
+    gateway.provider.await.unwrap();
+}
+
+#[tokio::test]
+async fn steer_refusals_follow_the_run_state_and_body() {
+    let gateway = gateway_with(
+        vec![write_call("call_1", "out.txt"), stream_text("Done")],
+        "",
+    )
+    .await;
+    let base = &gateway.base;
+    let (code, body) = post(base, "/v1/runs/run_missing/steer", json!({"text": "x"})).await;
+    assert_eq!(code, reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(body["error"]["code"], "run_not_found");
+    let response = client()
+        .post(format!("{base}/v1/runs/run_x/steer"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let run_id = start(base, &json!({"input": "Write it"})).await;
+    let mut response = events(base, &run_id).await;
+    let mut seen = String::new();
+    read_until(&mut response, &mut seen, PROMPT_COMPLETE).await;
+    read_until(&mut response, &mut seen, "}\n\n").await;
+    // Parked on approval, the run is not `running`.
+    let path = format!("/v1/runs/{run_id}/steer");
+    let (code, body) = post(base, &path, json!({"text": "x"})).await;
+    assert_eq!(code, reqwest::StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "run_not_accepting_steer");
+    assert_eq!(
+        body["error"]["message"],
+        format!("Run is not currently accepting steer input: {run_id}")
+    );
+    let prompt = payloads(&seen)
+        .into_iter()
+        .find(|event| event["event"] == "approval.request")
+        .unwrap();
+    let (code, _) = post(
+        base,
+        &format!("/v1/runs/{run_id}/approval"),
+        json!({"choice": "once", "request_id": prompt["request_id"]}),
+    )
+    .await;
+    assert_eq!(code, reqwest::StatusCode::OK);
+    let record = settled(base, &run_id).await;
+    assert_eq!(record["status"], "completed");
+    // A settled run takes no steer, before its body is even read.
+    let (code, body) = post(base, &path, json!({"text": "x"})).await;
+    assert_eq!(code, reqwest::StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "run_not_accepting_steer");
+    gateway.provider.await.unwrap();
+}
+
+#[tokio::test]
+async fn steer_bodies_need_non_empty_text() {
+    let (last, gate) = held(stream_text("Done"));
+    let gateway = gateway_with(vec![last], "").await;
+    let base = &gateway.base;
+    let run_id = start(base, &json!({"input": "Go"})).await;
+    running(base, &run_id).await;
+    let path = format!("/v1/runs/{run_id}/steer");
+    for body in [json!({}), json!({"input": "   "}), json!({"text": 0})] {
+        let (code, reply) = post(base, &path, body).await;
+        assert_eq!(code, reqwest::StatusCode::BAD_REQUEST, "{reply}");
+        assert_eq!(reply["error"]["code"], "invalid_steer_input");
+        assert_eq!(
+            reply["error"]["message"],
+            "Missing non-empty steer text; expected 'input', 'message', or 'text'."
+        );
+    }
+    let response = auth(client().post(format!("{base}{path}")))
+        .body("not json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["message"], "Invalid JSON in request body");
+    let (code, body) = post(base, &path, json!([1])).await;
+    assert_eq!(code, reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body["error"]["message"],
+        "Request body must be a JSON object"
+    );
+    gate.notify_one();
+    gateway.provider.await.unwrap();
+}
+
+#[tokio::test]
+async fn clarify_and_resolve_unknown_answer_the_authorityless_refusal() {
+    let gateway = gateway_with(vec![stream_text("Hi")], "").await;
+    let base = &gateway.base;
+    for path in ["clarify", "resolve-unknown"] {
+        let (code, body) = post(base, &format!("/v1/runs/run_missing/{path}"), json!({})).await;
+        assert_eq!(code, reqwest::StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(body["error"]["code"], "run_not_found");
+        let response = client()
+            .post(format!("{base}/v1/runs/run_missing/{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+    }
+    let run_id = start(base, &json!({"input": "Go"})).await;
+    settled(base, &run_id).await;
+    let (code, body) = post(
+        base,
+        &format!("/v1/runs/{run_id}/clarify"),
+        json!({"request_id": "r", "execution_generation": 1, "answer": "a"}),
+    )
+    .await;
+    assert_eq!(code, reqwest::StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "not_found");
+    let response = auth(client().post(format!("{base}/v1/runs/{run_id}/clarify")))
+        .body("nope")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    let response = auth(client().post(format!("{base}/v1/runs/{run_id}/resolve-unknown")))
+        .body("nope")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    gateway.provider.await.unwrap();
 }

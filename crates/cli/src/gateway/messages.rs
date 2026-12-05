@@ -218,7 +218,7 @@ fn part_type(part: &Map<String, Value>) -> String {
 }
 
 /// `_normalize_chat_content`: flatten text and typed text parts into one string.
-fn normalize_chat_content(content: &Value, depth: usize) -> String {
+pub(super) fn normalize_chat_content(content: &Value, depth: usize) -> String {
     if depth > MAX_DEPTH || content.is_null() {
         return String::new();
     }

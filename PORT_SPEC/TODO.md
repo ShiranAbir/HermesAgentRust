@@ -64,8 +64,13 @@ Track the port against Nous Research Hermes Agent at
       - [x] Port the `/v1/runs` concurrency cap (`gateway.api_server.max_concurrent_runs`,
         429), `tool.completed` previews and error flags, prepare-versus-model
         error text, and `turn_exit_reason` / `runtime` fields.
-      - [ ] Port the rest of `/v1/runs` (steer, clarify, resolve-unknown, durable
-        run store and idempotency, cap on chat and responses turns),
+      - [x] Port `/v1/runs/{id}/steer` (queued text delivered as a user message
+        after the next tool batch, leftover text as `pending_steer` on the
+        terminal event) and the authority-less `clarify` and `resolve-unknown`
+        refusals.
+      - [ ] Port the rest of `/v1/runs` (durable run store and idempotency,
+        session authority behind clarify and resolve-unknown, steer ahead of
+        the first tool batch, cap on chat and responses turns),
         `resolve_all`, and
         approvals on the Responses and session-chat surfaces.
     - [ ] Decide whether ordinary workspace writes should stay fail-closed.
