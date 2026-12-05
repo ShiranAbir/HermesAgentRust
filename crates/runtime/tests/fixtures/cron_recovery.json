@@ -1,0 +1,94 @@
+[
+  {
+    "kind": "once",
+    "now": "2030-01-01T10:00:00+00:00",
+    "zone": "UTC",
+    "run_at": "2030-01-01T09:58:00+00:00",
+    "has_last_run": false,
+    "expected": "2030-01-01T09:58:00+00:00"
+  },
+  {
+    "kind": "once",
+    "now": "2030-01-01T10:00:00+00:00",
+    "zone": "UTC",
+    "run_at": "2030-01-01T09:57:59+00:00",
+    "has_last_run": false,
+    "expected": null
+  },
+  {
+    "kind": "once",
+    "now": "2030-01-01T10:00:00+00:00",
+    "zone": "UTC",
+    "run_at": "2030-01-01T11:00:00+00:00",
+    "has_last_run": false,
+    "expected": "2030-01-01T11:00:00+00:00"
+  },
+  {
+    "kind": "once",
+    "now": "2030-01-01T10:00:00+00:00",
+    "zone": "UTC",
+    "run_at": "2030-01-01T11:00:00+00:00",
+    "has_last_run": true,
+    "expected": null
+  },
+  {
+    "kind": "once",
+    "now": "2030-01-01T10:00:00+00:00",
+    "zone": "UTC",
+    "run_at": "2030-01-01T11:58:00+02:00",
+    "has_last_run": false,
+    "expected": "2030-01-01T11:58:00+02:00"
+  },
+  {
+    "kind": "once",
+    "now": "2026-11-01T06:30:00+00:00",
+    "zone": "America/Toronto",
+    "run_at": "2026-11-01T01:30:00-04:00",
+    "has_last_run": false,
+    "expected": null
+  },
+  {
+    "kind": "once",
+    "now": "2026-11-01T06:30:00+00:00",
+    "zone": "America/Toronto",
+    "run_at": "2026-11-01T01:30:00-05:00",
+    "has_last_run": false,
+    "expected": "2026-11-01T01:30:00-05:00"
+  },
+  {
+    "kind": "once",
+    "now": "2026-03-08T07:32:00+00:00",
+    "zone": "America/Toronto",
+    "run_at": "2026-03-08T02:30:00-05:00",
+    "has_last_run": false,
+    "expected": "2026-03-08T02:30:00-05:00"
+  },
+  {
+    "kind": "interval",
+    "now": "2030-01-01T10:00:00+00:00",
+    "zone": "UTC",
+    "minutes": 30,
+    "expected": "2030-01-01T10:30:00+00:00"
+  },
+  {
+    "kind": "interval",
+    "now": "2026-03-08T01:30:00-05:00",
+    "zone": "America/Toronto",
+    "minutes": 60,
+    "expected": "2026-03-08T03:30:00-04:00"
+  },
+  {
+    "kind": "interval",
+    "now": "2026-11-01T01:30:00-04:00",
+    "zone": "America/Toronto",
+    "minutes": 60,
+    "expected": "2026-11-01T01:30:00-05:00"
+  },
+  {
+    "kind": "interval",
+    "now": "2026-11-01T01:30:00-05:00",
+    "zone": "America/Toronto",
+    "minutes": 60,
+    "expected": "2026-11-01T02:30:00-05:00"
+  }
+]

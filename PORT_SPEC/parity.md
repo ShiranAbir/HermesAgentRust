@@ -1330,3 +1330,11 @@ Lean compaction can append exact ASCII issue and pull request identifiers
 from compacted turns. It orders references by frequency and recency, applies
 redaction, and preserves an existing anchor heading. The pinned comparison
 checks the exact issue line. Other identifier categories remain open.
+
+## Missing cron next-run proposals
+
+The pure recovery helper proposes the saved one-shot instant when run status
+and grace permit it, or advances a positive interval in elapsed time and
+returns the result in the profile timezone. Checked arithmetic refuses
+unrepresentable instants. Pinned fixtures cover grace and DST boundaries.
+Store updates, scheduling, and naive timestamp recovery remain open.

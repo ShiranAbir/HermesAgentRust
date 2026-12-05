@@ -1,6 +1,6 @@
 //! Pure scheduling primitives. These do not claim jobs, inspect a store, or authorize dispatch.
 //! The caller must perform upstream's recovery, claim, occurrence and outage checks separately.
-use chrono::{DateTime, Duration, FixedOffset};
+use chrono::{DateTime, Duration, FixedOffset, Offset, TimeZone, Utc};
 use chrono_tz::Tz;
 
 use crate::cron_expression::{CronError, CronExpression};
@@ -30,6 +30,60 @@ pub fn recover_oneshot(
         Some(run_at)
     } else {
         None
+    }
+}
+
+/// Recurrence data needed to propose recovery of a missing `next_run_at`.
+/// One-shot timestamps must already be normalized aware instants; resolving naive
+/// wall times and their fold/gap ambiguity remains the caller's responsibility.
+pub enum MissingNextRunSchedule {
+    Once {
+        run_at: DateTime<FixedOffset>,
+        has_last_run: bool,
+    },
+    Interval {
+        minutes: i64,
+    },
+}
+
+/// A pure proposal only. `Skip` means recovery is ineligible or unsafe to compute.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MissingNextRunPlan {
+    Recover(DateTime<FixedOffset>),
+    Skip,
+}
+
+/// Propose the pinned missing-next-run recovery for an explicitly normalized input.
+/// One-shots keep their aware `run_at` instant if it has no `last_run_at` and is at
+/// most 120 elapsed seconds late. Intervals advance from `now` by elapsed minutes,
+/// then render the proposed instant in the supplied profile IANA zone, matching
+/// `compute_next_run(schedule, now.isoformat(), timezone=...)`. Nonpositive intervals
+/// and checked time arithmetic failures return `Skip`; this helper does no writes.
+pub fn recover_missing_next_run(
+    now: DateTime<FixedOffset>,
+    schedule: MissingNextRunSchedule,
+    profile_zone: Tz,
+) -> MissingNextRunPlan {
+    match schedule {
+        MissingNextRunSchedule::Once {
+            run_at,
+            has_last_run,
+        } => recover_oneshot(now, run_at, has_last_run)
+            .map(MissingNextRunPlan::Recover)
+            .unwrap_or(MissingNextRunPlan::Skip),
+        MissingNextRunSchedule::Interval { minutes } if minutes > 0 => {
+            let utc_anchor = now.with_timezone(&Utc).fixed_offset();
+            let Some(next) = next_interval(utc_anchor, None, minutes) else {
+                return MissingNextRunPlan::Skip;
+            };
+            let utc = next.naive_utc();
+            let offset = profile_zone.offset_from_utc_datetime(&utc).fix();
+            if utc.checked_add_offset(offset).is_none() {
+                return MissingNextRunPlan::Skip;
+            }
+            MissingNextRunPlan::Recover(next.with_timezone(&offset))
+        }
+        MissingNextRunSchedule::Interval { .. } => MissingNextRunPlan::Skip,
     }
 }
 
