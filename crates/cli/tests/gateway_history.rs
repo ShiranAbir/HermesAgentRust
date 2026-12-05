@@ -91,8 +91,14 @@ fn start_gateway(
     )
     .unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_hermes"));
+    command.env_clear();
+    #[cfg(windows)]
+    for name in ["SystemRoot", "WINDIR"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
     command
-        .env_clear()
         .env("API_SERVER_HOST", "127.0.0.1")
         .env("API_SERVER_PORT", "0")
         .env("API_SERVER_KEY", KEY)
