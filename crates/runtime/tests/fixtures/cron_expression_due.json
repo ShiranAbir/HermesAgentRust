@@ -1,0 +1,74 @@
+{
+  "now": "2030-01-01T10:15:00+00:00",
+  "cases": [
+    {
+      "id": "boundary",
+      "enabled": true,
+      "schedule": {
+        "kind": "cron",
+        "expr": "*/10 * * * *"
+      },
+      "timezone": "UTC",
+      "next_run_at": "2030-01-01T10:10:00+00:00",
+      "catch_up": false
+    },
+    {
+      "id": "missed",
+      "enabled": true,
+      "schedule": {
+        "kind": "cron",
+        "expr": "*/10 * * * *"
+      },
+      "timezone": "UTC",
+      "next_run_at": "2030-01-01T10:00:00+00:00",
+      "catch_up": false
+    },
+    {
+      "id": "catchup",
+      "enabled": true,
+      "schedule": {
+        "kind": "cron",
+        "expr": "*/10 * * * *"
+      },
+      "timezone": "UTC",
+      "next_run_at": "2030-01-01T10:00:00+00:00",
+      "catch_up": true
+    },
+    {
+      "id": "future",
+      "enabled": true,
+      "schedule": {
+        "kind": "cron",
+        "expr": "*/10 * * * *"
+      },
+      "timezone": "UTC",
+      "next_run_at": "2030-01-01T10:20:00+00:00",
+      "catch_up": false
+    },
+    {
+      "id": "manual",
+      "enabled": true,
+      "schedule": {
+        "kind": "cron",
+        "expr": "*/10 * * * *"
+      },
+      "timezone": "UTC",
+      "next_run_at": "2030-01-01T10:00:00+00:00",
+      "manual_run_at": "2030-01-01T10:00:00+00:00",
+      "catch_up": false
+    }
+  ],
+  "due": [
+    "boundary",
+    "catchup",
+    "manual"
+  ],
+  "stored": {
+    "boundary": "2030-01-01T10:10:00+00:00",
+    "missed": "2030-01-01T10:20:00+00:00",
+    "catchup": "2030-01-01T10:20:00+00:00",
+    "future": "2030-01-01T10:20:00+00:00",
+    "manual": "2030-01-01T10:00:00+00:00"
+  },
+  "grace": 300
+}
