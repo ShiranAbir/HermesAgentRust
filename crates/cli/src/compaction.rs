@@ -21,6 +21,7 @@ pub fn policy(config: &ModelConfig) -> CompactionPolicy {
         protect_last_n: compression
             .protect_last_n
             .unwrap_or(defaults.protect_last_n),
+        abort_on_summary_failure: compression.abort_on_summary_failure.unwrap_or(false),
         context_length: config.context_length.unwrap_or(defaults.context_length),
         max_tokens: config.max_tokens,
         today: chrono::Local::now().format("%Y-%m-%d").to_string(),

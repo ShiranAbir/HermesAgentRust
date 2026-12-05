@@ -21,6 +21,7 @@ pub struct CompressionConfig {
     pub threshold_tokens: Option<u64>,
     pub protect_first_n: Option<usize>,
     pub protect_last_n: Option<usize>,
+    pub abort_on_summary_failure: Option<bool>,
 }
 
 #[derive(Default)]
@@ -70,6 +71,11 @@ fn parse_compression(root: &Yaml<'_>) -> CompressionConfig {
         threshold_tokens: field(section, "threshold_tokens").and_then(positive),
         protect_first_n: count("protect_first_n"),
         protect_last_n: count("protect_last_n"),
+        abort_on_summary_failure: match field(section, "abort_on_summary_failure").and_then(scalar)
+        {
+            Some(Scalar::Boolean(value)) => Some(value),
+            _ => None,
+        },
     }
 }
 
@@ -267,12 +273,13 @@ mod tests {
     #[test]
     fn parses_compression_and_window_settings() {
         let config = ModelConfig::parse(
-            "model: {default: m, context_length: 128000, max_tokens: 4096}\ncompression: {enabled: false, threshold: 0.6, threshold_tokens: 50000, protect_first_n: 2, protect_last_n: 5}",
+            "model: {default: m, context_length: 128000, max_tokens: 4096}\ncompression: {enabled: false, threshold: 0.6, threshold_tokens: 50000, protect_first_n: 2, protect_last_n: 5, abort_on_summary_failure: true}",
         )
         .unwrap();
         assert_eq!(config.context_length, Some(128_000));
         assert_eq!(config.max_tokens, Some(4096));
         assert_eq!(config.compression.enabled, Some(false));
+        assert_eq!(config.compression.abort_on_summary_failure, Some(true));
         assert_eq!(config.compression.threshold, Some(0.6));
         assert_eq!(config.compression.threshold_tokens, Some(50_000));
         assert_eq!(config.compression.protect_first_n, Some(2));

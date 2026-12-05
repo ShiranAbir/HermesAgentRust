@@ -8,6 +8,12 @@
 use hermes_contracts::{Message, ToolCall};
 use serde_json::{Value, json};
 
+mod fallback;
+pub mod guard;
+
+pub use fallback::build_static_fallback_summary;
+pub use guard::CompactionGuard;
+
 pub const HISTORICAL_TASK_HEADING: &str = "## Historical Task Snapshot";
 const LEGACY_SUMMARY_PREFIX: &str = "[CONTEXT SUMMARY]:";
 const HANDOFF_MARKER_PREFIX: &str = "[CONTEXT COMPACTION \u{2014} REFERENCE ONLY]";
@@ -75,6 +81,8 @@ const PRUNE_MIN_CHARS: usize = 200;
 #[derive(Clone)]
 pub struct CompactionPolicy {
     pub enabled: bool,
+    /// `compression.abort_on_summary_failure`: keep the history instead of inserting the fallback.
+    pub abort_on_summary_failure: bool,
     pub threshold_percent: f64,
     pub threshold_tokens_cap: Option<u64>,
     pub protect_first_n: usize,
@@ -99,6 +107,7 @@ impl Default for CompactionPolicy {
     fn default() -> Self {
         Self {
             enabled: true,
+            abort_on_summary_failure: false,
             threshold_percent: 0.50,
             threshold_tokens_cap: None,
             protect_first_n: 3,

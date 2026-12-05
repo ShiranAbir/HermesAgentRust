@@ -467,6 +467,19 @@ impl Session for ClientHistory {
         }
     }
 
+    async fn compaction_guard(
+        &self,
+    ) -> Result<Option<hermes_runtime::compaction::CompactionGuard>, AdapterError> {
+        self.inner.compaction_guard().await
+    }
+
+    async fn save_compaction_guard(
+        &mut self,
+        guard: &hermes_runtime::compaction::CompactionGuard,
+    ) -> Result<(), AdapterError> {
+        self.inner.save_compaction_guard(guard).await
+    }
+
     async fn started_tool(&self) -> Result<Option<String>, AdapterError> {
         self.inner.started_tool().await
     }

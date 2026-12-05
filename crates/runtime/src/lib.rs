@@ -41,6 +41,8 @@ pub trait Model: Send {
 pub struct TextOutput<'a> {
     events: &'a mpsc::Sender<TurnEvent>,
     response: String,
+    /// Provider-reported prompt size of this response (input plus cache tokens).
+    prompt_tokens: Option<u64>,
 }
 
 impl TextOutput<'_> {
@@ -54,6 +56,12 @@ impl TextOutput<'_> {
 
     /// Report provider supplied token counts for one completed response.
     pub async fn report_usage(&mut self, usage: TokenUsage) -> Result<(), TurnError> {
+        self.prompt_tokens = Some(
+            usage
+                .input_tokens
+                .saturating_add(usage.cache_read_tokens)
+                .saturating_add(usage.cache_write_tokens),
+        );
         emit(self.events, TurnEvent::Usage { counts: usage }).await
     }
 }
@@ -124,6 +132,16 @@ pub trait Session: Send + Sync {
     ) -> Result<(), AdapterError> {
         Ok(())
     }
+    /// The durable summary-failure cooldown and anti-thrash state of this session.
+    async fn compaction_guard(&self) -> Result<Option<compaction::CompactionGuard>, AdapterError> {
+        Ok(None)
+    }
+    async fn save_compaction_guard(
+        &mut self,
+        _guard: &compaction::CompactionGuard,
+    ) -> Result<(), AdapterError> {
+        Ok(())
+    }
     async fn started_tool(&self) -> Result<Option<String>, AdapterError>;
     /// Commit the start of an external invocation. Reject any existing start.
     async fn start_tool(&mut self, call_id: &str) -> Result<(), AdapterError>;
@@ -155,6 +173,27 @@ pub enum TurnError {
         #[source]
         source: AdapterError,
     },
+}
+
+fn unix_now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |elapsed| elapsed.as_secs_f64())
+}
+
+async fn persist_guard(
+    session: &mut impl Session,
+    guard: &compaction::CompactionGuard,
+    saved: &mut compaction::CompactionGuard,
+) -> Result<(), TurnError> {
+    if guard != saved {
+        session
+            .save_compaction_guard(guard)
+            .await
+            .map_err(adapter("save compaction guard"))?;
+        saved.clone_from(guard);
+    }
+    Ok(())
 }
 
 fn adapter(operation: &'static str) -> impl FnOnce(AdapterError) -> TurnError {
@@ -213,6 +252,12 @@ pub async fn run_turn(
     transcript = compaction::apply(transcript, persisted.as_ref());
     let mut view_base = transcript.len();
     let mut compaction_tried = false;
+    let mut guard = session
+        .compaction_guard()
+        .await
+        .map_err(adapter("load compaction guard"))?
+        .unwrap_or_default();
+    let mut saved_guard = guard.clone();
     let last_user = transcript
         .iter()
         .rposition(|message| matches!(message, Message::User { .. }));
@@ -281,48 +326,94 @@ pub async fn run_turn(
         {
             // One attempt per turn: a failed or ineffective compaction must not repeat every call.
             compaction_tried = true;
-            if let Some(window) = compaction::plan_window(&transcript, policy)
+            // A live summary-failure cooldown or a tripped anti-thrash breaker skips the attempt.
+            let blocked = guard.check(unix_now()).is_some();
+            persist_guard(session, &guard, &mut saved_guard).await?;
+            if !blocked
+                && let Some(window) = compaction::plan_window(&transcript, policy)
                 && let Ok(request) = compaction::build_summary_request(&window, policy)
             {
-                let summary = tokio::select! {
+                let result = tokio::select! {
                     biased;
                     () = cancel.cancelled() => return Err(TurnError::Cancelled),
                     () = &mut deadline => return Err(TurnError::Deadline),
                     summary = model.summarize(&request) => summary,
                 };
-                if let Ok(summary) = summary
-                    && !summary.trim().is_empty()
-                {
-                    let summary = compaction::ground_summary_task_snapshot(
-                        &summary,
-                        &window.turns,
-                        policy.redact,
-                    );
-                    let summary = compaction::append_issue_anchor_index(
-                        &summary,
-                        &window.turns,
-                        policy.redact,
-                    );
+                let failure = match result {
+                    Ok(summary) if !summary.trim().is_empty() => {
+                        guard.record_summary_success();
+                        let summary = compaction::ground_summary_task_snapshot(
+                            &summary,
+                            &window.turns,
+                            policy.redact,
+                        );
+                        let summary = compaction::append_issue_anchor_index(
+                            &summary,
+                            &window.turns,
+                            policy.redact,
+                        );
+                        Ok(summary)
+                    }
+                    Ok(_) => Err("LLM returned empty content".to_owned()),
+                    Err(error) => Err(error.to_string()),
+                };
+                let chosen = match failure {
+                    Ok(summary) => Some((summary, false)),
+                    Err(error) => match guard.record_summary_failure(
+                        &error,
+                        unix_now(),
+                        policy.abort_on_summary_failure,
+                    ) {
+                        compaction::guard::FailureAction::Abort => None,
+                        compaction::guard::FailureAction::Fallback => {
+                            let summary = compaction::build_static_fallback_summary(
+                                &window.turns,
+                                window.previous_summary.as_deref(),
+                                Some(&error),
+                                policy.redact,
+                            );
+                            Some((
+                                compaction::append_issue_anchor_index(
+                                    &summary,
+                                    &window.turns,
+                                    policy.redact,
+                                ),
+                                true,
+                            ))
+                        }
+                    },
+                };
+                if let Some((summary, used_fallback)) = chosen {
                     let replacement = compaction::assemble(&transcript, &window, &summary);
-                    let covered = stored_base + (transcript.len() - view_base);
-                    let record = compaction::Compaction {
-                        covered,
-                        messages: replacement.clone(),
-                    };
-                    session
-                        .save_compaction(&record)
-                        .await
-                        .map_err(adapter("save compaction"))?;
-                    transcript = replacement;
-                    stored_base = covered;
-                    view_base = transcript.len();
+                    if compaction::estimate_messages_tokens(&replacement)
+                        >= compaction::estimate_messages_tokens(&transcript)
+                    {
+                        // A compaction that would grow the transcript is rejected before commit.
+                        guard.record_rejected();
+                    } else {
+                        let covered = stored_base + (transcript.len() - view_base);
+                        let record = compaction::Compaction {
+                            covered,
+                            messages: replacement.clone(),
+                        };
+                        session
+                            .save_compaction(&record)
+                            .await
+                            .map_err(adapter("save compaction"))?;
+                        transcript = replacement;
+                        stored_base = covered;
+                        view_base = transcript.len();
+                        guard.record_completed(used_fallback);
+                    }
                 }
+                persist_guard(session, &guard, &mut saved_guard).await?;
             }
         }
         let step = async {
             let mut output = TextOutput {
                 events: &events,
                 response: String::new(),
+                prompt_tokens: None,
             };
             let reply = model
                 .reply(&transcript, &mut output)
@@ -338,7 +429,10 @@ pub async fn run_turn(
                     for delta in chunks {
                         output.push(delta).await?;
                     }
-                    Ok(ModelStep::Text(output.response, reasoning))
+                    Ok((
+                        ModelStep::Text(output.response, reasoning),
+                        output.prompt_tokens,
+                    ))
                 }
                 ModelReply::ToolCalls {
                     calls,
@@ -348,20 +442,30 @@ pub async fn run_turn(
                     if let Some(content) = content.filter(|text| !text.trim().is_empty()) {
                         output.push(content).await?;
                     }
-                    Ok(ModelStep::Tools {
-                        calls,
-                        content: (!output.response.trim().is_empty()).then_some(output.response),
-                        reasoning,
-                    })
+                    let prompt_tokens = output.prompt_tokens;
+                    Ok((
+                        ModelStep::Tools {
+                            calls,
+                            content: (!output.response.trim().is_empty())
+                                .then_some(output.response),
+                            reasoning,
+                        },
+                        prompt_tokens,
+                    ))
                 }
             }
         };
-        let outcome = tokio::select! {
+        let (outcome, prompt_tokens) = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(TurnError::Cancelled),
             () = &mut deadline => return Err(TurnError::Deadline),
             result = step => result?,
         };
+        // The provider's real prompt size judges whether the last compaction was effective.
+        if let (Some(policy), Some(prompt_tokens)) = (&limits.compaction, prompt_tokens) {
+            guard.apply_real_prompt(prompt_tokens, policy.threshold_tokens());
+            persist_guard(session, &guard, &mut saved_guard).await?;
+        }
         match outcome {
             ModelStep::Text(response, reasoning) => {
                 let message = Message::Assistant {

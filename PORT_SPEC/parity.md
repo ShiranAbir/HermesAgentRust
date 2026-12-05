@@ -18,7 +18,7 @@ for every verified row.
 | Responses reasoning controls | `agent/transports/codex.py` (`_resolve_reasoning`, `_reasoning_fields`), `agent/reasoning_effort.py` (`clamp_effort`, `codex_supported_efforts`), `hermes_constants.py` (`parse_reasoning_effort`, `resolve_reasoning_config`), `agent/turn_empty_response.py` (thinking-only retry hint) and `agent/codex_responses_adapter.py` (`_ReplayItem` ordering) at `403e21026342e4fb5856fee10926213e10b9e678` | `provider::responses_reasoning_fields_follow_profile_effort`, `provider::{buffered,streamed}_responses_keeps_reasoning_only_turns`, `provider::responses_reasoning_only_turns_fail_after_nudges_are_exhausted`, `provider::{buffered,streamed}_responses_replays_reasoning_after_call_by_output_index`; `tests/compare_codex_responses.py` (`--reasoning-effort`, `--scenario order`, `--scenario thinking-only`) and `compare_codex_responses_stream.py --reasoning-effort` | Generic route only; no `reasoning_overrides`, profile-declared vocabularies, `reasoning.context`, xAI/profile-reasoning routes, or Codex backend |
 | Buffered generic Responses turns | `agent/transports/codex.py`, `agent/codex_responses_adapter.py` at `403e21026342e4fb5856fee10926213e10b9e678` | `provider::codex_responses_preserves_preamble_and_replays_function_output`; `tests/compare_codex_responses.py` compares input conversion, tool schemas, normalization, and replay against the pinned transport | Implemented in scratch; buffered generic route only |
 | Streamed generic Responses turns | `agent/transports/codex.py`, `agent/codex_runtime.py` at `403e21026342e4fb5856fee10926213e10b9e678` | `provider::streamed_codex_responses_*`; `tests/compare_codex_responses_stream.py` compares streamed input, terminal assembly, calls, and text with the pinned transport/assembler | Implemented in scratch; generic SSE slice |
-| Context compaction (trigger, window, summary request, replacement history) | `agent/context_compressor.py` (`_compute_threshold_tokens`, `_find_tail_cut_by_tokens`, `_scan_window_handoffs`, `_build_summary_prompt`, `_summary_placement`, `_sanitize_tool_pairs`), `agent/model_metadata.py` (`estimate_messages_tokens_rough`), `agent/context_compressor_typed_input.py`, `hermes_cli/config_defaults.py` (`compression.*`) at `403e21026342e4fb5856fee10926213e10b9e678` | `crates/runtime/tests/compaction.rs`, `crates/cli/tests/compaction.rs`; `tests/compare_compaction_native.py` compares the Anthropic and Responses summary bodies with `build_anthropic_kwargs` and `_CodexCompletionsAdapter._build_responses_kwargs` over every compacting scenario; `crates/cli/tests/compaction.rs` and `gateway_compaction.rs` loopback tests; `tests/compare_compaction.py` runs the pinned `ContextCompressor` (lean mode) and `hermes compaction plan` over 16 transcripts and compares threshold, tail budget, token estimate, should-compress, window bounds, kept messages with summary placement, and the exact summarizer request (incl. iterative update) | Implemented for the default lean strategy on Chat Completions, Anthropic Messages and Responses (CLI and gateway turns); `legacy` tail mode, pre-summary tool-result pruning, input sampling above 160K chars, post-summary snapshot/anchor/recovery sections, static fallback on summary failure, anti-thrash cooldowns, micro and native compaction, images, system-prompt and tool-schema overhead in the estimate, an auxiliary `compression` model/provider route, streamed Responses summaries, `prompt_cache_key`, and Responses reasoning controls on the summary call are open |
+| Context compaction (trigger, window, summary request, replacement history) | `agent/context_compressor.py` (`_compute_threshold_tokens`, `_find_tail_cut_by_tokens`, `_scan_window_handoffs`, `_build_summary_prompt`, `_summary_placement`, `_sanitize_tool_pairs`), `agent/model_metadata.py` (`estimate_messages_tokens_rough`), `agent/context_compressor_typed_input.py`, `hermes_cli/config_defaults.py` (`compression.*`) at `403e21026342e4fb5856fee10926213e10b9e678` | `crates/runtime/tests/compaction.rs`, `crates/cli/tests/compaction.rs`; `tests/compare_compaction_native.py` compares the Anthropic and Responses summary bodies with `build_anthropic_kwargs` and `_CodexCompletionsAdapter._build_responses_kwargs` over every compacting scenario; `crates/cli/tests/compaction.rs` and `gateway_compaction.rs` loopback tests; `tests/compare_compaction.py` runs the pinned `ContextCompressor` (lean mode) and `hermes compaction plan` over 16 transcripts and compares threshold, tail budget, token estimate, should-compress, window bounds, kept messages with summary placement, and the exact summarizer request (incl. iterative update) | Implemented for the default lean strategy on Chat Completions, Anthropic Messages and Responses (CLI and gateway turns); `legacy` tail mode, pre-summary tool-result pruning, input sampling above 160K chars, post-summary snapshot/anchor/recovery sections, the failure classifier's HTTP-status and exception-type inputs, timeouts for hygiene passes, micro and native compaction, images, system-prompt and tool-schema overhead in the estimate, an auxiliary `compression` model/provider route, streamed Responses summaries, `prompt_cache_key`, and Responses reasoning controls on the summary call are open |
 | Providers, routing, context, memory, delegation | `agent/`, `providers/`, `plugins/` | Request and event replay, retry limits, cancellation, context and budget boundaries | Planned |
 | Tools, approvals, execution backends | `tools/`, `approval/`, `terminal_backends/` | Catalog and result contracts, admission, capability scope, process cleanup | Planned |
 | Gateway, adapters, service APIs, ACP, scheduling | `gateway/`, `tui_gateway/`, `acp_adapter/`, `cron/` | Identity, auth, framing, replay, duplicate delivery, job claims, restart | Planned |
@@ -1173,7 +1173,7 @@ first tail row. Orphaned tool results are dropped and unanswered calls stripped.
 The replacement history is stored in a `compactions` table next to the
 unchanged `messages` rows; `transcript` still shows every row. A resumed
 session reads the newest compaction plus the rows after it. One compaction is
-attempted per turn; a failed summary leaves history unchanged. Compare with:
+attempted per turn; a failed summary follows the failure fallback below. Compare with:
 
 ```sh
 cargo build --locked -p hermes-cli
@@ -1201,6 +1201,38 @@ history. Compare the request bodies with:
 Other upstream strategies are recorded as open: `tail_mode: legacy`
 (0.20 x threshold tail), micro-compaction, native Responses compaction,
 external context engines and per-model `model_thresholds`.
+
+## Compaction summary-failure fallback and anti-thrash state
+
+When the summary request fails, compaction follows upstream's `_on_summary_failure`
+and `compress()`. Access/quota (401, 402, 403, quota), network (connection,
+TLS), truncated and empty-content failures, an empty reply, and the first two
+overloads abort: the history is sent unchanged and nothing is stored. Any other
+failure (no provider, timeouts, bad JSON, unknown errors, the third consecutive
+overload) replaces the window with the deterministic fallback summary
+(`_build_static_fallback_summary`: historical task from the last user ask, completed
+actions, blockers, relevant files, last dropped turns, prior summary snapshot, issue
+anchors) behind the normal handoff prefix. `compression.abort_on_summary_failure: true`
+turns every failure into an abort.
+
+Each failure arms a cooldown that blocks further automatic compaction: 600s with no
+provider, timeouts 60/300/900s on a ladder (truncation has its own ladder), 30s for
+bad JSON, network and empty content, otherwise 60s; a longer live deadline is never
+shortened and the error text is kept. A healthy summary clears the cooldown and the
+ladders. A completed boundary arms the real-usage verdict: the next provider-reported
+prompt size at or above the trigger adds an ineffective strike, one below clears the
+strikes. A replacement that would not shrink the estimate is rejected before commit
+with one strike. Two strikes block automatic compaction; after 300s a probe runs with
+the count lowered to one strike. The fallback streak counts consecutive fallbacks.
+
+The state lives in a durable `compaction_guards` row per session (wall-clock times),
+so a new process resumes the same cooldown, strikes and recovery window. Tests:
+`crates/runtime/tests/compaction.rs`, `compaction/guard.rs` unit tests and
+`crates/sqlite/tests/compaction_guard.rs`. Not covered by a pinned Python
+comparison. Open: the main-model retry after a distinct `summary_model` fails, exact
+status-code and exception classification (Rust matches error text), the structural
+no-op backoff, the fallback-streak summary skip, feasibility skip, tool-result
+summaries inside the fallback, and the gateway hygiene cooldown rows.
 
 ## Pure cron due planning primitives
 
