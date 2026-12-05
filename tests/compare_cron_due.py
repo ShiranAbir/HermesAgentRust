@@ -22,6 +22,8 @@ stored = json.loads((Path(os.environ["HERMES_HOME"]) / "cron" / "jobs.json").rea
 interval = next(job for job in stored["jobs"] if job["id"] == "interval-missed")
 assert due == fixture["due"], (due, fixture["due"])
 assert interval["next_run_at"] == fixture["interval_next"]
+zero = next(job for job in stored["jobs"] if job["id"] == "zero-interval")
+assert zero["next_run_at"] == fixture["zero_interval_next"]
 '''
 
 def main():

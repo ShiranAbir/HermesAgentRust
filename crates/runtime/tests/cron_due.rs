@@ -29,7 +29,15 @@ fn persisted_fixture_agrees_with_pinned_due_scan() {
             },
         );
         match plan {
-            DuePlan::Due { .. } => due.push(job["id"].as_str().unwrap()),
+            DuePlan::Due { provisional_next } => {
+                if job["id"] == "zero-interval" {
+                    assert_eq!(
+                        provisional_next.unwrap().to_rfc3339(),
+                        fixture["zero_interval_next"].as_str().unwrap()
+                    );
+                }
+                due.push(job["id"].as_str().unwrap());
+            }
             DuePlan::Missed {
                 provisional_next: Some(next),
             } => assert_eq!(

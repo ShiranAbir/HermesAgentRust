@@ -101,7 +101,7 @@ pub fn plan_due(now: DateTime<FixedOffset>, input: DueInput) -> DuePlan {
     if !input.eligible {
         return DuePlan::Ineligible;
     }
-    if matches!(input.schedule, Schedule::Interval { minutes } if minutes <= 0) {
+    if matches!(input.schedule, Schedule::Interval { minutes } if minutes < 0) {
         return DuePlan::NeedsRecovery;
     }
     if input.next_run > now {
@@ -134,7 +134,7 @@ pub fn plan_due(now: DateTime<FixedOffset>, input: DueInput) -> DuePlan {
             let Some(next) = next_interval(now, None, minutes) else {
                 return DuePlan::NeedsRecovery;
             };
-            if input.catch_up {
+            if input.catch_up || next <= now {
                 DuePlan::Due {
                     provisional_next: Some(next),
                 }
@@ -271,7 +271,7 @@ mod tests {
                 provisional_next: None
             }
         );
-        input.schedule = Schedule::Interval { minutes: 0 };
+        input.schedule = Schedule::Interval { minutes: -1 };
         assert_eq!(plan_due(now, input), DuePlan::NeedsRecovery);
     }
 
