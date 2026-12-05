@@ -50,7 +50,10 @@ fn show_reports_supported_profile_fields_without_reading_secrets() {
     );
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains("Profile: coder"));
-    assert!(stdout.contains(&format!("Path:    {}", profile.display())));
+    assert!(stdout.contains(&format!(
+        "Path:    {}",
+        profile.canonicalize().unwrap().display()
+    )));
     assert!(stdout.contains("Model:   safe-model"));
     assert!(stdout.contains(".env:    exists"));
     assert!(stdout.contains("SOUL.md: exists"));
@@ -75,7 +78,10 @@ fn show_reports_supported_profile_fields_without_reading_secrets() {
     assert!(normalized_output.status.success());
     let normalized_stdout = String::from_utf8(normalized_output.stdout).unwrap();
     assert!(normalized_stdout.contains("Profile: k"));
-    assert!(normalized_stdout.contains(&format!("Path:    {}", normalized_profile.display())));
+    assert!(normalized_stdout.contains(&format!(
+        "Path:    {}",
+        normalized_profile.canonicalize().unwrap().display()
+    )));
 }
 
 #[cfg(unix)]
