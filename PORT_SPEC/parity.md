@@ -1051,9 +1051,45 @@ successful terminal response. Failed streams emit no usage event.
 The adapters compare counter normalization with the pinned Python
 `agent.usage_pricing.normalize_usage`, including integer strings, fractional
 counters, missing or invalid counters, and cached input. Rust caps counters
-at `u64::MAX`. Cache tiers, provider-specific billing adjustments, pricing,
-and persistent accounting remain open. The script exercises buffered and
-streamed replies.
+at `u64::MAX`. The script exercises buffered and streamed replies.
+
+### Durable usage accounting and pricing
+
+After each completed model call the runtime adds the call's counters to the
+session row in the profile's `sessions.sqlite3` (`session_metadata`, the table
+that also holds imported lineage): input, output, cache-read, cache-write and
+reasoning tokens, `estimated_cost_usd`, `api_call_count`, and the route columns
+`model`, `billing_provider`, `billing_base_url`, `billing_mode`, `cost_status`,
+`cost_source` and `pricing_version`. The statement follows upstream's
+incremental `update_token_counts`: counters and estimated cost add to the stored
+totals (NULL counts as zero, so imported sessions keep counting), status, source
+and version overwrite when given, route columns fill only while empty, and the
+first accounted call of a session with no recorded API calls replaces the
+requested route. Resuming a session keeps adding to the same row. A call that
+reports no usage records nothing, and a failed accounting write never fails the
+turn (upstream queues and swallows these too). Usage events add
+`reasoning_tokens` (read from `output_tokens_details`, `completion_tokens_details`
+or `thinking_tokens`; part of output, never priced twice) and
+`cache_write_1h_tokens` (Anthropic `cache_creation.ephemeral_1h_input_tokens`)
+only when non-zero.
+
+Pricing ports `estimate_usage_cost` over a bundled subset of the official-docs
+snapshot: Anthropic, OpenAI (GPT-5.6 and the older table), DeepSeek and Google
+Gemini rows with exact integer-thousandth arithmetic, Anthropic dotted and
+`anthropic/` model normalization, whole-request context tiers for Gemini Pro,
+1-hour cache writes at 2x input, a missing rate with tokens as `unknown`, and
+`openai-codex` as `included`. The Rust CLI has no provider setting, so the
+provider is inferred from the endpoint host (or an `anthropic/`, `openai/`,
+`google/` model prefix); a look-alike host prices as `unknown`. Unit tests cover
+rates, tiers, normalization and host inference, and
+`crates/sqlite/tests/usage_accounting.rs` covers accumulation across tool-loop
+calls, turns and resume, unpriced routes, and imported rows. Open: GPT-6
+tiers and Ultrafast/priority/fast service tiers, Bedrock, Fireworks and
+MiniMax rows, OpenRouter/Nous/models.dev/endpoint catalogs, the 30m/12h
+OpenAI cache write tiers, the `session_model_usage` per-model breakdown, absolute
+(gateway) updates and gateway durable accounting, auxiliary-call (compaction
+summary) usage, actual cost, and any CLI display of cost; there is no
+differential script against `update_token_counts` yet.
 
 ```sh
 /path/to/hermes-upstream/.venv/bin/python tests/provider_usage_differential.py \

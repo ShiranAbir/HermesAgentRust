@@ -826,6 +826,12 @@ fn merge_usage(current: TokenUsage, next: TokenUsage) -> TokenUsage {
         cache_write_tokens: current
             .cache_write_tokens
             .saturating_add(next.cache_write_tokens),
+        reasoning_tokens: current
+            .reasoning_tokens
+            .saturating_add(next.reasoning_tokens),
+        cache_write_1h_tokens: current
+            .cache_write_1h_tokens
+            .saturating_add(next.cache_write_1h_tokens),
     }
 }
 
