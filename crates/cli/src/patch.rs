@@ -1,3 +1,5 @@
+use std::error::Error;
+use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -102,30 +104,26 @@ fn apply(
         ensure_file_size(added)?;
         content.replacen(edit.old, edit.new, count)
     } else {
-        let spans = line_trimmed_matches(content, edit.old)?;
-        if !spans.is_empty() {
-            if spans_overlap(&spans) {
-                return Err(io::Error::other(
-                    "line_trimmed matches overlap; provide more context to identify a safe edit",
-                ));
-            }
-            if spans.len() > 1 && !edit.all {
-                return Err(ambiguous_match_error());
-            }
-            build_line_trimmed_result(content, edit.old, edit.new, &spans)?
-        } else {
-            if let Some(changed) =
-                build_whitespace_normalized_result(content, edit.old, edit.new, edit.all)?
-            {
-                changed
-            } else if let Some(changed) =
-                build_escape_normalized_result(content, edit.old, edit.new, edit.all)?
-            {
-                changed
-            } else {
+        match fuzzy_replacement(content, &edit) {
+            Ok(Some(changed)) => changed,
+            Ok(None) => {
+                if let Some(result) = already_applied_result(content, &edit) {
+                    return Ok(result);
+                }
                 return Err(io::Error::other(
                     "Could not find a match for old_string in the file",
                 ));
+            }
+            Err(error) => {
+                // Upstream's already-applied check follows fuzzy failures, including
+                // ambiguity and escape-drift errors. Keep the native size refusal
+                // authoritative because it follows a successful match plan.
+                if !is_file_size_error(&error)
+                    && let Some(result) = already_applied_result(content, &edit)
+                {
+                    return Ok(result);
+                }
+                return Err(error);
             }
         }
     };
@@ -148,6 +146,44 @@ fn apply(
         "diff": diff(content, &changed, &path),
         "files_modified": [path],
         "resolved_path": path,
+    }))
+}
+
+fn fuzzy_replacement(content: &str, edit: &Replacement<'_>) -> io::Result<Option<String>> {
+    let spans = line_trimmed_matches(content, edit.old)?;
+    if !spans.is_empty() {
+        if spans_overlap(&spans) {
+            return Err(io::Error::other(
+                "line_trimmed matches overlap; provide more context to identify a safe edit",
+            ));
+        }
+        if spans.len() > 1 && !edit.all {
+            return Err(ambiguous_match_error());
+        }
+        return build_line_trimmed_result(content, edit.old, edit.new, &spans).map(Some);
+    }
+    if let Some(changed) =
+        build_whitespace_normalized_result(content, edit.old, edit.new, edit.all)?
+    {
+        return Ok(Some(changed));
+    }
+    build_escape_normalized_result(content, edit.old, edit.new, edit.all)
+}
+
+fn already_applied_result(content: &str, edit: &Replacement<'_>) -> Option<Value> {
+    let target_is_substantial = edit.new.trim().chars().count() >= 8;
+    let target_is_present = content.contains(edit.new);
+    let old_is_absent = !content.contains(edit.old);
+    if !target_is_substantial || !target_is_present || !(edit.old == edit.new || old_is_absent) {
+        return None;
+    }
+    Some(json!({
+        "success": true,
+        "no_change": true,
+        "note": format!(
+            "File already contains the target text — the edit appears to be already applied to {}. No write performed; do not re-send this patch.",
+            edit.path.display(),
+        ),
     }))
 }
 
@@ -512,8 +548,25 @@ fn ambiguous_match_error() -> io::Error {
     )
 }
 
+#[derive(Debug)]
+struct FileSizeLimitError;
+
+impl fmt::Display for FileSizeLimitError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("patch would exceed the workspace file size limit")
+    }
+}
+
+impl Error for FileSizeLimitError {}
+
 fn file_size_error() -> io::Error {
-    io::Error::other("patch would exceed the workspace file size limit")
+    io::Error::other(FileSizeLimitError)
+}
+
+fn is_file_size_error(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|source| source.downcast_ref::<FileSizeLimitError>().is_some())
 }
 
 fn ensure_file_size(size: usize) -> io::Result<()> {
@@ -696,10 +749,12 @@ fn redact(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+
     use super::{
         build_escape_normalized_result, build_line_trimmed_result,
-        build_whitespace_normalized_result, line_trimmed_matches, maybe_unescape_new_string,
-        spans_overlap,
+        build_whitespace_normalized_result, file_size_error, is_file_size_error,
+        line_trimmed_matches, maybe_unescape_new_string, spans_overlap,
     };
     use crate::read_file::MAX_FILE_BYTES;
 
@@ -831,5 +886,12 @@ mod tests {
         assert_eq!(spans.len(), 2);
         let error = build_line_trimmed_result(&content, "x ", "x\nx", &spans).unwrap_err();
         assert!(error.to_string().contains("file size limit"));
+        assert!(is_file_size_error(&error));
+    }
+
+    #[test]
+    fn size_guard_uses_a_typed_error_detail() {
+        assert!(is_file_size_error(&file_size_error()));
+        assert!(!is_file_size_error(&io::Error::other("file size limit")));
     }
 }

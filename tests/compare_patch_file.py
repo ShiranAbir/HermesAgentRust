@@ -44,6 +44,8 @@ def compare(upstream, binary, root):
         "newline-drift.txt": b"first\nsecond\n",
         "tab-escape.txt": b"call(\t1)",
         "cr-escape.txt": b"value:\r1",
+        "already-applied.txt": b"prefix target value is here suffix\n",
+        "already-ambiguous.txt": b"  foo\n\tfoo\nalready applied target text\n",
     }
     for directory in (workspace, reference):
         directory.mkdir()
@@ -115,6 +117,18 @@ def compare(upstream, binary, root):
             "old_string": "value:\\r1",
             "new_string": "value:\\r2",
         }),
+        ("patch", {
+            "path": "already-applied.txt",
+            "old_string": "missing target anchor",
+            "new_string": "target value is here",
+        }),
+        ("write_file", {"path": "already-applied.txt", "content": "must stay blocked"}),
+        ("patch", {
+            "path": "already-ambiguous.txt",
+            "old_string": "foo ",
+            "new_string": "already applied target text",
+        }),
+        ("write_file", {"path": "already-ambiguous.txt", "content": "must stay blocked"}),
     ]
     actual = run_rust(binary, root, workspace, [
         {"id": str(index), "name": name, "arguments": arguments}
@@ -143,6 +157,14 @@ def compare(upstream, binary, root):
     check_equal("newline escape drift reason", actual[17].get("error"), expected[17].get("error"))
     check_equal("newline escape drift retained source bytes",
                 (workspace / "newline-drift.txt").read_bytes(), original["newline-drift.txt"])
+    check_equal("already-applied no-op succeeds", actual[20].get("success"), True)
+    check_equal("already-applied no-op is marked", actual[20].get("no_change"), True)
+    check_equal("already-applied no-op reports no modified files",
+                actual[20].get("files_modified"), None)
+    check_equal("no-op did not grant overwrite authority", actual[21].get("stale_write_blocked"), True)
+    check_equal("ambiguous edit with applied target is a no-op", actual[22].get("no_change"), True)
+    check_equal("ambiguous applied target reports success", actual[22].get("success"), True)
+    check_equal("ambiguous no-op did not grant overwrite authority", actual[23].get("stale_write_blocked"), True)
     for index in (1, 4, 9, 10, 13, 14, 15, 16):
         check_equal(f"edit {index} diff", actual[index]["diff"].replace(str(workspace), "WORKSPACE"),
                     expected[index]["diff"].replace(str(reference), "WORKSPACE"))
@@ -169,7 +191,7 @@ def main():
     check_equal("upstream HEAD", run("git", "-C", upstream, "rev-parse", "HEAD"), UPSTREAM)
     with TemporaryDirectory(prefix="hermes-patch-file-parity-") as directory:
         compare(upstream, binary, Path(directory).resolve())
-    print("Nineteen literal, line-trimmed, whitespace-normalized, escape-normalized, and baseline cases match pinned Python; newline escape drift is refused and tab/CR replacements are preserved.")
+    print("Twenty-three patch, no-op, and write-baseline cases match pinned Python; no-op patches do not grant overwrite authority.")
 
 
 if __name__ == "__main__":

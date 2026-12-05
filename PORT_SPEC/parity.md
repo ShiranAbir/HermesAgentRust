@@ -714,3 +714,10 @@ ewline-break drift and only normalizes replacement tab or carriage return
 escapes when the anchor and matched text support it. The pinned comparison
 checks unchanged bytes after refusal and accepted tab and carriage-return
 edits. Quote and backslash drift guards and pre-match autocorrection remain open.
+
+## Already-applied patch recovery
+
+After a fuzzy-match failure, the patch tool reports a no-op if the file already
+contains the exact replacement text of sufficient length and the old text is
+absent. The pinned comparison covers ambiguity and misses, unchanged file
+bytes, and continued refusal of a blind overwrite. Size errors remain errors.
