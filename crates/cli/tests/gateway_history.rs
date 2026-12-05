@@ -266,11 +266,15 @@ async fn fresh_streamed_requests_keep_user_on_failure_and_store_user_reply_on_su
         );
         let rows = history(state.path());
         let mine: Vec<_> = rows.iter().filter(|(id, _)| *id == session).collect();
-        assert_eq!(mine.len(), 2, "{} {rows:?}", case.mode);
+        // The retry derives the failed turn's session ID and appends to it, so the
+        // pinned chat route's user row is written again before the reply.
+        assert_eq!(session, rows[0].0, "{}", case.mode);
+        assert_eq!(mine.len(), 3, "{} {rows:?}", case.mode);
         assert_eq!(mine[0].1["role"], "user");
-        assert_eq!(mine[0].1["content"], "Hello");
-        assert_eq!(mine[1].1["role"], "assistant");
-        assert_eq!(mine[1].1["content"], "Answer");
+        assert_eq!(mine[1].1["role"], "user");
+        assert_eq!(mine[1].1["content"], "Hello");
+        assert_eq!(mine[2].1["role"], "assistant");
+        assert_eq!(mine[2].1["content"], "Answer");
         task.await.unwrap();
     }
 }
@@ -327,8 +331,10 @@ async fn fresh_buffered_request_keeps_user_on_provider_failure_then_stores_pair(
         .to_owned();
     let rows = history(state.path());
     let mine: Vec<_> = rows.iter().filter(|(id, _)| *id == session).collect();
-    assert_eq!(mine.len(), 2, "{rows:?}");
-    assert_eq!(mine[1].1["role"], "assistant");
-    assert_eq!(mine[1].1["content"], "Answer");
+    assert_eq!(mine.len(), 3, "{rows:?}");
+    assert_eq!(session, rows[0].0);
+    assert_eq!(mine[1].1["role"], "user");
+    assert_eq!(mine[2].1["role"], "assistant");
+    assert_eq!(mine[2].1["content"], "Answer");
     task.await.unwrap();
 }

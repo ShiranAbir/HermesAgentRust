@@ -135,7 +135,7 @@ def select_route(self, body, **kwargs):
 
 async def run_agent(self, **kwargs):
     calls.append({name: kwargs.get(name) for name in
-                  ("user_message", "conversation_history", "ephemeral_system_prompt")})
+                  ("user_message", "conversation_history", "ephemeral_system_prompt", "session_id")})
     return ({"final_response": "ok", "completed": True, "session_id": kwargs["session_id"]},
             {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2})
 
@@ -623,7 +623,7 @@ def rust_multi_message(binary, root, provider, cases):
         for name, body, headers in cases:
             session = seed[2] if headers else None
             before = len(MultiProviderHandler.requests)
-            status, payload, _ = post_raw(base, body, session)
+            status, payload, derived = post_raw(base, body, session)
             sent = None
             if status == 200:
                 messages = MultiProviderHandler.requests[before]["body"]["messages"]
@@ -634,6 +634,8 @@ def rust_multi_message(binary, root, provider, cases):
                 rest = messages[1:] if prompt is not None else messages
                 sent = {"user_message": rest[-1]["content"], "conversation_history": rest[:-1],
                         "ephemeral_system_prompt": extra}
+            if sent is not None:
+                sent["session_id"] = derived
             results.append([name, status, payload if status != 200 else None, sent])
         process.send_signal(signal.SIGINT)
         if process.wait(timeout=5) != 0:
@@ -647,6 +649,7 @@ def rust_multi_message(binary, root, provider, cases):
 
 def compare_multi_message(upstream, binary, root):
     cases = multi_cases()
+    header_cases = {name for name, _, headers in cases if headers}
     stored = [{"role": "user", "content": PROMPT}, {"role": "assistant", "content": ANSWER}]
     expected = json.loads(subprocess.check_output(
         [sys.executable, "-c", MULTI_REFERENCE, json.dumps([KEY, stored, cases])],
@@ -669,12 +672,17 @@ def compare_multi_message(upstream, binary, root):
             check_equal(f"multi-message {name}: error body", got[2], error)
             continue
         (call,) = calls
+        derived = got[3].pop("session_id")
         check_equal(f"multi-message {name}: agent inputs", got[3], {
             "user_message": call["user_message"],
             "conversation_history": call["conversation_history"],
             # The agent strips the layered prompt (agent/turn_context.py), trimming the tail.
             "ephemeral_system_prompt": (call["ephemeral_system_prompt"] or "").strip() or None,
         })
+        # A header-less request derives `api-<sha256[:16]>` of the system prompt, a newline
+        # and the first user message, and the response header reports it.
+        if name not in header_cases:
+            check_equal(f"multi-message {name}: derived session ID", derived, call["session_id"])
     # Upstream flushes only rows outside conversation_history, so client supplied history is sent
     # to the model but never stored; Rust stores just the current user and assistant messages.
     with sqlite3.connect(state / "profiles" / PROFILE / "sessions.sqlite3") as connection:
@@ -685,6 +693,57 @@ def compare_multi_message(upstream, binary, root):
     check_equal("client history is never stored",
                 stored_text & {"client copy", "client reply", "earlier", "first"}, set())
     check_equal("current user messages are stored", {"second", "third", "tail"} <= stored_text, True)
+
+
+DERIVE_REFERENCE = r"""
+import json
+import sys
+from gateway.platforms.api_server import _derive_chat_session_id
+print(json.dumps([_derive_chat_session_id(system, user) for system, user in json.loads(sys.argv[1])]))
+"""
+
+DERIVE_CASES = [
+    [None, "Hello"], ["Rule A", "Hello"], ["Rule A\nRule B", "x"], ["", "Hello"],
+    [None, "h\u00e9llo \U0001f600"], ["a\nb", "c"], [None, "with\nnewline"],
+]
+
+
+def compare_derived_ids(upstream, binary, root):
+    """Drive the Rust gateway with each system prompt and opening message."""
+    expected = json.loads(subprocess.check_output(
+        [sys.executable, "-c", DERIVE_REFERENCE, json.dumps(DERIVE_CASES)],
+        cwd=upstream, env=reference_env(root), text=True, timeout=60,
+    ))
+    provider = ThreadingHTTPServer(("127.0.0.1", 0), MultiProviderHandler)
+    thread = Thread(target=provider.serve_forever, daemon=True)
+    thread.start()
+    state = root / "rust-derive"
+    profile = state / "profiles" / PROFILE
+    profile.mkdir(parents=True)
+    (profile / "config.yaml").write_text(
+        f"model:\n  default: {MODEL}\n  base_url: http://127.0.0.1:{provider.server_port}/v1/\n",
+        encoding="utf-8",
+    )
+    env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT") if key in os.environ}
+    env.update(API_SERVER_HOST="127.0.0.1", API_SERVER_PORT="0", API_SERVER_KEY=KEY,
+               HERMES_CHAT_COMPLETIONS_API_KEY="synthetic-provider-key")
+    process = subprocess.Popen(
+        [str(binary), "--state-dir", str(state), "--profile", PROFILE, "gateway"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+    )
+    try:
+        base = process.stdout.readline().strip().removeprefix("Gateway API listening at ")
+        for (system, user), want in zip(DERIVE_CASES, expected):
+            messages = ([{"role": "system", "content": system}] if system is not None else [])
+            messages.append({"role": "user", "content": user})
+            _, _, got = post_raw(base, {"messages": messages})
+            check_equal(f"derived session ID for {[system, user]!r}", got, want)
+    finally:
+        process.kill()
+        process.wait()
+        provider.shutdown()
+        provider.server_close()
+        thread.join(timeout=2)
 
 
 def main():
@@ -702,6 +761,9 @@ def main():
         multi_root = Path(directory) / "multi"
         multi_root.mkdir()
         compare_multi_message(upstream, binary, multi_root)
+        derive_root = Path(directory) / "derive"
+        derive_root.mkdir()
+        compare_derived_ids(upstream, binary, derive_root)
     print("Buffered and native provider SSE agree with the pinned Python chat writer.")
 
 

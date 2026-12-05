@@ -28,6 +28,7 @@ use hermes_runtime::{
 use hermes_sqlite::{SessionNotFound, SqliteSession};
 use messages::{ChatRequestError, ChatTurn, coerce_request_bool, parse_chat_messages};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::convert::Infallible;
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
@@ -54,6 +55,32 @@ impl fmt::Display for RequestedSessionNotFound {
 }
 
 impl std::error::Error for RequestedSessionNotFound {}
+
+/// Which session a chat request addresses.
+enum RequestedSession {
+    /// `X-Hermes-Session-Id`: the stored session must exist and supplies history.
+    Explicit(hermes_contracts::SessionId),
+    /// Derived from the conversation fingerprint when the header is absent.
+    Implicit(hermes_contracts::SessionId),
+}
+
+/// Mirror upstream `_derive_chat_session_id`: `api-` plus the first 16 hex digits of
+/// SHA-256 over the system prompt, a newline and the first user message.
+fn derive_chat_session_id(
+    system_prompt: Option<&str>,
+    first_user: &str,
+) -> hermes_contracts::SessionId {
+    let seed = format!("{}\n{first_user}", system_prompt.unwrap_or(""));
+    let digest = Sha256::digest(seed.as_bytes());
+    let hex: String = digest
+        .iter()
+        .take(8)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("api-{hex}")
+        .parse()
+        .expect("derived session IDs are valid")
+}
 
 #[derive(Clone)]
 struct GatewayState {
@@ -164,7 +191,11 @@ async fn chat_completions(
     };
     let streaming = coerce_request_bool(body.get("stream"));
     let session_id = match session_id_header(&headers) {
-        Ok(session_id) => session_id,
+        Ok(Some(session_id)) => RequestedSession::Explicit(session_id),
+        Ok(None) => RequestedSession::Implicit(derive_chat_session_id(
+            turn.system_prompt.as_deref(),
+            &turn.first_user,
+        )),
         Err(message) => {
             return api_error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
         }
@@ -252,6 +283,8 @@ fn session_id_header(
 struct ClientHistory {
     inner: SqliteSession,
     prefix: Vec<Message>,
+    /// Stored rows from before this request that the model must not see.
+    stored_rows: usize,
 }
 
 #[async_trait]
@@ -262,7 +295,7 @@ impl Session for ClientHistory {
 
     async fn load(&self) -> Result<Vec<Message>, AdapterError> {
         let mut messages = self.prefix.clone();
-        messages.extend(self.inner.load().await?);
+        messages.extend(self.inner.load().await?.into_iter().skip(self.stored_rows));
         Ok(messages)
     }
 
@@ -296,7 +329,7 @@ struct PreparedGatewayTurn {
 
 async fn prepare_gateway_turn(
     profile_root: &Path,
-    requested_session: Option<hermes_contracts::SessionId>,
+    requested_session: RequestedSession,
     streaming: bool,
     turn: &ChatTurn,
 ) -> Result<PreparedGatewayTurn> {
@@ -315,15 +348,43 @@ async fn prepare_gateway_turn(
     let tools = Tools::new(false, &[], None, profile_root);
     let definitions = tools.definitions()?;
     let mode = ApiMode::resolve(None, config.api_mode.as_deref(), &base_url)?;
-    let is_resume = requested_session.is_some();
-    let id = requested_session.unwrap_or_else(hermes_contracts::SessionId::new_interactive);
-    let session = match SqliteSession::open(profile_root.to_path_buf(), id, is_resume).await {
-        Ok(session) => session,
-        Err(error) if is_resume && error.as_ref().downcast_ref::<SessionNotFound>().is_some() => {
-            return Err(anyhow::Error::new(RequestedSessionNotFound));
+    let (session, is_resume, stored_rows) = match requested_session {
+        RequestedSession::Explicit(id) => {
+            match SqliteSession::open(profile_root.to_path_buf(), id, true).await {
+                Ok(session) => (session, true, 0),
+                Err(error) if error.as_ref().downcast_ref::<SessionNotFound>().is_some() => {
+                    return Err(anyhow::Error::new(RequestedSessionNotFound));
+                }
+                Err(error) => {
+                    return Err(anyhow::Error::from_boxed(error).context("open gateway session"));
+                }
+            }
         }
-        Err(error) => {
-            return Err(anyhow::Error::from_boxed(error).context("open gateway session"));
+        RequestedSession::Implicit(id) => {
+            // A derived ID resumes its stored session. Upstream feeds the model client
+            // history only, so rows already stored are skipped when loading.
+            match SqliteSession::open(profile_root.to_path_buf(), id.clone(), true).await {
+                Ok(session) => {
+                    let stored = session
+                        .load()
+                        .await
+                        .map_err(anyhow::Error::from_boxed)
+                        .context("read gateway session")?
+                        .len();
+                    (session, false, stored)
+                }
+                Err(error) if error.as_ref().downcast_ref::<SessionNotFound>().is_some() => {
+                    let session = SqliteSession::open(profile_root.to_path_buf(), id, false)
+                        .await
+                        .map_err(|error| {
+                            anyhow::Error::from_boxed(error).context("open gateway session")
+                        })?;
+                    (session, false, 0)
+                }
+                Err(error) => {
+                    return Err(anyhow::Error::from_boxed(error).context("open gateway session"));
+                }
+            }
         }
     };
     let model = match mode {
@@ -360,6 +421,7 @@ async fn prepare_gateway_turn(
         session: ClientHistory {
             inner: session,
             prefix,
+            stored_rows,
         },
         model,
         tools,
@@ -381,7 +443,7 @@ fn layer_system_prompt(persona: Option<String>, ephemeral: Option<&str>) -> Opti
 async fn run_gateway_turn(
     profile_root: &Path,
     turn: &ChatTurn,
-    requested_session: Option<hermes_contracts::SessionId>,
+    requested_session: RequestedSession,
 ) -> Result<(String, String, TokenUsage)> {
     let mut prepared = prepare_gateway_turn(profile_root, requested_session, false, turn).await?;
     let (sender, mut receiver) = mpsc::channel(16);
@@ -743,6 +805,18 @@ mod tests {
                 let _ = sender.send(());
             }
         }
+    }
+
+    #[test]
+    fn derived_session_id_hashes_system_newline_first_user() {
+        assert_eq!(
+            super::derive_chat_session_id(None, "Hello").as_str(),
+            "api-7c129c8425088ece"
+        );
+        assert_eq!(
+            super::derive_chat_session_id(Some("Rule A"), "Hello").as_str(),
+            "api-c1e45868761d500e"
+        );
     }
 
     #[test]

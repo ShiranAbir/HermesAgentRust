@@ -696,8 +696,8 @@ limit is 10 MB. `stream` uses the pinned `_coerce_request_bool` rules.
 
 With `X-Hermes-Session-Id` the stored session supplies history and the body's
 history is discarded, as upstream replaces it from the store. Without the
-header the gateway starts a new session and sends the client history to the
-model for that turn. Only the current user message and the assistant reply are
+header the gateway derives an implicit session ID (see "Gateway implicit
+session IDs") and sends the client history to the model for that turn. Only the current user message and the assistant reply are
 stored: the pinned agent flush stamps `conversation_history` rows as already
 durable and never writes them. `_build_response_conversation_history` governs
 the Responses store, which is a separate route and is not ported here.
@@ -714,9 +714,40 @@ object body or message entry returns 400 here while the pinned handler fails
 with an unhandled 500. Python `str` of an object or float uses sorted keys and
 Rust number formatting, so nested objects with unsorted keys and exponent
 floats can differ. Oversized bodies are not compared against the pinned 413
-shape. Tool calls and tool role messages, implicit fingerprinted session IDs,
-idempotency keys, `X-Hermes-Session-Key`, per-request model routing and the
+shape. Tool calls and tool role messages, idempotency keys, `X-Hermes-Session-Key`, per-request model routing and the
 `hermes_notification_category` field remain open.
+
+## Gateway implicit session IDs
+
+Without `X-Hermes-Session-Id`, `_handle_chat_completions` calls
+`_derive_chat_session_id` (`gateway/platforms/api_server.py`): the ID is
+`api-` plus the first 16 hex digits of SHA-256 over the UTF-8 text
+`<system prompt or empty>\n<first user message>`. The system prompt is the
+newline-joined `system` messages and the first user message is the first
+`user` entry of the conversation (empty when only assistant messages exist),
+both after content normalization. The profile persona is not part of the seed.
+The `/p/<profile>/` namespace prefix does not exist in Rust. The ID is returned
+in `X-Hermes-Session-Id` for buffered and streamed responses.
+
+An existing derived session is resumed and a missing one is created. The
+history sent to the model is the client's body history only, as upstream passes
+`conversation_history` from the body and loads the store only for an explicit
+header; rows already stored are not shown to the model. The turn appends its
+user and assistant rows to the session. A failed turn keeps its user row, and
+the retry with the same opening appends the user row again before the reply:
+the pinned chat route does not call `adopt_unanswered_turn`, which only the
+`/v1/runs` retry lane uses. An explicit header wins over the fingerprint and
+still needs a stored session (404 otherwise).
+
+`tests/compare_gateway_chat.py` checks derived IDs for eight system/first-user
+pairs (including newlines and non-ASCII text) and for every header-less
+multi-message case against the pinned Python. Native tests are in
+`crates/cli/tests/gateway_implicit.rs`.
+
+Open gaps: the session authority generation lookup (`_implicit_chat_session`
+for deleted sessions), `/p/<profile>/` seed namespacing, idempotency keys,
+`X-Hermes-Session-Key` and tool calls. `chatcmpl-` completion IDs still embed
+the session ID rather than a random token.
 
 ## Provider token usage
 
@@ -772,10 +803,9 @@ change was needed: the earlier implementation already matched. Native tests
 cover buffered and all three streamed modes, failure then success, and the
 pinned comparison checks persisted roles and content.
 
-Remaining difference: Python derives the session ID from the conversation
-fingerprint, so a retry resumes the same session; Rust generates a random ID
-per fresh request (implicit session IDs remain open), so a retry opens a new
-session and the failed one stays as an unanswered orphan.
+Fresh requests now derive their session ID as described under "Gateway
+implicit session IDs", so a retry resumes the failed turn's session instead of
+opening a new one.
 
 ## Imported session lineage
 
