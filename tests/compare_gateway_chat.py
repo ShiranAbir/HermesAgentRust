@@ -1,4 +1,4 @@
-"""Compare initial Rust chat completions and session headers with pinned Python."""
+"""Compare buffered and native provider SSE with the pinned Python chat writer."""
 
 import argparse
 import json
@@ -143,6 +143,52 @@ class ProviderHandler(BaseHTTPRequestHandler):
         pass
 
 
+class NativeProviderHandler(BaseHTTPRequestHandler):
+    requests = []
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        body = json.loads(self.rfile.read(length))
+        self.requests.append({"path": self.path, "body": body, "headers": {k.lower(): v for k, v in self.headers.items()}})
+        if self.path.endswith("/messages"):
+            frames = [
+                {"type": "message_start", "message": {"role": "assistant", "usage": {
+                    "input_tokens": 12, "cache_read_input_tokens": 3}}},
+                {"type": "content_block_start", "index": 0, "content_block": {
+                    "type": "text", "text": ""}},
+                {"type": "content_block_delta", "index": 0, "delta": {
+                    "type": "text_delta", "text": "Stream "}},
+                {"type": "content_block_delta", "index": 0, "delta": {
+                    "type": "text_delta", "text": "answer"}},
+                {"type": "content_block_stop", "index": 0},
+                {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {
+                    "output_tokens": 5}},
+                {"type": "message_stop"},
+            ]
+        elif self.path.endswith("/responses"):
+            frames = [
+                {"type": "response.output_text.delta", "delta": "Stream "},
+                {"type": "response.output_text.delta", "delta": "answer"},
+                {"type": "response.completed", "response": {"status": "completed",
+                    "output": [{"type": "message", "role": "assistant", "content": [
+                        {"type": "output_text", "text": "Stream answer"}]}],
+                    "usage": {"input_tokens": 15, "output_tokens": 5,
+                              "input_tokens_details": {"cached_tokens": 3}}}},
+            ]
+        else:
+            self.send_error(404)
+            return
+        payload = "".join(f"data: {json.dumps(frame)}\n\n" for frame in frames).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, *_args):
+        pass
+
+
 def request(base, token=None, *, session_id=None, prompt=PROMPT, model=MODEL, streaming=False):
     payload = json.dumps({"model": model, "stream": streaming,
                           "messages": [{"role": "user", "content": prompt}]}).encode()
@@ -228,6 +274,39 @@ def rust_gateway(binary, root, provider):
             process.wait()
 
 
+def rust_native_stream(binary, root, provider, mode, credential_name, credential):
+    state = root / f"rust-{mode}"
+    profile = state / "profiles" / PROFILE
+    profile.mkdir(parents=True)
+    (profile / "config.yaml").write_text(
+        f"model:\n  default: {MODEL}\n  api_mode: {mode}\n"
+        f"  base_url: http://127.0.0.1:{provider.server_port}/v1/\n",
+        encoding="utf-8",
+    )
+    env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT") if key in os.environ}
+    env.update(API_SERVER_HOST="127.0.0.1", API_SERVER_PORT="0", API_SERVER_KEY=KEY,
+               **{credential_name: credential})
+    process = subprocess.Popen(
+        [str(binary), "--state-dir", str(state), "--profile", PROFILE, "gateway"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+    )
+    try:
+        line = process.stdout.readline()
+        if not line:
+            raise AssertionError(f"Rust {mode} gateway failed to bind: {process.stderr.read()}")
+        base = line.strip().removeprefix("Gateway API listening at ")
+        denied = request(base, prompt=STREAM_PROMPT, model=STREAM_MODEL, streaming=True)
+        result = request(base, KEY, prompt=STREAM_PROMPT, model=STREAM_MODEL, streaming=True)
+        process.send_signal(signal.SIGINT)
+        if process.wait(timeout=5) != 0:
+            raise AssertionError(f"Rust {mode} gateway did not shut down cleanly")
+        return {"unauthorized": denied, "streamed": result}
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+
+
 def compare(upstream, binary, root):
     provider = ThreadingHTTPServer(("127.0.0.1", 0), ProviderHandler)
     thread = Thread(target=provider.serve_forever, daemon=True)
@@ -280,6 +359,38 @@ def compare(upstream, binary, root):
         provider.server_close()
         thread.join(timeout=2)
 
+    native_provider = ThreadingHTTPServer(("127.0.0.1", 0), NativeProviderHandler)
+    native_thread = Thread(target=native_provider.serve_forever, daemon=True)
+    native_thread.start()
+    try:
+        expected = expected["streamed"]
+        for mode, credential_name, credential, path, auth_header in [
+            ("anthropic_messages", "HERMES_ANTHROPIC_MESSAGES_API_KEY", "synthetic-anthropic-key",
+             "/v1/messages", "x-api-key"),
+            ("codex_responses", "HERMES_RESPONSES_API_KEY", "synthetic-responses-key",
+             "/v1/responses", "authorization"),
+        ]:
+            NativeProviderHandler.requests.clear()
+            actual = rust_native_stream(binary, root, native_provider, mode, credential_name, credential)
+            check_equal(f"{mode} stream still requires gateway authentication",
+                        actual["unauthorized"][0], 401)
+            check_equal(f"{mode} provider stream matches pinned chat writer",
+                        normalize_stream(actual["streamed"]), normalize_stream(expected))
+            check_equal(f"{mode} stream returns its durable session ID",
+                        bool(actual["streamed"][2]), True)
+            call = NativeProviderHandler.requests[0]
+            check_equal(f"{mode} provider endpoint and credential",
+                        (call["path"], call["headers"].get(auth_header)),
+                        (path, credential if auth_header == "x-api-key" else f"Bearer {credential}"))
+            check_equal(f"{mode} provider request is streaming and tool free",
+                        (call["body"].get("stream"), "tools" not in call["body"]), (True, True))
+            check_equal(f"{mode} unauthenticated request never reaches provider",
+                        len(NativeProviderHandler.requests), 1)
+    finally:
+        native_provider.shutdown()
+        native_provider.server_close()
+        native_thread.join(timeout=2)
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -293,7 +404,7 @@ def main():
     ).strip(), UPSTREAM)
     with TemporaryDirectory(prefix="hermes-gateway-chat-") as directory:
         compare(upstream, binary, Path(directory))
-    print("Authenticated buffered and streamed chat completions agree with the pinned Python handler.")
+    print("Buffered and native provider SSE agree with the pinned Python chat writer.")
 
 
 if __name__ == "__main__":

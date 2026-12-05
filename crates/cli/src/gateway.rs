@@ -47,18 +47,6 @@ impl fmt::Display for RequestedSessionNotFound {
 
 impl std::error::Error for RequestedSessionNotFound {}
 
-#[derive(Debug)]
-struct UnsupportedStreamingProvider;
-
-impl fmt::Display for UnsupportedStreamingProvider {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .write_str("streaming is supported only for the configured Chat Completions API mode")
-    }
-}
-
-impl std::error::Error for UnsupportedStreamingProvider {}
-
 #[derive(Clone)]
 struct GatewayState {
     api_key: Arc<str>,
@@ -246,12 +234,6 @@ fn gateway_turn_error(error: anyhow::Error) -> Response {
             "Session was not found",
             "invalid_request_error",
         )
-    } else if error.is::<UnsupportedStreamingProvider>() {
-        api_error(
-            StatusCode::BAD_REQUEST,
-            "Streaming is supported only for the configured Chat Completions API mode",
-            "invalid_request_error",
-        )
     } else {
         api_error(
             StatusCode::BAD_GATEWAY,
@@ -315,9 +297,6 @@ async fn prepare_gateway_turn(
     let tools = Tools::new(false, &[], None, profile_root);
     let definitions = tools.definitions()?;
     let mode = ApiMode::resolve(None, config.api_mode.as_deref(), &base_url)?;
-    if streaming && !matches!(mode, ApiMode::ChatCompletions) {
-        return Err(anyhow::Error::new(UnsupportedStreamingProvider));
-    }
     let is_resume = requested_session.is_some();
     let id = requested_session.unwrap_or_else(hermes_contracts::SessionId::new_interactive);
     let session = match SqliteSession::open(profile_root.to_path_buf(), id, is_resume).await {
@@ -336,12 +315,18 @@ async fn prepare_gateway_turn(
             streaming,
             definitions,
         )?),
-        ApiMode::AnthropicMessages => {
-            ChatModel::Messages(Messages::new(&base_url, model_name, false, definitions)?)
-        }
-        ApiMode::CodexResponses => {
-            ChatModel::Responses(Responses::new(&base_url, model_name, false, definitions)?)
-        }
+        ApiMode::AnthropicMessages => ChatModel::Messages(Messages::new(
+            &base_url,
+            model_name,
+            streaming,
+            definitions,
+        )?),
+        ApiMode::CodexResponses => ChatModel::Responses(Responses::new(
+            &base_url,
+            model_name,
+            streaming,
+            definitions,
+        )?),
     };
     Ok(PreparedGatewayTurn {
         session_id: session.id().to_string(),

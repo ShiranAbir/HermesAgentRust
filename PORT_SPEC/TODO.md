@@ -124,7 +124,8 @@ Track the port against Nous Research Hermes Agent at
   - [x] Continue stored conversations through the authenticated session ID header.
   - [x] Stream authenticated gateway text replies from Chat Completions providers.
   - [x] Report prompt, completion, and total usage in gateway chat responses.
-  - [ ] Port remaining streaming modes, tool calls, multi-message requests, and implicit
+  - [x] Stream authenticated gateway text replies from Anthropic Messages and Responses providers.
+  - [ ] Port tool calls, multi-message requests, and implicit
     session IDs.
 - [ ] **Plugins, skills, and integrations.** Port bundled tools and plugins,
   media, execution backends, MCP, skills, and discovery catalogs. Verify
