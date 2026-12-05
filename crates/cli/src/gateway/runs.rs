@@ -1,0 +1,911 @@
+//! `/v1/runs` lifecycle: create, status, events and stop.
+//!
+//! Mirrors the pinned `gateway/platforms/api_server_runs.py`: `POST /v1/runs` admits a
+//! turn and answers 202 at once, `GET /v1/runs/{id}` polls a `hermes.run` record, and
+//! `GET /v1/runs/{id}/events` replays and follows a sequenced SSE stream. Approvals
+//! reuse the transport in `approval.rs`. Runs live in memory for this process only;
+//! the durable store, steer, clarify and `resolve-unknown` are not ported.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::convert::Infallible;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use axum::Json;
+use axum::body::Bytes;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use futures_util::stream;
+use hermes_contracts::{Message, TokenUsage, TurnEvent};
+use hermes_runtime::{TurnError, TurnInput, TurnLimits, run_turn};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use tokio::sync::{mpsc, watch};
+use tokio_util::sync::CancellationToken;
+
+use super::approval::{RunGuard, openai_error};
+use super::messages::ChatTurn;
+use super::{
+    GatewayState, RequestedSession, StreamSetup, TURN_TIMEOUT, auth_error, authorized,
+    echo_session_key, merge_usage, prepare_gateway_turn, session_key_header, tool_progress,
+    validate_session_id,
+};
+
+/// Upstream `_RunStream.BACKLOG_LIMIT`.
+const BACKLOG_LIMIT: usize = 1000;
+/// Finished runs kept for polling before the oldest are forgotten.
+const RETAINED_RUNS: usize = 256;
+/// Upstream `CHAT_COMPLETIONS_SSE_KEEPALIVE_SECONDS`.
+const KEEPALIVE: Duration = Duration::from_secs(30);
+/// How long an `Idempotency-Key` keeps naming its run.
+const IDEMPOTENCY_TTL: Duration = Duration::from_secs(3600);
+const TERMINAL: [&str; 4] = ["completed", "failed", "cancelled", "interrupted"];
+
+fn now() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64()
+}
+
+/// Upstream `_run_event`: `event`, `run_id` and `timestamp` lead the payload.
+fn run_event(run_id: &str, name: &str, fields: Map<String, Value>) -> Value {
+    let mut event = Map::new();
+    event.insert("event".to_owned(), json!(name));
+    event.insert("run_id".to_owned(), json!(run_id));
+    event.insert("timestamp".to_owned(), json!(now()));
+    event.extend(fields);
+    Value::Object(event)
+}
+
+fn fields<const N: usize>(pairs: [(&str, Value); N]) -> Map<String, Value> {
+    pairs
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value))
+        .collect()
+}
+
+struct Run {
+    owner: Arc<str>,
+    status: Map<String, Value>,
+    backlog: VecDeque<(u64, Option<Value>)>,
+    next_seq: u64,
+    terminal: bool,
+    version: watch::Sender<u64>,
+    cancel: CancellationToken,
+}
+
+impl Run {
+    fn settled(&self) -> bool {
+        self.status
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|status| TERMINAL.contains(&status) || status == "stopping")
+    }
+
+    fn push(&mut self, event: Option<Value>) {
+        if self.terminal {
+            return;
+        }
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.terminal = event.is_none();
+        self.backlog.push_back((seq, event));
+        while self.backlog.len() > BACKLOG_LIMIT {
+            self.backlog.pop_front();
+        }
+        self.version.send_replace(self.next_seq);
+    }
+
+    fn set_status(&mut self, status: &str, extra: Map<String, Value>) {
+        self.status.insert("status".to_owned(), json!(status));
+        self.status.insert("updated_at".to_owned(), json!(now()));
+        self.status.extend(extra);
+        if status != "waiting_for_approval" {
+            self.status.remove("approval");
+        }
+    }
+}
+
+struct IdempotentRun {
+    fingerprint: String,
+    run_id: String,
+    stored_at: Instant,
+}
+
+#[derive(Default)]
+struct Inner {
+    runs: HashMap<String, Run>,
+    order: VecDeque<String>,
+    idempotency: HashMap<(String, String), IdempotentRun>,
+}
+
+/// What a keyed `POST /v1/runs` found.
+enum Admission {
+    Created(CancellationToken),
+    Replay(String, Value),
+    Conflict,
+}
+
+/// One frame of a run's event stream after a cursor.
+enum Next {
+    Event {
+        seq: u64,
+        event: Option<Value>,
+        oldest: u64,
+    },
+    Waiting,
+    Closed,
+}
+
+#[derive(Default)]
+pub(super) struct RunRegistry {
+    inner: Mutex<Inner>,
+}
+
+impl RunRegistry {
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Reserve a run, or resolve its `Idempotency-Key` to the run already admitted.
+    fn admit(
+        &self,
+        owner: &Arc<str>,
+        run_id: &str,
+        session_id: &str,
+        model: &str,
+        key: Option<(&str, String)>,
+    ) -> Admission {
+        let mut inner = self.lock();
+        inner
+            .idempotency
+            .retain(|_, entry| entry.stored_at.elapsed() <= IDEMPOTENCY_TTL);
+        if let Some((key, fingerprint)) = &key {
+            let scoped = (owner.to_string(), (*key).to_owned());
+            if let Some(entry) = inner.idempotency.get(&scoped) {
+                if &entry.fingerprint != fingerprint {
+                    return Admission::Conflict;
+                }
+                if let Some(run) = inner.runs.get(&entry.run_id) {
+                    return Admission::Replay(
+                        entry.run_id.clone(),
+                        Value::Object(run.status.clone()),
+                    );
+                }
+            }
+            inner.idempotency.insert(
+                scoped,
+                IdempotentRun {
+                    fingerprint: fingerprint.clone(),
+                    run_id: run_id.to_owned(),
+                    stored_at: Instant::now(),
+                },
+            );
+        }
+        let created = now();
+        let status = fields([
+            ("object", json!("hermes.run")),
+            ("run_id", json!(run_id)),
+            ("status", json!("queued")),
+            ("updated_at", json!(created)),
+            ("created_at", json!(created)),
+            ("session_id", json!(session_id)),
+            ("model", json!(model)),
+        ]);
+        let cancel = CancellationToken::new();
+        inner.runs.insert(
+            run_id.to_owned(),
+            Run {
+                owner: Arc::clone(owner),
+                status,
+                backlog: VecDeque::new(),
+                next_seq: 0,
+                terminal: false,
+                version: watch::channel(0).0,
+                cancel: cancel.clone(),
+            },
+        );
+        inner.order.push_back(run_id.to_owned());
+        while inner.order.len() > RETAINED_RUNS {
+            let Some(oldest) = inner.order.front().cloned() else {
+                break;
+            };
+            if inner.runs.get(&oldest).is_some_and(|run| !run.terminal) {
+                break;
+            }
+            inner.order.pop_front();
+            inner.runs.remove(&oldest);
+        }
+        let live: HashSet<String> = inner.runs.keys().cloned().collect();
+        inner
+            .idempotency
+            .retain(|_, entry| live.contains(&entry.run_id));
+        Admission::Created(cancel)
+    }
+
+    /// Back to `running` unless the run is stopping or settled.
+    fn mark_running(&self, run_id: &str) {
+        if let Some(run) = self.lock().runs.get_mut(run_id)
+            && !run.settled()
+        {
+            run.set_status("running", Map::new());
+        }
+    }
+
+    /// Publish one event; anything but `message.delta` is also the status's `last_event`.
+    fn emit(&self, run_id: &str, event: Value) {
+        let mut inner = self.lock();
+        let Some(run) = inner.runs.get_mut(run_id) else {
+            return;
+        };
+        if let Some(name) = event["event"]
+            .as_str()
+            .filter(|name| *name != "message.delta")
+        {
+            let name = name.to_owned();
+            run.status.insert("last_event".to_owned(), json!(name));
+            run.status.insert("updated_at".to_owned(), json!(now()));
+        }
+        run.push(Some(event));
+    }
+
+    /// An approval prompt parks the run until it is answered.
+    fn waiting_for_approval(&self, run_id: &str, event: Value) {
+        if let Some(run) = self.lock().runs.get_mut(run_id)
+            && !run.settled()
+        {
+            run.set_status(
+                "waiting_for_approval",
+                fields([
+                    ("last_event", json!("approval.request")),
+                    ("approval", event.clone()),
+                ]),
+            );
+            run.push(Some(event));
+        }
+    }
+
+    /// Upstream `_mark_run_event` for an answered approval.
+    pub(super) fn approval_responded(&self, run_id: &str, response: &Value) {
+        let mut inner = self.lock();
+        let Some(run) = inner.runs.get_mut(run_id) else {
+            return;
+        };
+        if !run.settled() {
+            run.set_status(
+                "running",
+                fields([("last_event", json!("approval.responded"))]),
+            );
+        }
+        let mut extra = Map::new();
+        for key in ["choice", "request_id", "resolved"] {
+            if let Some(value) = response.get(key) {
+                extra.insert(key.to_owned(), value.clone());
+            }
+        }
+        run.push(Some(run_event(run_id, "approval.responded", extra)));
+    }
+
+    /// Publish the terminal event and status, then close the stream.
+    fn finish(&self, run_id: &str, status: &str, terminal: Map<String, Value>) {
+        let event_name = format!("run.{status}");
+        let mut inner = self.lock();
+        let Some(run) = inner.runs.get_mut(run_id) else {
+            return;
+        };
+        let mut status_fields = terminal.clone();
+        status_fields.insert("last_event".to_owned(), json!(event_name));
+        run.set_status(status, status_fields);
+        run.push(Some(run_event(run_id, &event_name, terminal)));
+        run.push(None);
+    }
+
+    fn owned_status(&self, run_id: &str, owner: &str) -> Option<Value> {
+        self.lock()
+            .runs
+            .get(run_id)
+            .filter(|run| run.owner.as_ref() == owner)
+            .map(|run| Value::Object(run.status.clone()))
+    }
+
+    fn subscribe(&self, run_id: &str, owner: &str) -> Option<watch::Receiver<u64>> {
+        self.lock()
+            .runs
+            .get(run_id)
+            .filter(|run| run.owner.as_ref() == owner)
+            .map(|run| run.version.subscribe())
+    }
+
+    fn next_after(&self, run_id: &str, last_seq: i64) -> Next {
+        let inner = self.lock();
+        let Some(run) = inner.runs.get(run_id) else {
+            return Next::Closed;
+        };
+        let oldest = run.backlog.front().map_or(0, |(seq, _)| *seq);
+        let found = run
+            .backlog
+            .iter()
+            .find(|(seq, _)| i64::try_from(*seq).is_ok_and(|seq| seq > last_seq));
+        match found {
+            Some((seq, event)) => Next::Event {
+                seq: *seq,
+                event: event.clone(),
+                oldest,
+            },
+            None if run.terminal => Next::Closed,
+            None => Next::Waiting,
+        }
+    }
+
+    /// Upstream `_handle_stop_run` for a run owned by this process.
+    fn stop(&self, run_id: &str, owner: &str) -> Option<Value> {
+        let mut inner = self.lock();
+        let run = inner
+            .runs
+            .get_mut(run_id)
+            .filter(|run| run.owner.as_ref() == owner)?;
+        let current = run.status.get("status").and_then(Value::as_str);
+        if current.is_some_and(|status| TERMINAL.contains(&status)) {
+            return Some(Value::Object(run.status.clone()));
+        }
+        run.set_status("stopping", fields([("last_event", json!("run.stopping"))]));
+        run.cancel.cancel();
+        Some(json!({"run_id": run_id, "status": "stopping"}))
+    }
+}
+
+fn run_not_found(run_id: &str) -> Response {
+    openai_error(
+        StatusCode::NOT_FOUND,
+        &format!("Run not found: {run_id}"),
+        Some("run_not_found"),
+    )
+}
+
+/// `GET /v1/runs/{run_id}`.
+pub(super) async fn status(
+    State(state): State<GatewayState>,
+    Path(run_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !authorized(&headers, &state.api_key) {
+        return auth_error();
+    }
+    match state.runs.owned_status(&run_id, &state.idempotency_scope) {
+        Some(status) => Json(status).into_response(),
+        None => run_not_found(&run_id),
+    }
+}
+
+/// `POST /v1/runs/{run_id}/stop`.
+pub(super) async fn stop(
+    State(state): State<GatewayState>,
+    Path(run_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !authorized(&headers, &state.api_key) {
+        return auth_error();
+    }
+    match state.runs.stop(&run_id, &state.idempotency_scope) {
+        Some(body) => Json(body).into_response(),
+        None => run_not_found(&run_id),
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct EventsQuery {
+    last_seq: Option<String>,
+}
+
+struct EventStream {
+    registry: Arc<RunRegistry>,
+    run_id: String,
+    version: watch::Receiver<u64>,
+    last_seq: i64,
+    /// The raw resume cursor, echoed as `requested_seq` on a truncated replay.
+    requested: Option<i64>,
+    opened: bool,
+    checked_gap: bool,
+    done: bool,
+}
+
+impl EventStream {
+    async fn next_event(&mut self) -> Option<Event> {
+        if !self.opened {
+            self.opened = true;
+            return Some(Event::default().comment("open"));
+        }
+        loop {
+            if self.done {
+                return None;
+            }
+            // Mark the current version seen so a later push wakes `changed`.
+            self.version.borrow_and_update();
+            match self.registry.next_after(&self.run_id, self.last_seq) {
+                Next::Closed => {
+                    self.done = true;
+                    return Some(Event::default().comment("stream closed"));
+                }
+                Next::Waiting => {
+                    if self.version.changed().await.is_err() {
+                        self.done = true;
+                        return Some(Event::default().comment("stream closed"));
+                    }
+                }
+                Next::Event { seq, event, oldest } => {
+                    if !self.checked_gap {
+                        self.checked_gap = true;
+                        if i64::try_from(oldest).is_ok_and(|oldest| oldest > self.last_seq + 1) {
+                            let mut truncation = fields([("oldest_retained_seq", json!(oldest))]);
+                            if let Some(requested) = self.requested {
+                                truncation.insert("requested_seq".to_owned(), json!(requested));
+                            }
+                            return Some(Event::default().data(
+                                run_event(&self.run_id, "replay.truncated", truncation).to_string(),
+                            ));
+                        }
+                    }
+                    let Some(mut event) = event else {
+                        self.done = true;
+                        return Some(Event::default().comment("stream closed"));
+                    };
+                    self.last_seq = i64::try_from(seq).unwrap_or(i64::MAX);
+                    event["seq"] = json!(seq);
+                    return Some(Event::default().id(seq.to_string()).data(event.to_string()));
+                }
+            }
+        }
+    }
+}
+
+/// `GET /v1/runs/{run_id}/events`.
+pub(super) async fn events(
+    State(state): State<GatewayState>,
+    Path(run_id): Path<String>,
+    Query(query): Query<EventsQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if !authorized(&headers, &state.api_key) {
+        return auth_error();
+    }
+    let Some(version) = state.runs.subscribe(&run_id, &state.idempotency_scope) else {
+        return run_not_found(&run_id);
+    };
+    let raw = headers
+        .get("Last-Event-ID")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or(query.last_seq);
+    let requested = raw
+        .as_deref()
+        .and_then(|raw| raw.trim().parse::<i64>().ok())
+        .map(|seq| seq.max(-1));
+    let stream = EventStream {
+        registry: Arc::clone(&state.runs),
+        run_id,
+        version,
+        last_seq: requested.unwrap_or(-1),
+        requested: raw.is_some().then(|| requested.unwrap_or(-1)),
+        opened: false,
+        checked_gap: false,
+        done: false,
+    };
+    let body = stream::unfold(stream, |mut stream| async move {
+        stream
+            .next_event()
+            .await
+            .map(|event| (Ok::<_, Infallible>(event), stream))
+    });
+    let mut response = Sse::new(body)
+        .keep_alive(KeepAlive::new().interval(KEEPALIVE).text("keepalive"))
+        .into_response();
+    let headers = response.headers_mut();
+    headers.insert("Cache-Control", HeaderValue::from_static("no-cache"));
+    headers.insert("X-Accel-Buffering", HeaderValue::from_static("no"));
+    response
+}
+
+/// Upstream `_run_user_message` over `input`.
+fn user_message(input: &Value) -> Result<String, &'static str> {
+    let empty = match input {
+        Value::Null => true,
+        Value::Bool(flag) => !flag,
+        Value::Number(number) => number.as_f64() == Some(0.0),
+        Value::String(text) => text.is_empty(),
+        Value::Array(items) => items.is_empty(),
+        Value::Object(map) => map.is_empty(),
+    };
+    if empty {
+        return Err("Missing 'input' field");
+    }
+    let message = match input {
+        Value::String(text) => text.clone(),
+        Value::Array(items) => items
+            .last()
+            .and_then(|item| item.get("content"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        _ => String::new(),
+    };
+    if message.is_empty() {
+        return Err("No user message found in input");
+    }
+    Ok(message)
+}
+
+/// Upstream `_resolve_conversation_history` minus the response-store chain:
+/// `conversation_history` wins over the earlier `input` messages.
+fn history(body: &Value, input: &Value) -> Result<Vec<Message>, String> {
+    let mut entries: Vec<(String, String)> = Vec::new();
+    match body.get("conversation_history") {
+        Some(Value::Null) | None => {}
+        Some(Value::Array(items)) if items.is_empty() => {}
+        Some(Value::Array(items)) => {
+            for (index, item) in items.iter().enumerate() {
+                let (Some(role), Some(content)) = (item.get("role"), item.get("content")) else {
+                    return Err(format!(
+                        "conversation_history[{index}] must have 'role' and 'content' fields"
+                    ));
+                };
+                entries.push((display(role), display(content)));
+            }
+        }
+        Some(Value::String(text)) if text.is_empty() => {}
+        Some(Value::Bool(false)) => {}
+        Some(_) => {
+            return Err("'conversation_history' must be an array of message objects".to_owned());
+        }
+    }
+    if entries.is_empty()
+        && let Some(items) = input.as_array().filter(|items| items.len() > 1)
+    {
+        for item in &items[..items.len() - 1] {
+            let role = item.get("role").and_then(Value::as_str).unwrap_or("");
+            let content = match item.get("content") {
+                Some(Value::Array(parts)) => parts
+                    .iter()
+                    .filter(|part| part.get("type").and_then(Value::as_str) == Some("text"))
+                    .map(|part| part.get("text").and_then(Value::as_str).unwrap_or(""))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                Some(Value::String(text)) => text.clone(),
+                _ => String::new(),
+            };
+            if !role.is_empty() && !content.is_empty() {
+                entries.push((role.to_owned(), content));
+            }
+        }
+    }
+    Ok(entries
+        .into_iter()
+        .filter_map(|(role, content)| match role.as_str() {
+            "user" => Some(Message::User { content }),
+            "assistant" => Some(Message::Assistant {
+                reasoning: Vec::new(),
+                content,
+            }),
+            _ => None,
+        })
+        .collect())
+}
+
+fn display(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn fingerprint(body: &Value, session_key: Option<&HeaderValue>) -> String {
+    let key = session_key
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    let digest = Sha256::digest(json!({"body": body, "gateway_session_key": key}).to_string());
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn accepted(
+    run_id: &str,
+    status: &str,
+    session_key: Option<HeaderValue>,
+    replayed: bool,
+) -> Response {
+    let mut response = (
+        StatusCode::ACCEPTED,
+        Json(json!({"run_id": run_id, "status": status, "replayed": replayed})),
+    )
+        .into_response();
+    if replayed {
+        response
+            .headers_mut()
+            .insert("Idempotency-Replayed", HeaderValue::from_static("true"));
+    }
+    echo_session_key(&mut response, session_key);
+    response
+}
+
+/// `POST /v1/runs`.
+pub(super) async fn create(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !authorized(&headers, &state.api_key) {
+        return auth_error();
+    }
+    let session_key = match session_key_header(&headers) {
+        Ok(key) => key,
+        Err(message) => return openai_error(StatusCode::BAD_REQUEST, message, None),
+    };
+    let body = match serde_json::from_slice::<Value>(&body) {
+        Ok(body) if body.is_object() => body,
+        _ => return openai_error(StatusCode::BAD_REQUEST, "Invalid JSON", None),
+    };
+    let idempotency_key = headers
+        .get("Idempotency-Key")
+        .map(|value| String::from_utf8_lossy(value.as_bytes()).trim().to_owned())
+        .unwrap_or_default();
+    if idempotency_key.len() > 255 || idempotency_key.chars().any(|ch| !('!'..='~').contains(&ch)) {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "Idempotency-Key must be 1-255 visible ASCII characters",
+            Some("invalid_idempotency_key"),
+        );
+    }
+    let input = body.get("input").unwrap_or(&Value::Null);
+    let user_message = match user_message(input) {
+        Ok(message) => message,
+        Err(message) => return openai_error(StatusCode::BAD_REQUEST, message, None),
+    };
+    if body
+        .get("author")
+        .is_some_and(|author| !author.is_null() && !author.is_object())
+    {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "author must be an object",
+            Some("invalid_author"),
+        );
+    }
+    let history = match history(&body, input) {
+        Ok(history) => history,
+        Err(message) => return openai_error(StatusCode::BAD_REQUEST, &message, None),
+    };
+    let instructions = body
+        .get("instructions")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let run_id = format!("run_{}", uuid_hex());
+    let session_id = match body.get("session_id").filter(|value| !value.is_null()) {
+        Some(Value::String(text)) if !text.trim().is_empty() => {
+            match validate_session_id(text.trim()) {
+                Ok(id) => id,
+                Err(message) => return openai_error(StatusCode::BAD_REQUEST, message, None),
+            }
+        }
+        Some(Value::String(_)) | None => run_id
+            .parse()
+            .expect("generated run IDs are valid session IDs"),
+        Some(_) => return openai_error(StatusCode::BAD_REQUEST, "Invalid session ID", None),
+    };
+    let model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .map_or_else(|| state.model_name.to_string(), str::to_owned);
+    let key = (!idempotency_key.is_empty()).then(|| {
+        (
+            idempotency_key.as_str(),
+            fingerprint(&body, session_key.as_ref()),
+        )
+    });
+    let cancel = match state.runs.admit(
+        &state.idempotency_scope,
+        &run_id,
+        session_id.as_str(),
+        &model,
+        key,
+    ) {
+        Admission::Created(cancel) => cancel,
+        Admission::Conflict => {
+            return openai_error(
+                StatusCode::CONFLICT,
+                "Idempotency-Key was already used with a different request payload",
+                Some("idempotency_key_conflict"),
+            );
+        }
+        Admission::Replay(original, status) => {
+            let current = status["status"].as_str().unwrap_or("queued");
+            return accepted(&original, current, session_key, true);
+        }
+    };
+    state.approvals.register(&run_id, &state.idempotency_scope);
+    let turn = ChatTurn {
+        system_prompt: instructions,
+        history,
+        user_message,
+        first_user: String::new(),
+    };
+    tokio::spawn(execute(
+        state,
+        run_id.clone(),
+        RequestedSession::Named(session_id),
+        turn,
+        cancel,
+    ));
+    accepted(&run_id, "started", session_key, false)
+}
+
+fn uuid_hex() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+fn usage_payload(usage: TokenUsage) -> Value {
+    let input = usage.input_tokens;
+    let total = input
+        .saturating_add(usage.output_tokens)
+        .saturating_add(usage.cache_read_tokens)
+        .saturating_add(usage.cache_write_tokens);
+    json!({
+        "input_tokens": input,
+        "output_tokens": usage.output_tokens,
+        "total_tokens": total,
+        "cache_read_tokens": usage.cache_read_tokens,
+        "cache_write_tokens": usage.cache_write_tokens,
+    })
+}
+
+/// Upstream `terminal_run_status` wire fields.
+fn terminal_fields(status: &str) -> Map<String, Value> {
+    fields([
+        ("completed", json!(status == "completed")),
+        ("partial", json!(false)),
+        ("interrupted", json!(status == "cancelled")),
+    ])
+}
+
+/// Drive one admitted run, publish its events and terminal status.
+async fn execute(
+    state: GatewayState,
+    run_id: String,
+    session: RequestedSession,
+    turn: ChatTurn,
+    cancel: CancellationToken,
+) {
+    let runs = Arc::clone(&state.runs);
+    let _approvals = RunGuard {
+        registry: Arc::clone(&state.approvals),
+        run_id: run_id.clone(),
+    };
+    if cancel.is_cancelled() {
+        runs.finish(&run_id, "cancelled", terminal_fields("cancelled"));
+        return;
+    }
+    runs.mark_running(&run_id);
+    let (prompts, mut approval_events) = mpsc::unbounded_channel();
+    let setup = StreamSetup {
+        registry: Arc::clone(&state.approvals),
+        run_id: run_id.clone(),
+        events: prompts,
+    };
+    let mut prepared =
+        match prepare_gateway_turn(&state.profile_root, session, Some(setup), &turn).await {
+            Ok(prepared) => prepared,
+            Err(_) => {
+                fail(&runs, &run_id);
+                return;
+            }
+        };
+    let calls = Arc::clone(&prepared.tools.calls);
+    let (sender, mut receiver) = mpsc::channel(16);
+    let task_cancel = cancel.clone();
+    let content = turn.user_message;
+    let task = tokio::spawn(async move {
+        run_turn(
+            &mut prepared.session,
+            &mut prepared.model,
+            &prepared.tools,
+            TurnInput::New(content),
+            sender,
+            task_cancel,
+            TurnLimits {
+                max_model_calls: prepared.max_model_calls,
+                timeout: TURN_TIMEOUT,
+                compaction: Some(prepared.compaction.clone()),
+            },
+        )
+        .await
+    });
+    let mut usage = TokenUsage::default();
+    let mut started: HashMap<String, Instant> = HashMap::new();
+    loop {
+        let received = tokio::select! {
+            event = receiver.recv() => event,
+            Some(prompt) = approval_events.recv() => {
+                runs.waiting_for_approval(&run_id, prompt);
+                continue;
+            }
+        };
+        let Some(event) = received else { break };
+        let call = |id: &str| calls.lock().ok().and_then(|calls| calls.get(id).cloned());
+        match event {
+            TurnEvent::Text { delta } if !delta.is_empty() => {
+                runs.emit(
+                    &run_id,
+                    run_event(&run_id, "message.delta", fields([("delta", json!(delta))])),
+                );
+            }
+            TurnEvent::Usage { counts } => usage = merge_usage(usage, counts),
+            TurnEvent::ToolStarted { id, name } => {
+                // Underscore tools stay off the wire, as in the chat stream.
+                if name.starts_with('_') {
+                    continue;
+                }
+                let arguments = call(&id).map_or(Value::Null, |call| call.arguments);
+                let preview = tool_progress::preview(&name, &arguments).unwrap_or_default();
+                started.insert(id.clone(), Instant::now());
+                // The turn is past any prompt once its next tool runs.
+                runs.mark_running(&run_id);
+                runs.emit(
+                    &run_id,
+                    run_event(
+                        &run_id,
+                        "tool.started",
+                        fields([
+                            ("tool", json!(name)),
+                            ("preview", json!(preview)),
+                            ("tool_call_id", json!(id)),
+                        ]),
+                    ),
+                );
+            }
+            TurnEvent::ToolFinished { id } | TurnEvent::ToolBlocked { id } => {
+                let Some(began) = started.remove(&id) else {
+                    continue;
+                };
+                let name = call(&id).map(|call| call.name).unwrap_or_default();
+                let duration = (began.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
+                runs.emit(
+                    &run_id,
+                    run_event(
+                        &run_id,
+                        "tool.completed",
+                        fields([
+                            ("tool", json!(name)),
+                            ("duration", json!(duration)),
+                            ("error", json!(false)),
+                            ("tool_call_id", json!(id)),
+                        ]),
+                    ),
+                );
+            }
+            _ => {}
+        }
+    }
+    match task.await {
+        Ok(Ok(committed)) => {
+            let mut done = terminal_fields("completed");
+            done.insert("output".to_owned(), json!(committed.response));
+            done.insert("usage".to_owned(), usage_payload(usage));
+            runs.finish(&run_id, "completed", done);
+        }
+        Ok(Err(TurnError::Cancelled)) => {
+            runs.finish(&run_id, "cancelled", terminal_fields("cancelled"));
+        }
+        _ => fail(&runs, &run_id),
+    }
+}
+
+fn fail(runs: &RunRegistry, run_id: &str) {
+    let mut failed = terminal_fields("failed");
+    failed.insert(
+        "error".to_owned(),
+        json!("The configured model request failed"),
+    );
+    runs.finish(run_id, "failed", failed);
+}

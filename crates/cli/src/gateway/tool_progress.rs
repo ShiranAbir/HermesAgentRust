@@ -34,7 +34,7 @@ fn oneline(text: &str) -> String {
 }
 
 /// `build_tool_preview` with the unlimited default preview length.
-fn preview(name: &str, arguments: &Value) -> Option<String> {
+pub(super) fn preview(name: &str, arguments: &Value) -> Option<String> {
     let arguments = arguments.as_object().filter(|map| !map.is_empty())?;
     match name {
         "read_file" => {

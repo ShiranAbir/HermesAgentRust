@@ -4,7 +4,7 @@
 //! (`api_server_openai_routes.py::_register_stream_approval`), emits an
 //! `approval.request` SSE event when a tool call needs a human, and takes the
 //! answer at `POST /v1/runs/{run_id}/approval` (`api_server_runs.py::
-//! _handle_run_approval`). Only that answer route of `/v1/runs` is ported.
+//! _handle_run_approval`). The run lifecycle routes live in `runs.rs`.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -284,7 +284,7 @@ fn parse_choice(raw: Option<&Value>) -> Option<(&'static str, PromptChoice)> {
     }
 }
 
-fn openai_error(status: StatusCode, message: &str, code: Option<&str>) -> Response {
+pub(super) fn openai_error(status: StatusCode, message: &str, code: Option<&str>) -> Response {
     (
         status,
         Json(json!({"error": {
@@ -370,6 +370,7 @@ pub async fn answer(
                 response["request_id"] = Value::String(request_id);
             }
             response["resolved"] = json!(1);
+            state.runs.approval_responded(&run_id, &response);
             Json(response).into_response()
         }
     }
