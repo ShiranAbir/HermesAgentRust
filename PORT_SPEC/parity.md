@@ -722,3 +722,10 @@ After a fuzzy-match failure, the patch tool reports a no-op if the file already
 contains the exact replacement text of sufficient length and the old text is
 absent. The pinned comparison covers ambiguity and misses, unchanged file
 bytes, and continued refusal of a blind overwrite. Size errors remain errors.
+
+## Profile details
+
+`hermes profile show NAME` displays the resolved profile name, path, model,
+and regular-file presence for `.env` and `SOUL.md`. It does not open those
+two files. The pinned comparison checks the shared output fields. Provider
+labels, service status, skills, aliases, and distributions remain open.

@@ -204,9 +204,17 @@ impl ApiMode {
 
 #[derive(Subcommand)]
 enum ProfileAction {
-    Create { name: String },
-    Use { name: String },
+    Create {
+        name: String,
+    },
+    Use {
+        name: String,
+    },
     List,
+    /// Show supported, non-secret profile details.
+    Show {
+        name: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -467,6 +475,7 @@ async fn main() -> Result<()> {
                         println!("{name}{}", if active { " (active)" } else { "" });
                     }
                 }
+                ProfileAction::Show { name } => show_profile(&profiles, &name)?,
             }
         }
         Action::Gateway => {
@@ -482,6 +491,35 @@ async fn main() -> Result<()> {
         },
     }
 
+    Ok(())
+}
+
+fn show_profile(profiles: &Profiles, name: &str) -> Result<()> {
+    let details = profiles.show_details(name)?;
+    let config = ModelConfig::parse(&profiles::read_config(&details.path)?)?;
+
+    println!("\nProfile: {}", details.name);
+    println!("Path:    {}", details.path.display());
+    if let Some(model) = config.model {
+        println!("Model:   {model}");
+    }
+    println!(
+        ".env:    {}",
+        if details.has_env {
+            "exists"
+        } else {
+            "not configured"
+        }
+    );
+    println!(
+        "SOUL.md: {}",
+        if details.has_soul {
+            "exists"
+        } else {
+            "not configured"
+        }
+    );
+    println!();
     Ok(())
 }
 

@@ -27,6 +27,13 @@ pub struct Profiles {
     pinned: Option<String>,
 }
 
+pub struct ProfileShowDetails {
+    pub name: String,
+    pub path: PathBuf,
+    pub has_env: bool,
+    pub has_soul: bool,
+}
+
 impl Profiles {
     pub fn state_root(&self) -> &Path {
         &self.root
@@ -66,6 +73,17 @@ impl Profiles {
             return self.resolve(&normalize(name)?);
         }
         self.resolve(&self.active()?)
+    }
+
+    pub fn show_details(&self, name: &str) -> Result<ProfileShowDetails> {
+        let name = normalize(name)?;
+        let path = self.resolve(&name)?;
+        Ok(ProfileShowDetails {
+            name,
+            has_env: regular_file(&path.join(".env")),
+            has_soul: regular_file(&path.join("SOUL.md")),
+            path,
+        })
     }
 
     pub fn create(&self, name: &str) -> Result<PathBuf> {
