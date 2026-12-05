@@ -748,7 +748,7 @@ object body or message entry returns 400 here while the pinned handler fails
 with an unhandled 500. Python `str` of an object or float uses sorted keys and
 Rust number formatting, so nested objects with unsorted keys and exponent
 floats can differ. Oversized bodies are not compared against the pinned 413
-shape. Tool role messages in the request body, idempotency keys, `X-Hermes-Session-Key`, per-request model routing and the
+shape. Tool role messages in the request body, per-request model routing and the
 `hermes_notification_category` field remain open.
 
 ## Gateway tool calls
@@ -797,7 +797,7 @@ Upstream does not gate ordinary file writes at all, so this is stricter.
 Chat Completions, Anthropic Messages and Responses (buffered), a streamed
 Chat Completions turn, approval outcomes, the budget and toolset selection.
 
-Open gaps: idempotency keys and `X-Hermes-Session-Key`; `/v1/runs`,
+Open gaps: `/v1/runs`,
 `approval.request` events and the approval endpoint; progress events for
 blocked or unknown tools (upstream emits running then completed for a call
 the approval layer refuses); previews for tools beyond the five implemented
@@ -834,9 +834,55 @@ multi-message case against the pinned Python. Native tests are in
 `crates/cli/tests/gateway_implicit.rs`.
 
 Open gaps: the session authority generation lookup (`_implicit_chat_session`
-for deleted sessions), `/p/<profile>/` seed namespacing, idempotency keys and
-`X-Hermes-Session-Key`. `chatcmpl-` completion IDs still embed
+for deleted sessions) and `/p/<profile>/` seed namespacing. `chatcmpl-` completion IDs still embed
 the session ID rather than a random token.
+
+## Gateway idempotency keys and session keys
+
+`_handle_chat_completions` runs a buffered turn through `_run_idempotent`
+(`gateway/platforms/api_server_openai_routes.py`) and the module-level
+`_IdempotencyCache` (`gateway/platforms/api_server.py`, `_idem_cache`). Rust
+keeps the same semantics in `crates/cli/src/gateway/idempotency.rs`:
+
+- The cache lives in memory in the gateway process (nothing is persisted) and
+  holds at most 1000 entries for 300 seconds. Expired entries go first, then the
+  entry whose key was first inserted; overwriting a key keeps its position.
+- The cache key is `sha256(profile or "default", API key)`, the route
+  `chat_completions` and the raw `Idempotency-Key` value (first header, not
+  stripped; an empty value means no key), so keys never replay across API keys
+  or profiles.
+- The fingerprint hashes `model`, `provider`, `model_options`, `messages`,
+  `tools`, `tool_choice`, `stream` and `hermes_notification_category`; other
+  fields and headers (including both session headers) are ignored.
+- A matching fingerprint replays the stored turn with a 200 and a fresh
+  response `created`; a different body under the same key is not a conflict,
+  it runs and replaces the entry. Concurrent duplicates with the same key and
+  fingerprint share one run that a disconnecting client does not cancel.
+  Failed runs are not cached. Streamed requests return before the cache and
+  neither read nor write it.
+- `X-Hermes-Session-Key` is stripped, empty means absent, more than 256
+  characters is 400 `Session key too long`, and it is checked before
+  `X-Hermes-Session-Id`. It is echoed in `X-Hermes-Session-Key` on buffered
+  (including replayed) and streamed 200 responses. It does not change the
+  session ID, implicit or explicit.
+
+`tests/compare_gateway_chat.py` runs the pinned adapter with the real
+`_run_idempotent` and compares statuses, error bodies, model call counts,
+session headers and replayed text for replay, other bodies, absent and empty
+keys, concurrent duplicates and the session key cases. Native tests are
+`crates/cli/tests/gateway_idempotency.rs` and the cache unit tests.
+
+Open gaps: upstream scopes long-term memory and per-request routing by the
+session key, which Rust does not have, so it is only validated and echoed. The
+upstream 403 for a missing API key cannot occur because the Rust gateway
+requires one. Upstream also echoes the key on its 502 incomplete-run body.
+Rust model failures stay 502 `model_error` and do not echo it, where upstream
+turns an exception into a 500. The fingerprint hashes
+canonical JSON, so reordered keys inside `messages` replay in Rust but are a new
+run upstream, which hashes `repr` of the Python dict. The durable
+`/v1/runs` and `/v1/responses` idempotency records, and the session authority
+bypass, are not ported. `/p/<profile>/` mirrors and room grant scopes do not
+exist in Rust.
 
 ## Provider token usage
 

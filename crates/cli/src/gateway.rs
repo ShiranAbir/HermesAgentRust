@@ -40,8 +40,23 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+mod idempotency;
 mod messages;
 mod tool_progress;
+
+use idempotency::IdempotencyCache;
+
+/// The logical route name folded into idempotency cache keys, as upstream's `route`.
+const CHAT_ROUTE: &str = "chat_completions";
+/// Upstream `_MAX_SESSION_HEADER_LEN`.
+const MAX_SESSION_HEADER_CHARS: usize = 256;
+
+/// A finished buffered turn: session ID, reply text and usage.
+struct CompletedTurn {
+    session_id: String,
+    answer: String,
+    usage: TokenUsage,
+}
 
 const MAX_REQUEST_BYTES: usize = 10_000_000;
 const DEFAULT_HOST: &str = "127.0.0.1";
@@ -93,6 +108,10 @@ struct GatewayState {
     api_key: Arc<str>,
     model_name: Arc<str>,
     profile_root: PathBuf,
+    /// Digest of the profile and API key that namespaces idempotency keys.
+    idempotency_scope: Arc<str>,
+    /// Per process, in memory, as upstream's `_idem_cache`.
+    idempotency: Arc<IdempotencyCache<CompletedTurn>>,
 }
 
 impl GatewayState {
@@ -106,10 +125,13 @@ impl GatewayState {
             profile_name,
             env::var("API_SERVER_MODEL_NAME").ok().as_deref(),
         );
+        let idempotency_scope = idempotency::scope(profile_name, api_key.trim());
         Ok(Self {
             api_key: Arc::from(api_key.trim()),
             model_name: Arc::from(model_name),
             profile_root,
+            idempotency_scope: Arc::from(idempotency_scope),
+            idempotency: Arc::new(IdempotencyCache::new()),
         })
     }
 }
@@ -196,6 +218,12 @@ async fn chat_completions(
         Err(error) => return chat_request_error(error),
     };
     let streaming = coerce_request_bool(body.get("stream"));
+    let session_key = match session_key_header(&headers) {
+        Ok(key) => key,
+        Err(message) => {
+            return api_error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
+        }
+    };
     let session_id = match session_id_header(&headers) {
         Ok(Some(session_id)) => RequestedSession::Explicit(session_id),
         Ok(None) => RequestedSession::Implicit(derive_chat_session_id(
@@ -215,30 +243,101 @@ async fn chat_completions(
         .to_owned();
     if streaming {
         return match prepare_gateway_turn(&state.profile_root, session_id, true, &turn).await {
-            Ok(prepared) => stream_gateway_turn(prepared, turn.user_message, model_label),
-            Err(error) => gateway_turn_error(error),
+            Ok(prepared) => {
+                let mut response = stream_gateway_turn(prepared, turn.user_message, model_label);
+                echo_session_key(&mut response, session_key);
+                response
+            }
+            Err(error) => gateway_turn_error(&error),
         };
     }
-    match run_gateway_turn(&state.profile_root, &turn, session_id).await {
-        Ok((session_id, answer, usage)) => {
+    // Only buffered requests take part in idempotency, as upstream's stream branch returns
+    // before `_run_idempotent`. An empty header counts as absent.
+    let idempotency_key = idempotency_key_header(&headers);
+    let root = state.profile_root.clone();
+    let owned_turn = turn.clone();
+    let compute = async move {
+        let (session_id, answer, usage) = run_gateway_turn(&root, &owned_turn, session_id).await?;
+        Ok(CompletedTurn {
+            session_id,
+            answer,
+            usage,
+        })
+    };
+    let outcome = match idempotency_key {
+        Some(key) => {
+            let key = idempotency::cache_key(&state.idempotency_scope, CHAT_ROUTE, &key);
+            let fingerprint = idempotency::request_fingerprint(&body);
+            state
+                .idempotency
+                .get_or_set(key, fingerprint, compute)
+                .await
+        }
+        None => compute.await.map(Arc::new).map_err(Arc::new),
+    };
+    match outcome {
+        Ok(completed) => {
             let mut response = Json(json!({
-            "id": format!("chatcmpl-{session_id}"),
+            "id": format!("chatcmpl-{}", completed.session_id),
             "object": "chat.completion",
             "created": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
             "model": model_label,
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": answer}, "finish_reason": "stop"}],
-            "usage": chat_usage_payload(usage),
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": completed.answer}, "finish_reason": "stop"}],
+            "usage": chat_usage_payload(completed.usage),
             })).into_response();
-            if let Ok(value) = HeaderValue::from_str(&session_id) {
+            if let Ok(value) = HeaderValue::from_str(&completed.session_id) {
                 response.headers_mut().insert("X-Hermes-Session-Id", value);
             }
+            echo_session_key(&mut response, session_key);
             response
         }
-        Err(error) => gateway_turn_error(error),
+        Err(error) => gateway_turn_error(&error),
     }
 }
 
-fn gateway_turn_error(error: anyhow::Error) -> Response {
+/// The `Idempotency-Key` header as upstream reads it: the first value, unstripped, with
+/// an empty value treated as absent. Bytes map to characters one to one, so distinct
+/// non-UTF-8 values stay distinct.
+fn idempotency_key_header(headers: &HeaderMap) -> Option<String> {
+    let value = headers.get("Idempotency-Key")?;
+    let key: String = value
+        .as_bytes()
+        .iter()
+        .map(|&byte| char::from(byte))
+        .collect();
+    (!key.is_empty()).then_some(key)
+}
+
+/// Validate `X-Hermes-Session-Key` like `_parse_session_key_header`. The gateway always has
+/// an API key, so the upstream 403 for a missing key cannot occur. The key scopes
+/// long-term memory upstream; this port has no memory, so it is only validated and echoed.
+fn session_key_header(headers: &HeaderMap) -> Result<Option<HeaderValue>, &'static str> {
+    let Some(value) = headers.get("X-Hermes-Session-Key") else {
+        return Ok(None);
+    };
+    let text = std::str::from_utf8(value.as_bytes()).map_err(|_| "Invalid session key")?;
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    if text.contains(['\r', '\n', '\0']) {
+        return Err("Invalid session key");
+    }
+    if text.chars().count() > MAX_SESSION_HEADER_CHARS {
+        return Err("Session key too long");
+    }
+    HeaderValue::from_bytes(text.as_bytes())
+        .map(Some)
+        .map_err(|_| "Invalid session key")
+}
+
+fn echo_session_key(response: &mut Response, key: Option<HeaderValue>) {
+    if let Some(key) = key {
+        response.headers_mut().insert("X-Hermes-Session-Key", key);
+    }
+}
+
+fn gateway_turn_error(error: &anyhow::Error) -> Response {
     if error.is::<RequestedSessionNotFound>() {
         api_error(
             StatusCode::NOT_FOUND,

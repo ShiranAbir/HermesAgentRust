@@ -29,7 +29,7 @@ impl ChatRequestError {
 }
 
 /// The system prompt, client supplied history and current turn of one request.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct ChatTurn {
     pub system_prompt: Option<String>,
     pub history: Vec<Message>,
