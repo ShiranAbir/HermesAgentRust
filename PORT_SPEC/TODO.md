@@ -88,6 +88,7 @@ Track the port against Nous Research Hermes Agent at
   - [x] Import completed Python tool-call batches and resume without replay.
   - [x] Require a standalone snapshot, read it through an immutable SQLite URI, and verify source directory entries and bytes stay unchanged.
   - [x] Import multiple selected Python sessions in one destination transaction.
+  - [x] Preserve session parent IDs and timestamps in atomic imports.
   - [ ] Import multimodal content, sidecar-backed snapshots, and session metadata; migrate profile and configuration state.
 - [ ] **Model providers and routing.** Inventory every bundled provider and
   port authentication, adapters, streaming, mixed text and tools, retry and

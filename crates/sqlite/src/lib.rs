@@ -27,6 +27,13 @@ pub struct SqliteSession {
     lock: Arc<File>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionMetadata {
+    pub parent_session_id: Option<SessionId>,
+    pub started_at: Option<f64>,
+    pub ended_at: Option<f64>,
+}
+
 /// Read the pinned Python Hermes SQLite session format without opening it for writes.
 /// Accept ordered text messages and fully completed adjacent tool-call batches.
 pub fn read_python_session(source: &Path, id: &SessionId) -> Result<Vec<Message>, AdapterError> {
@@ -39,6 +46,18 @@ pub fn read_python_sessions(
     source: &Path,
     ids: &[SessionId],
 ) -> Result<Vec<(SessionId, Vec<Message>)>, AdapterError> {
+    read_python_sessions_with_metadata(source, ids).map(|sessions| {
+        sessions
+            .into_iter()
+            .map(|(id, _metadata, messages)| (id, messages))
+            .collect()
+    })
+}
+
+fn read_python_sessions_with_metadata(
+    source: &Path,
+    ids: &[SessionId],
+) -> Result<Vec<(SessionId, SessionMetadata, Vec<Message>)>, AdapterError> {
     if ids.is_empty() {
         return Err(io::Error::other("at least one Python session ID is required").into());
     }
@@ -103,16 +122,66 @@ pub fn read_python_sessions(
         )
         .into());
     }
-    let has_session_id: bool = transaction.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'id')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !has_session_id {
+    let session_columns = {
+        let mut statement = transaction.prepare("PRAGMA table_info(sessions)")?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(1))?;
+        rows.collect::<Result<std::collections::HashSet<_>, _>>()?
+    };
+    if !session_columns.contains("id") {
         return Err(
             io::Error::other("unsupported Python snapshot schema: sessions.id is missing").into(),
         );
     }
+    let parent_session_id = if session_columns.contains("parent_session_id") {
+        "parent_session_id"
+    } else {
+        "NULL"
+    };
+    let started_at = if session_columns.contains("started_at") {
+        "started_at"
+    } else {
+        "NULL"
+    };
+    let ended_at = if session_columns.contains("ended_at") {
+        "ended_at"
+    } else {
+        "NULL"
+    };
+    let session_sql =
+        format!("SELECT {parent_session_id}, {started_at}, {ended_at} FROM sessions WHERE id = ?1");
+    let mut session_rows = transaction.prepare(&session_sql)?;
+    let mut selected = Vec::with_capacity(ids.len());
+    for id in ids {
+        let raw = session_rows
+            .query_row([id.as_str()], |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<f64>>(1)?,
+                    row.get::<_, Option<f64>>(2)?,
+                ))
+            })
+            .optional()?;
+        let Some((parent_session_id, started_at, ended_at)) = raw else {
+            return Err(
+                io::Error::new(io::ErrorKind::NotFound, "Python session was not found").into(),
+            );
+        };
+        let parent_session_id = parent_session_id
+            .map(SessionId::try_from)
+            .transpose()
+            .map_err(|_| {
+                io::Error::other("unsupported Python session metadata: invalid parent_session_id")
+            })?;
+        selected.push((
+            id.clone(),
+            SessionMetadata {
+                parent_session_id,
+                started_at,
+                ended_at,
+            },
+        ));
+    }
+    drop(session_rows);
     let tool_call_id = if columns.contains("tool_call_id") {
         "tool_call_id"
     } else {
@@ -137,24 +206,13 @@ pub fn read_python_sessions(
         "SELECT id, role, content, {tool_call_id}, {tool_calls}, {tool_name}, {effect_disposition} \
          FROM messages WHERE session_id = ?1 ORDER BY id"
     );
-    let mut session_exists =
-        transaction.prepare("SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)")?;
-    for id in ids {
-        let exists: bool = session_exists.query_row([id.as_str()], |row| row.get(0))?;
-        if !exists {
-            return Err(
-                io::Error::new(io::ErrorKind::NotFound, "Python session was not found").into(),
-            );
-        }
-    }
-    drop(session_exists);
     let mut message_rows = transaction.prepare(&sql).map_err(|error| {
         io::Error::other(format!("unsupported Python snapshot schema: {error}"))
     })?;
     let mut imported = Vec::with_capacity(ids.len());
-    for id in ids {
-        let messages = read_python_session_messages(&mut message_rows, id)?;
-        imported.push((id.clone(), messages));
+    for (id, metadata) in selected {
+        let messages = read_python_session_messages(&mut message_rows, &id)?;
+        imported.push((id, metadata, messages));
     }
     drop(message_rows);
     transaction.commit()?;
@@ -307,8 +365,27 @@ pub fn import_python_sessions(
     root: &Path,
     ids: &[SessionId],
 ) -> Result<Vec<(SessionId, usize)>, AdapterError> {
+    import_python_sessions_impl(source, root, ids, true)
+}
+
+/// Import one Python session while retaining the single-session duplicate error.
+pub fn import_python_session(
+    source: &Path,
+    root: &Path,
+    id: &SessionId,
+) -> Result<usize, AdapterError> {
+    let mut imported = import_python_sessions_impl(source, root, std::slice::from_ref(id), false)?;
+    Ok(imported.remove(0).1)
+}
+
+fn import_python_sessions_impl(
+    source: &Path,
+    root: &Path,
+    ids: &[SessionId],
+    include_duplicate_id: bool,
+) -> Result<Vec<(SessionId, usize)>, AdapterError> {
     // Complete all source reads and validation before touching the destination profile.
-    let sessions = read_python_sessions(source, ids)?;
+    let sessions = read_python_sessions_with_metadata(source, ids)?;
     let (root, lock_dir) = prepare_profile_layout(root)?;
 
     // Acquire every selected session lease in one consistent order before the
@@ -330,25 +407,41 @@ pub fn import_python_sessions(
     let mut connection = connect(&db_path)?;
     let transaction = connection.transaction()?;
     initialize_session_schema(&transaction)?;
-    for (id, _) in &sessions {
+    for (id, _, _) in &sessions {
         let exists: bool = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM messages WHERE session_id = ?1) \
-             OR EXISTS(SELECT 1 FROM started_tools WHERE session_id = ?1)",
+             OR EXISTS(SELECT 1 FROM started_tools WHERE session_id = ?1) \
+             OR EXISTS(SELECT 1 FROM session_metadata WHERE session_id = ?1)",
             [id.as_str()],
             |row| row.get(0),
         )?;
         if exists {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("session ID already exists: {}", id.as_str()),
-            )
-            .into());
+            let message = if include_duplicate_id {
+                format!("session ID already exists: {}", id.as_str())
+            } else {
+                "session ID already exists".to_owned()
+            };
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, message).into());
+        }
+    }
+    {
+        let mut insert_metadata = transaction.prepare(
+            "INSERT INTO session_metadata(session_id, parent_session_id, started_at, ended_at) \
+             VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        for (id, metadata, _) in &sessions {
+            insert_metadata.execute(params![
+                id.as_str(),
+                metadata.parent_session_id.as_ref().map(SessionId::as_str),
+                metadata.started_at,
+                metadata.ended_at,
+            ])?;
         }
     }
     {
         let mut insert =
             transaction.prepare("INSERT INTO messages(session_id, payload) VALUES (?1, ?2)")?;
-        for (id, messages) in &sessions {
+        for (id, _, messages) in &sessions {
             for message in messages {
                 insert.execute(params![id.as_str(), serde_json::to_string(message)?])?;
             }
@@ -358,7 +451,7 @@ pub fn import_python_sessions(
     drop(locks);
     Ok(sessions
         .into_iter()
-        .map(|(id, messages)| (id, messages.len()))
+        .map(|(id, _, messages)| (id, messages.len()))
         .collect())
 }
 
@@ -586,6 +679,12 @@ CREATE INDEX IF NOT EXISTS messages_by_session
 CREATE TABLE IF NOT EXISTS started_tools (
     session_id TEXT PRIMARY KEY NOT NULL,
     call_id TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS session_metadata (
+    session_id TEXT PRIMARY KEY NOT NULL,
+    parent_session_id TEXT,
+    started_at REAL,
+    ended_at REAL
 );";
 
 fn initialize_session_schema(connection: &Connection) -> rusqlite::Result<()> {

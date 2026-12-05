@@ -12,6 +12,7 @@ import warnings
 UPSTREAM = "403e21026342e4fb5856fee10926213e10b9e678"
 SESSION = "20260103_040506_ab12cd"
 SECONDARY_SESSION = "20260104_040506_cd34ef"
+PARENT_SESSION = "20260102_030405_ef56ab"
 
 
 def run(binary, state, profile, *arguments):
@@ -30,7 +31,8 @@ def create_python_snapshot(snapshot, live_db, upstream):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)
         with hermes_state.SessionDB(db_path=live_db) as database:
-            database.create_session(SESSION, "cli")
+            database.create_session(PARENT_SESSION, "cli")
+            database.create_session(SESSION, "cli", parent_session_id=PARENT_SESSION)
             database.append_message(SESSION, "user", "  question δ  ")
             database.append_message(SESSION, "assistant", "answer\nsecond line")
             database.append_message(SESSION, "user", "follow-up")
@@ -52,9 +54,10 @@ def create_python_snapshot(snapshot, live_db, upstream):
             database.append_message(
                 SESSION, "tool", "lookup result", tool_call_id="call-a", tool_name="lookup"
             )
-            database.create_session(SECONDARY_SESSION, "cli")
+            database.create_session(SECONDARY_SESSION, "cli", parent_session_id=SESSION)
             database.append_message(SECONDARY_SESSION, "user", "second conversation")
             database.append_message(SECONDARY_SESSION, "assistant", "second answer")
+            database.end_session(SECONDARY_SESSION, "metadata-fixture")
             database.create_session("unsupported-session", "cli")
             database.append_message("unsupported-session", "tool", "tool output")
             database.create_session("pending-session", "cli")
@@ -105,6 +108,14 @@ def create_python_snapshot(snapshot, live_db, upstream):
                 {"role": row["role"], "content": row["content"]}
                 for row in database.get_messages(SECONDARY_SESSION)
             ]
+            expected_metadata = {}
+            for session_id in (SESSION, SECONDARY_SESSION):
+                record = database.get_session(session_id)
+                expected_metadata[session_id] = {
+                    "parent_session_id": record["parent_session_id"],
+                    "started_at": record["started_at"],
+                    "ended_at": record["ended_at"],
+                }
 
     # Make the operator input a standalone SQLite backup, not a live Hermes store.
     source_connection = sqlite3.connect(live_db)
@@ -118,17 +129,41 @@ def create_python_snapshot(snapshot, live_db, upstream):
     connection = sqlite3.connect(f"file:{snapshot}?mode=ro", uri=True)
     session_columns = {row[1] for row in connection.execute("PRAGMA table_info(sessions)")}
     message_columns = {row[1] for row in connection.execute("PRAGMA table_info(messages)")}
-    if not {"id", "source", "started_at"} <= session_columns:
-        raise AssertionError("Python fixture does not have the pinned sessions schema")
+    if not {"id", "source", "started_at", "parent_session_id", "ended_at"} <= session_columns:
+        raise AssertionError("Python fixture does not have the pinned lineage and timestamp schema")
     if not {"id", "session_id", "role", "content", "timestamp", "tool_calls"} <= message_columns:
         raise AssertionError("Python fixture does not have the pinned messages schema")
     rows = connection.execute(
         "SELECT role, content FROM messages WHERE session_id = ? ORDER BY id", (SESSION,)
     ).fetchall()
+    for session_id, expected_record in expected_metadata.items():
+        source_record = connection.execute(
+            "SELECT parent_session_id, started_at, ended_at FROM sessions WHERE id = ?",
+            (session_id,),
+        ).fetchone()
+        source_metadata = {
+            "parent_session_id": source_record[0],
+            "started_at": source_record[1],
+            "ended_at": source_record[2],
+        }
+        if source_metadata != expected_record:
+            raise AssertionError(f"pinned API and SQLite metadata disagree for {session_id}")
     connection.close()
     if [role for role, _content in rows] != [row["role"] for row in reference_rows]:
         raise AssertionError("Python API and pinned SQLite message order disagree")
-    return expected, expected_secondary
+    return expected, expected_secondary, expected_metadata
+
+
+def read_session_metadata(database, session_id):
+    connection = sqlite3.connect(database)
+    row = connection.execute(
+        "SELECT parent_session_id, started_at, ended_at FROM session_metadata WHERE session_id = ?",
+        (session_id,),
+    ).fetchone()
+    connection.close()
+    if row is None:
+        raise AssertionError(f"missing imported metadata for {session_id}")
+    return {"parent_session_id": row[0], "started_at": row[1], "ended_at": row[2]}
 
 
 def input_directory_state(path):
@@ -159,7 +194,7 @@ def main():
     input_dir = workspace / "operator-snapshot"
     input_dir.mkdir()
     source = input_dir / "python-state.sqlite3"
-    expected, expected_secondary = create_python_snapshot(source, live_db, upstream)
+    expected, expected_secondary, expected_metadata = create_python_snapshot(source, live_db, upstream)
     original_source_state = input_directory_state(source)
     if original_source_state[0] != [source.name]:
         raise AssertionError("Python backup is not a standalone SQLite snapshot")
@@ -175,6 +210,12 @@ def main():
             sequence INTEGER PRIMARY KEY,
             session_id TEXT NOT NULL,
             payload TEXT NOT NULL
+        );
+        CREATE TABLE session_metadata (
+            session_id TEXT PRIMARY KEY NOT NULL,
+            parent_session_id TEXT,
+            started_at REAL,
+            ended_at REAL
         );
         CREATE TRIGGER fail_final_message BEFORE INSERT ON messages
         WHEN NEW.payload LIKE '%answer%'
@@ -204,11 +245,16 @@ def main():
     partial = connection.execute(
         "SELECT COUNT(*) FROM messages WHERE session_id = ?", (SESSION,)
     ).fetchone()[0]
+    metadata_partial = connection.execute(
+        "SELECT COUNT(*) FROM session_metadata WHERE session_id = ?", (SESSION,)
+    ).fetchone()[0]
     connection.execute("DROP TRIGGER fail_final_message")
     connection.commit()
     connection.close()
     if partial != 0:
         raise AssertionError("failed transaction left a partial destination transcript")
+    if metadata_partial != 0:
+        raise AssertionError("failed single-session import left partial metadata")
 
     imported = run(binary, state, "imported", "import-session", "--source", source, "--session", SESSION)
     if imported.returncode != 0:
@@ -216,6 +262,8 @@ def main():
     result = json.loads(imported.stdout)
     if result != {"success": True, "session_id": SESSION, "messages_imported": len(expected)}:
         raise AssertionError(f"unexpected import result: {result!r}")
+    if read_session_metadata(db, SESSION) != expected_metadata[SESSION]:
+        raise AssertionError("single-session import changed pinned lineage or timestamp metadata")
 
     transcript = run(binary, state, "imported", "transcript", SESSION)
     if transcript.returncode != 0:
@@ -269,6 +317,12 @@ def main():
             session_id TEXT PRIMARY KEY NOT NULL,
             call_id TEXT NOT NULL
         );
+        CREATE TABLE session_metadata (
+            session_id TEXT PRIMARY KEY NOT NULL,
+            parent_session_id TEXT,
+            started_at REAL,
+            ended_at REAL
+        );
         CREATE TRIGGER reject_second BEFORE INSERT ON messages
         WHEN NEW.session_id = '20260104_040506_cd34ef'
         BEGIN SELECT RAISE(ABORT, 'injected batch failure'); END;
@@ -286,9 +340,13 @@ def main():
         "SELECT COUNT(*) FROM messages WHERE session_id IN (?, ?)",
         (SESSION, SECONDARY_SESSION),
     ).fetchone()[0]
+    metadata_partial_batch = connection.execute(
+        "SELECT COUNT(*) FROM session_metadata WHERE session_id IN (?, ?)",
+        (SESSION, SECONDARY_SESSION),
+    ).fetchone()[0]
     connection.close()
-    if partial_batch != 0:
-        raise AssertionError("failed multi-session transaction left a partial import")
+    if partial_batch != 0 or metadata_partial_batch != 0:
+        raise AssertionError("failed multi-session transaction left partial messages or metadata")
 
     batch_profile = run(binary, state, "default", "profile", "create", "batch-check")
     if batch_profile.returncode != 0:
@@ -315,6 +373,10 @@ def main():
         transcript = run(binary, state, "batch-check", "transcript", session_id)
         if transcript.returncode != 0 or json.loads(transcript.stdout) != transcript_expected:
             raise AssertionError(f"multi-session transcript mismatch for {session_id}")
+        if read_session_metadata(
+            state / "profiles" / "batch-check" / "sessions.sqlite3", session_id
+        ) != expected_metadata[session_id]:
+            raise AssertionError(f"multi-session metadata mismatch for {session_id}")
     # The first profile has not received the secondary session imported into batch-check.
     imported_db = sqlite3.connect(state / "profiles" / "imported" / "sessions.sqlite3")
     isolated_count = imported_db.execute(
@@ -362,7 +424,7 @@ def main():
         raise AssertionError("structured multimodal content was not clearly refused")
     if input_directory_state(source) != original_source_state:
         raise AssertionError("source snapshot directory entries or bytes changed during import")
-    print("Single and multi-session text/tool-batch imports match pinned Python SessionDB; exact IDs, arguments, preamble, result order, no-replay resume, atomic rollback, profile isolation, duplicate and sidecar refusal, malformed/pending/orphan rejection, and unchanged source entries/bytes passed.")
+    print("Single and multi-session imports match pinned Python SessionDB; lineage and timestamps, exact IDs, tool arguments/order, resume, atomic message/metadata rollback, profile isolation, refusals, and unchanged source entries/bytes passed.")
 
 
 if __name__ == "__main__":

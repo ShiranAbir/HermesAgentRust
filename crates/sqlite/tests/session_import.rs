@@ -2,7 +2,9 @@ use std::str::FromStr;
 
 use hermes_contracts::{Message, SessionId};
 use hermes_runtime::Session;
-use hermes_sqlite::{SqliteSession, import_python_sessions, read_python_session};
+use hermes_sqlite::{
+    SqliteSession, import_python_session, import_python_sessions, read_python_session,
+};
 use rusqlite::{Connection, params};
 use tempfile::TempDir;
 
@@ -10,7 +12,7 @@ fn create_snapshot(path: &std::path::Path, rows: &[(i64, &str, Option<&str>)]) {
     let connection = Connection::open(path).unwrap();
     connection
         .execute_batch(
-            "CREATE TABLE sessions (id TEXT PRIMARY KEY, started_at REAL NOT NULL);
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, started_at REAL NOT NULL, parent_session_id TEXT, ended_at REAL);
              CREATE TABLE messages (
                  id INTEGER PRIMARY KEY,
                  session_id TEXT NOT NULL,
@@ -149,6 +151,72 @@ async fn imports_ordered_text_with_exact_session_id_and_refuses_duplicates() {
             .to_string()
             .contains("session ID already exists")
     );
+}
+
+#[test]
+fn single_import_stores_typed_lineage_and_timestamps() {
+    let temp = TempDir::new().unwrap();
+    let source = temp.path().join("python-snapshot.sqlite3");
+    create_snapshot(&source, &[(12, "user", Some("message"))]);
+    let parent = SessionId::from_str("20260102_030405_ef56ab").unwrap();
+    Connection::open(&source)
+        .unwrap()
+        .execute(
+            "UPDATE sessions SET parent_session_id = ?1, ended_at = ?2 WHERE id = ?3",
+            params![parent.as_str(), 9.5, "20260103_040506_ab12cd"],
+        )
+        .unwrap();
+    let id = SessionId::from_str("20260103_040506_ab12cd").unwrap();
+    let root = temp.path().join("rust-profile");
+    assert_eq!(import_python_session(&source, &root, &id).unwrap(), 1);
+
+    let connection = Connection::open(root.join("sessions.sqlite3")).unwrap();
+    let metadata: (Option<String>, Option<f64>, Option<f64>) = connection
+        .query_row(
+            "SELECT parent_session_id, started_at, ended_at FROM session_metadata WHERE session_id = ?1",
+            [id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(metadata, (Some(parent.to_string()), Some(1.0), Some(9.5)));
+    let message_count: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE session_id = ?1",
+            [id.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(message_count, 1);
+}
+
+#[test]
+fn snapshots_without_optional_metadata_columns_import_null_metadata() {
+    let temp = TempDir::new().unwrap();
+    let source = temp.path().join("legacy-snapshot.sqlite3");
+    let connection = Connection::open(&source).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY);
+             CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT);
+             INSERT INTO sessions(id) VALUES ('20260103_040506_ab12cd');
+             INSERT INTO messages(id, session_id, role, content)
+                 VALUES (1, '20260103_040506_ab12cd', 'user', 'legacy text');",
+        )
+        .unwrap();
+    drop(connection);
+
+    let id = SessionId::from_str("20260103_040506_ab12cd").unwrap();
+    let root = temp.path().join("rust-profile");
+    assert_eq!(import_python_session(&source, &root, &id).unwrap(), 1);
+    let connection = Connection::open(root.join("sessions.sqlite3")).unwrap();
+    let metadata: (Option<String>, Option<f64>, Option<f64>) = connection
+        .query_row(
+            "SELECT parent_session_id, started_at, ended_at FROM session_metadata WHERE session_id = ?1",
+            [id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(metadata, (None, None, None));
 }
 
 #[test]
@@ -346,15 +414,47 @@ async fn imports_multiple_sessions_atomically_and_keeps_profiles_independent() {
     let source = temp.path().join("python-snapshot.sqlite3");
     create_snapshot(&source, &[(10, "user", Some("first session"))]);
     add_snapshot_session(&source, "20260104_040506_cd34ef", 20, "second session");
+    let first_id = "20260103_040506_ab12cd";
+    let second_id = "20260104_040506_cd34ef";
+    Connection::open(&source)
+        .unwrap()
+        .execute_batch(
+            "UPDATE sessions SET parent_session_id = 'parent-id', ended_at = 3.5 WHERE id = '20260103_040506_ab12cd';
+             UPDATE sessions SET parent_session_id = '20260103_040506_ab12cd', ended_at = 4.5 WHERE id = '20260104_040506_cd34ef';",
+        )
+        .unwrap();
     let ids = [
-        SessionId::from_str("20260103_040506_ab12cd").unwrap(),
-        SessionId::from_str("20260104_040506_cd34ef").unwrap(),
+        SessionId::from_str(first_id).unwrap(),
+        SessionId::from_str(second_id).unwrap(),
     ];
 
     for profile in ["profile-a", "profile-b"] {
         let root = temp.path().join(profile);
         let imported = import_python_sessions(&source, &root, &ids).unwrap();
         assert_eq!(imported, vec![(ids[0].clone(), 1), (ids[1].clone(), 1)]);
+        let connection = Connection::open(root.join("sessions.sqlite3")).unwrap();
+        let first_metadata: (Option<String>, Option<f64>, Option<f64>) = connection
+            .query_row(
+                "SELECT parent_session_id, started_at, ended_at FROM session_metadata WHERE session_id = ?1",
+                [ids[0].as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        let second_metadata: (Option<String>, Option<f64>, Option<f64>) = connection
+            .query_row(
+                "SELECT parent_session_id, started_at, ended_at FROM session_metadata WHERE session_id = ?1",
+                [ids[1].as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            first_metadata,
+            (Some("parent-id".to_owned()), Some(1.0), Some(3.5))
+        );
+        assert_eq!(
+            second_metadata,
+            (Some(first_id.to_owned()), Some(2.0), Some(4.5))
+        );
         for (id, expected) in ids.iter().zip(["first session", "second session"]) {
             let session = SqliteSession::open(root.clone(), id.clone(), true)
                 .await
@@ -439,6 +539,12 @@ fn failed_batch_insert_rolls_back_every_selected_session() {
                 session_id TEXT PRIMARY KEY NOT NULL,
                 call_id TEXT NOT NULL
              );
+             CREATE TABLE session_metadata (
+                session_id TEXT PRIMARY KEY NOT NULL,
+                parent_session_id TEXT,
+                started_at REAL,
+                ended_at REAL
+             );
              CREATE TRIGGER reject_second BEFORE INSERT ON messages
              WHEN NEW.session_id = '20260104_040506_cd34ef'
              BEGIN SELECT RAISE(ABORT, 'injected batch failure'); END;",
@@ -452,6 +558,14 @@ fn failed_batch_insert_rolls_back_every_selected_session() {
     assert!(error.to_string().contains("injected batch failure"));
     let connection = Connection::open(destination_root.join("sessions.sqlite3")).unwrap();
     for id in [&first, &second] {
+        let metadata_count: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM session_metadata WHERE session_id = ?1",
+                [id.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(metadata_count, 0);
         let count: i64 = connection
             .query_row(
                 "SELECT COUNT(*) FROM messages WHERE session_id = ?1",

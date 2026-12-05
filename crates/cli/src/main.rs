@@ -26,7 +26,7 @@ use hermes_config::model::ModelConfig;
 use hermes_contracts::{SessionId, TurnEvent};
 use hermes_runtime::{Session, TurnInput, TurnLimits, run_turn};
 use hermes_sqlite::{
-    SqliteApprovalGrants, SqliteSession, import_python_sessions, read_python_session,
+    SqliteApprovalGrants, SqliteSession, import_python_session, import_python_sessions,
 };
 use model::{ChatModel, Completions, Messages, Responses};
 use profiles::Profiles;
@@ -360,21 +360,12 @@ async fn main() -> Result<()> {
         Action::ImportSession { source, session } => {
             let root = profiles.select(cli.profile.as_deref())?;
             let source_id = session.clone();
-            let messages =
-                tokio::task::spawn_blocking(move || read_python_session(&source, &source_id))
-                    .await?
-                    .map_err(anyhow::Error::from_boxed)
-                    .context("read Python session snapshot")?;
-            let count = messages.len();
-            let mut destination = SqliteSession::open(root, session.clone(), false)
-                .await
-                .map_err(anyhow::Error::from_boxed)
-                .context("open destination session")?;
-            destination
-                .append(&messages)
-                .await
-                .map_err(anyhow::Error::from_boxed)
-                .context("commit imported messages")?;
+            let count = tokio::task::spawn_blocking(move || {
+                import_python_session(&source, &root, &source_id)
+            })
+            .await?
+            .map_err(anyhow::Error::from_boxed)
+            .context("import Python session")?;
             let mut stdout = io::stdout().lock();
             serde_json::to_writer(
                 &mut stdout,
