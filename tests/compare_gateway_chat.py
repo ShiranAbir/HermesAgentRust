@@ -751,6 +751,192 @@ def compare_derived_ids(upstream, binary, root):
         thread.join(timeout=2)
 
 
+IDEM_REFERENCE = r"""
+import asyncio
+import json
+import sys
+from types import MethodType
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+from gateway.config import PlatformConfig
+from gateway.platforms.api_server import APIServerAdapter
+
+key, scenarios = json.loads(sys.argv[1])
+adapter = APIServerAdapter(PlatformConfig(enabled=True, extra={"key": key}))
+adapter._model_name = "profile-model"
+calls = []
+
+async def implicit(self, request, session_id):
+    return session_id, None
+
+def select_route(self, body, **kwargs):
+    return None, {}, None
+
+async def no_session_store(self):
+    return None
+
+async def run_agent(self, **kwargs):
+    number = len(calls)
+    calls.append(number)
+    await asyncio.sleep(0.4)
+    return ({"final_response": f"Answer {number}", "completed": True,
+             "session_id": kwargs["session_id"]},
+            {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2})
+
+adapter._implicit_chat_session = MethodType(implicit, adapter)
+adapter._select_request_route = MethodType(select_route, adapter)
+adapter._ensure_store_async = MethodType(no_session_store, adapter)
+adapter._run_agent = MethodType(run_agent, adapter)
+app = web.Application()
+app.router.add_post("/v1/chat/completions", adapter._handle_chat_completions)
+
+async def main():
+    out = []
+    async with TestClient(TestServer(app)) as client:
+        async def send(item):
+            response = await client.post("/v1/chat/completions",
+                json={"messages": [{"role": "user", "content": item["prompt"]}]},
+                headers={"Authorization": f"Bearer {key}", **item["headers"]})
+            payload = await response.json()
+            shown = (payload["choices"][0]["message"]["content"]
+                     if response.status == 200 else payload)
+            return [response.status, shown, response.headers.get("X-Hermes-Session-Key"),
+                    response.headers.get("X-Hermes-Session-Id")]
+        for scenario in scenarios:
+            before = len(calls)
+            if scenario["concurrent"]:
+                results = await asyncio.gather(*(send(i) for i in scenario["requests"]))
+            else:
+                results = [await send(i) for i in scenario["requests"]]
+            out.append([scenario["name"], list(results), len(calls) - before])
+    print(json.dumps(out))
+
+asyncio.run(main())
+"""
+
+
+def idem_scenarios():
+    keyed = {"Idempotency-Key": "retry-1"}
+    same = [{"prompt": "Hello", "headers": keyed}] * 2
+    return [
+        {"name": "replay", "concurrent": False, "requests": same},
+        {"name": "other body under the same key", "concurrent": False, "requests": [
+            {"prompt": "Other", "headers": keyed}, {"prompt": "Other", "headers": keyed},
+            {"prompt": "Hello", "headers": keyed}]},
+        {"name": "no key and empty key", "concurrent": False, "requests": [
+            {"prompt": "Hello", "headers": {}}, {"prompt": "Hello", "headers": {}},
+            {"prompt": "Hello", "headers": {"Idempotency-Key": ""}}]},
+        {"name": "distinct keys", "concurrent": False, "requests": [
+            {"prompt": "Hello", "headers": {"Idempotency-Key": "a"}},
+            {"prompt": "Hello", "headers": {"Idempotency-Key": "b"}}]},
+        {"name": "concurrent duplicates", "concurrent": True, "requests": [
+            {"prompt": "Hello", "headers": {"Idempotency-Key": "burst"}}] * 4},
+        {"name": "session key", "concurrent": False, "requests": [
+            {"prompt": "Hello", "headers": {"X-Hermes-Session-Key": "  channel-7 "}},
+            {"prompt": "Hello", "headers": {"X-Hermes-Session-Key": "   "}},
+            {"prompt": "Hello", "headers": {"X-Hermes-Session-Key": "k" * 256}},
+            {"prompt": "Hello", "headers": {"X-Hermes-Session-Key": "k" * 257}},
+            {"prompt": "Hello", "headers": {"X-Hermes-Session-Key": "café"}},
+            {"prompt": "Hello", "headers": {"X-Hermes-Session-Key": "k" * 257,
+                                             "X-Hermes-Session-Id": "api-0000000000000000"}}]},
+    ]
+
+
+class CountingHandler(BaseHTTPRequestHandler):
+    count = 0
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        cls = type(self)
+        number = cls.count
+        cls.count += 1
+        payload = json.dumps({"choices": [{"message": {
+            "role": "assistant", "content": f"Answer {number}"}, "finish_reason": "stop"}]}).encode()
+        import time
+        time.sleep(0.4)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, *_args):
+        pass
+
+
+def compare_idempotency(upstream, binary, root):
+    """Replay, conflict, concurrency and session-key behavior against the pinned adapter."""
+    scenarios = idem_scenarios()
+    expected = json.loads(subprocess.check_output(
+        [sys.executable, "-c", IDEM_REFERENCE, json.dumps([KEY, scenarios])],
+        cwd=upstream, env=reference_env(root), text=True, timeout=120,
+    ))
+    CountingHandler.count = 0
+    provider = ThreadingHTTPServer(("127.0.0.1", 0), CountingHandler)
+    thread = Thread(target=provider.serve_forever, daemon=True)
+    thread.start()
+    state = root / "rust-idem"
+    profile = state / "profiles" / PROFILE
+    profile.mkdir(parents=True)
+    (profile / "config.yaml").write_text(
+        f"model:\n  default: {MODEL}\n  base_url: http://127.0.0.1:{provider.server_port}/v1/\n"
+        + NO_TOOLS,
+        encoding="utf-8",
+    )
+    env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT") if key in os.environ}
+    env.update(API_SERVER_HOST="127.0.0.1", API_SERVER_PORT="0", API_SERVER_KEY=KEY,
+               HERMES_CHAT_COMPLETIONS_API_KEY="synthetic-provider-key")
+    process = subprocess.Popen(
+        [str(binary), "--state-dir", str(state), "--profile", PROFILE, "gateway"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+    )
+
+    def send(base, item):
+        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {KEY}",
+                   **{k: v.encode("utf-8").decode("latin-1") for k, v in item["headers"].items()}}
+        payload = json.dumps({"messages": [{"role": "user", "content": item["prompt"]}]}).encode()
+        try:
+            response = urlopen(Request(base + "/v1/chat/completions", data=payload,
+                                       headers=headers), timeout=30)
+        except HTTPError as error:
+            response = error
+        with response:
+            body = json.loads(response.read())
+            shown = (body["choices"][0]["message"]["content"]
+                     if response.status == 200 else body)
+            key = response.headers.get("X-Hermes-Session-Key")
+            if key is not None:
+                key = key.encode("latin-1").decode("utf-8")
+            return [response.status, shown, key, response.headers.get("X-Hermes-Session-Id")]
+
+    try:
+        base = process.stdout.readline().strip().removeprefix("Gateway API listening at ")
+        for want, scenario in zip(expected, scenarios):
+            before = CountingHandler.count
+            if scenario["concurrent"]:
+                results = [None] * len(scenario["requests"])
+
+                def run(index, item):
+                    results[index] = send(base, item)
+                threads = [Thread(target=run, args=(i, item))
+                           for i, item in enumerate(scenario["requests"])]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
+            else:
+                results = [send(base, item) for item in scenario["requests"]]
+            name = want[0]
+            check_equal(f"idempotency {name}: responses", [list(r) for r in results], want[1])
+            check_equal(f"idempotency {name}: model calls", CountingHandler.count - before, want[2])
+    finally:
+        process.kill()
+        process.wait()
+        provider.shutdown()
+        provider.server_close()
+        thread.join(timeout=2)
+
+
 TOOL_CALLS = [
     {"id": "call_1", "name": "read_file", "args": {"path": "dir/note.txt"}},
     {"id": "call_2", "name": "read_file", "args": {"path": "dir/note.txt", "offset": 2, "limit": 3}},
@@ -965,6 +1151,9 @@ def main():
         tools_root = Path(directory) / "tools"
         tools_root.mkdir()
         compare_tool_progress(upstream, binary, tools_root)
+        idem_root = Path(directory) / "idem"
+        idem_root.mkdir()
+        compare_idempotency(upstream, binary, idem_root)
     print("Buffered and native provider SSE agree with the pinned Python chat writer.")
 
 
