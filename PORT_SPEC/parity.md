@@ -683,3 +683,10 @@ tests cover failure and same-session recovery. The pinned gateway comparison
 checks frame ordering, chunk shape, and session continuation. The terminal
 usage fields are zero in this slice. Provider usage in gateway responses,
 other streaming modes, and structured status events remain open.
+
+## Imported session lineage
+
+Single and batch Python snapshot imports store parent session IDs and start
+and end timestamps in the same transaction as messages. Older schemas can
+omit these columns. The pinned session-import comparison covers exact IDs,
+lineage, timestamp preservation, and rollback. Other metadata remains open.
