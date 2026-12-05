@@ -1174,7 +1174,12 @@ the durable usage accounting writes, so later calls keep adding to imported
 totals. They also carry `cwd`, `git_branch`, `git_repo_root`, `user_id`,
 `session_key`, `chat_id`, `chat_type`, `thread_id`, `display_name` and
 `origin_json`, and store `message_count` and `tool_call_count` derived from the
-imported messages as upstream's import does. Missing source columns stay NULL;
+imported messages as upstream's import does. Live appends keep both counters
+current inside the append transaction, as upstream's `_bump_session_counters`
+does: each message adds one to `message_count` and each assistant tool call adds
+one to `tool_call_count`. A session with no metadata row gets one stamped with
+`started_at`; NULL counters are recounted from the stored messages.
+`last_activity_at` heartbeats are not ported. Missing source columns stay NULL;
 a wrongly typed value (non-text, negative count, non-finite cost, invalid
 `origin_json`) rejects the whole import with an error naming the session and
 column. System prompt, model config, archive/pin flags, activity and
