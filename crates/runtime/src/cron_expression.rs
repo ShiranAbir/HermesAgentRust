@@ -128,6 +128,24 @@ pub struct CronExpression {
 }
 impl CronExpression {
     pub fn parse(expr: &str) -> Result<Self, CronError> {
+        // cron/jobs.py trims the user-entered schedule before storing it, and croniter's
+        // named schedules are case-insensitive. Keep only the aliases that expand to
+        // expressions supported by this five-field parser.
+        let expr = expr.trim();
+        let expr = if expr.eq_ignore_ascii_case("@yearly") || expr.eq_ignore_ascii_case("@annually")
+        {
+            "0 0 1 1 *"
+        } else if expr.eq_ignore_ascii_case("@monthly") {
+            "0 0 1 * *"
+        } else if expr.eq_ignore_ascii_case("@weekly") {
+            "0 0 * * 0"
+        } else if expr.eq_ignore_ascii_case("@daily") || expr.eq_ignore_ascii_case("@midnight") {
+            "0 0 * * *"
+        } else if expr.eq_ignore_ascii_case("@hourly") {
+            "0 * * * *"
+        } else {
+            expr
+        };
         let fields: Vec<_> = expr.split_whitespace().collect();
         if fields.len() != 5 {
             return Err(CronError::InvalidExpression);

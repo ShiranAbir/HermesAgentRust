@@ -36,8 +36,18 @@ cases = [
     ('0 9 * * mon/2', '2026-01-01T00:00:00+00:00', 'UTC'),
     ('0 9 * * MON,5', '2026-01-01T00:00:00+00:00', 'UTC'),
     ('0 9 * JAN-MAR *', '2026-04-01T00:00:00+00:00', 'UTC'),
+    ('@yearly', '2026-01-01T00:00:00+00:00', 'UTC'),
+    ('@annually', '2026-01-01T00:00:00+00:00', 'UTC'),
+    ('@monthly', '2026-02-01T00:00:00+00:00', 'UTC'),
+    ('@weekly', '2026-01-01T00:00:00+00:00', 'UTC'),
+    ('@daily', '2026-01-01T00:00:00+00:00', 'UTC'),
+    ('@midnight', '2026-01-01T00:00:00+00:00', 'UTC'),
+    ('@hourly', '2026-01-01T00:00:00+00:00', 'UTC'),
+    (' @DaIlY ', '2026-01-01T00:00:00+00:00', 'UTC'),
 ]
 def calculate(expr, stamp, name):
+    # Upstream parse_schedule strips the user's input before storing croniter's expression.
+    expr = expr.strip()
     base = datetime.fromisoformat(stamp)
     zone = ZoneInfo(name)
     it = croniter(expr, base.astimezone(zone).replace(tzinfo=None))
