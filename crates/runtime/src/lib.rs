@@ -293,6 +293,11 @@ pub async fn run_turn(
                 if let Ok(summary) = summary
                     && !summary.trim().is_empty()
                 {
+                    let summary = compaction::ground_summary_task_snapshot(
+                        &summary,
+                        &window.turns,
+                        policy.redact,
+                    );
                     let replacement = compaction::assemble(&transcript, &window, &summary);
                     let covered = stored_base + (transcript.len() - view_base);
                     let record = compaction::Compaction {

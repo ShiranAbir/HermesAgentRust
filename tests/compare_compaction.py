@@ -25,7 +25,10 @@ from tempfile import TemporaryDirectory
 
 TODAY = "2026-12-05"
 # Carries the no-user sentinel so the upstream provenance check accepts it for every scenario.
-SUMMARY_STUB = "## Historical Task Snapshot\nNone. This session contains no user-authored turns."
+SUMMARY_STUB = (
+    "## Historical Task Snapshot\nNone. This session contains no user-authored turns."
+    "\n\n## Goal\nAgent-authored content retained by task snapshot grounding."
+)
 FILLER = "The quick brown fox jumps over the lazy dog while compiling release notes. "
 
 
@@ -113,6 +116,22 @@ def oversized_tool_batch_sampling():
     return messages
 
 
+def long_latest_user_task():
+    messages = chat(50, 10)
+    messages[-2] = user('Please inspect "this request" carefully. ' + "more task details " * 250)
+    return messages
+
+
+def gateway_reply_context():
+    messages = chat(50, 10)
+    messages[-2] = user(
+        '[Triggering message id: 123]\n\n[Replying to your previous message: "'
+        + "quoted context " * 150
+        + '"]\n\nPlease answer the current question about compaction.'
+    )
+    return messages
+
+
 def unicode_chat():
     text = "Привет мир 你好世界 emoji \U0001F600 quote'\" back\\slash\ttab\nnewline "
     return [user(f"{index}: " + text * 120) if index % 2 == 0 else assistant(f"{index}: " + text * 120)
@@ -139,6 +158,8 @@ SCENARIOS = [
     ("oversized summary input", tool_flow(24, 70), {"context_length": 20000}),
     ("oversized tool batch sampling", oversized_tool_batch_sampling(), {"context_length": 20000}),
     ("oversized previous summary", oversized_previous_summary(), {"context_length": 20000}),
+    ("long latest user task", long_latest_user_task(), {"context_length": 20000}),
+    ("gateway reply context", gateway_reply_context(), {"context_length": 20000}),
     ("generic old tool result", generic_old_tool_result(), {"context_length": 20000}),
     ("trailing tool round", trailing_tool_round(22, 18), {"context_length": 20000}),
     ("unicode and quoting", unicode_chat(), {"context_length": 20000}),
@@ -281,6 +302,21 @@ def first_difference(left, right):
     return "equal"
 
 
+def historical_task_snapshot(messages):
+    for message in messages or []:
+        content = message.get("content")
+        if not isinstance(content, str):
+            continue
+        heading = "## Historical Task Snapshot\n"
+        start = content.find(heading)
+        if start < 0:
+            continue
+        end = content.find("\n## ", start + len(heading))
+        snapshot = content[start:] if end < 0 else content[start:end]
+        return snapshot.split("--- END OF CONTEXT SUMMARY", 1)[0].rstrip()
+    return None
+
+
 def compare(name, messages, settings, module, binary, directory, summary_body):
     py = run_python(module, messages, settings, summary_body)
     rs = run_rust(binary, directory, messages, settings)
@@ -301,6 +337,10 @@ def compare(name, messages, settings, module, binary, directory, summary_body):
         want = normalized(py["compacted"], *args)
         got = normalized(from_rust(rs["compacted"]), *args)
         assert want == got, f"{name}: kept messages differ\nPython: {json.dumps(want, indent=1)[:3000]}\nRust: {json.dumps(got, indent=1)[:3000]}"
+        py_snapshot = historical_task_snapshot(py["compacted"])
+        if py_snapshot and "User asked (deterministic, from compacted turns):" in py_snapshot:
+            rs_snapshot = historical_task_snapshot(from_rust(rs["compacted"]))
+            assert py_snapshot == rs_snapshot, f"{name}: task snapshot differs\nPython: {py_snapshot!r}\nRust: {rs_snapshot!r}"
         assert py["request"] == rs["request"], f"{name}: summary request differs: {first_difference(py['request'], rs['request'])}"
     return py, rs
 

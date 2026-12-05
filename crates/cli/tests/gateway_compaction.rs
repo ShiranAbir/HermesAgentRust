@@ -73,7 +73,7 @@ fn completion(text: &str) -> Value {
 #[tokio::test]
 async fn gateway_turn_summarizes_long_client_history_before_the_model_call() {
     let (address, task) = provider(vec![
-        completion("## Historical Task Snapshot\nGATEWAY SUMMARY"),
+        completion("## Historical Task Snapshot\nMODEL TASK GUESS\n\n## Goal\nGATEWAY SUMMARY"),
         completion("final answer"),
     ])
     .await;
@@ -146,6 +146,9 @@ async fn gateway_turn_summarizes_long_client_history_before_the_model_call() {
     assert!(requests[0].get("tools").is_none());
     let model_call = requests[1]["messages"].as_array().unwrap();
     assert!(model_call.len() < messages.len());
-    assert!(requests[1].to_string().contains("GATEWAY SUMMARY"));
+    let compacted_request = requests[1].to_string();
+    assert!(compacted_request.contains("GATEWAY SUMMARY"));
+    assert!(compacted_request.contains("User asked (deterministic, from compacted turns)"));
+    assert!(!compacted_request.contains("MODEL TASK GUESS"));
     assert_eq!(model_call.last().unwrap()["content"], "the latest question");
 }

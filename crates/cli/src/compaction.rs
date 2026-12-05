@@ -72,6 +72,14 @@ pub fn plan(args: PlanArgs) -> Result<()> {
         )?),
         _ => None,
     };
+    let compacted = window.as_ref().map(|window| {
+        let summary = compaction::ground_summary_task_snapshot(
+            "## Historical Task Snapshot\nNone. This session contains no user-authored turns.\n\n## Goal\nAgent-authored content retained by task snapshot grounding.",
+            &window.turns,
+            policy.redact,
+        );
+        compaction::assemble(&messages, window, &summary)
+    });
     let report = json!({
         "wire_body": wire_body,
         "threshold_tokens": policy.threshold_tokens(),
@@ -85,9 +93,7 @@ pub fn plan(args: PlanArgs) -> Result<()> {
             "previous_summary": window.previous_summary,
         })),
         "request": request,
-        "compacted": window.as_ref().map(|window| {
-            compaction::assemble(&messages, window, "SUMMARY BODY")
-        }),
+        "compacted": compacted,
     });
     let mut stdout = io::stdout().lock();
     serde_json::to_writer(&mut stdout, &report)?;
