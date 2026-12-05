@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use hermes_contracts::{Message, SessionId};
+use hermes_runtime::compaction::Compaction;
 use hermes_runtime::{AdapterError, Session};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
@@ -748,6 +749,14 @@ const SESSION_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS messages_by_session
     ON messages(session_id, sequence);
+CREATE TABLE IF NOT EXISTS compactions (
+    sequence INTEGER PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    covered INTEGER NOT NULL,
+    payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS compactions_by_session
+    ON compactions(session_id, sequence);
 CREATE TABLE IF NOT EXISTS started_tools (
     session_id TEXT PRIMARY KEY NOT NULL,
     call_id TEXT NOT NULL
@@ -929,6 +938,47 @@ impl Session for SqliteSession {
 
     async fn append(&mut self, messages: &[Message]) -> Result<(), AdapterError> {
         self.write_messages(messages, None).await
+    }
+
+    async fn compaction(&self) -> Result<Option<Compaction>, AdapterError> {
+        let path = self.db_path.clone();
+        let id = self.id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let connection = connect(&path)?;
+            let row = connection
+                .query_row(
+                    "SELECT covered, payload FROM compactions WHERE session_id = ?1 \
+                     ORDER BY sequence DESC LIMIT 1",
+                    [id],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+                )
+                .optional()?;
+            row.map(|(covered, payload)| {
+                Ok(Compaction {
+                    covered: usize::try_from(covered)?,
+                    messages: serde_json::from_str(&payload)?,
+                })
+            })
+            .transpose()
+        })
+        .await?
+    }
+
+    async fn save_compaction(&mut self, compaction: &Compaction) -> Result<(), AdapterError> {
+        let path = self.db_path.clone();
+        let id = self.id.to_string();
+        let covered = i64::try_from(compaction.covered)?;
+        let payload = serde_json::to_string(&compaction.messages)?;
+        let lock = Arc::clone(&self.lock);
+        tokio::task::spawn_blocking(move || {
+            let _lock = lock;
+            connect(&path)?.execute(
+                "INSERT INTO compactions(session_id, covered, payload) VALUES (?1, ?2, ?3)",
+                params![id, covered, payload],
+            )?;
+            Ok(())
+        })
+        .await?
     }
 
     async fn started_tool(&self) -> Result<Option<String>, AdapterError> {

@@ -93,6 +93,7 @@ fn limits() -> TurnLimits {
     TurnLimits {
         max_model_calls: 2,
         timeout: Duration::from_secs(5),
+        compaction: None,
     }
 }
 

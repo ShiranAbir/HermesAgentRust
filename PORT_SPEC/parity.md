@@ -18,6 +18,7 @@ for every verified row.
 | Responses reasoning controls | `agent/transports/codex.py` (`_resolve_reasoning`, `_reasoning_fields`), `agent/reasoning_effort.py` (`clamp_effort`, `codex_supported_efforts`), `hermes_constants.py` (`parse_reasoning_effort`, `resolve_reasoning_config`), `agent/turn_empty_response.py` (thinking-only retry hint) and `agent/codex_responses_adapter.py` (`_ReplayItem` ordering) at `403e21026342e4fb5856fee10926213e10b9e678` | `provider::responses_reasoning_fields_follow_profile_effort`, `provider::{buffered,streamed}_responses_keeps_reasoning_only_turns`, `provider::responses_reasoning_only_turns_fail_after_nudges_are_exhausted`, `provider::{buffered,streamed}_responses_replays_reasoning_after_call_by_output_index`; `tests/compare_codex_responses.py` (`--reasoning-effort`, `--scenario order`, `--scenario thinking-only`) and `compare_codex_responses_stream.py --reasoning-effort` | Generic route only; no `reasoning_overrides`, profile-declared vocabularies, `reasoning.context`, xAI/profile-reasoning routes, or Codex backend |
 | Buffered generic Responses turns | `agent/transports/codex.py`, `agent/codex_responses_adapter.py` at `403e21026342e4fb5856fee10926213e10b9e678` | `provider::codex_responses_preserves_preamble_and_replays_function_output`; `tests/compare_codex_responses.py` compares input conversion, tool schemas, normalization, and replay against the pinned transport | Implemented in scratch; buffered generic route only |
 | Streamed generic Responses turns | `agent/transports/codex.py`, `agent/codex_runtime.py` at `403e21026342e4fb5856fee10926213e10b9e678` | `provider::streamed_codex_responses_*`; `tests/compare_codex_responses_stream.py` compares streamed input, terminal assembly, calls, and text with the pinned transport/assembler | Implemented in scratch; generic SSE slice |
+| Context compaction (trigger, window, summary request, replacement history) | `agent/context_compressor.py` (`_compute_threshold_tokens`, `_find_tail_cut_by_tokens`, `_scan_window_handoffs`, `_build_summary_prompt`, `_summary_placement`, `_sanitize_tool_pairs`), `agent/model_metadata.py` (`estimate_messages_tokens_rough`), `agent/context_compressor_typed_input.py`, `hermes_cli/config_defaults.py` (`compression.*`) at `403e21026342e4fb5856fee10926213e10b9e678` | `crates/runtime/tests/compaction.rs`, `crates/cli/tests/compaction.rs`; `tests/compare_compaction.py` runs the pinned `ContextCompressor` (lean mode) and `hermes compaction plan` over 16 transcripts and compares threshold, tail budget, token estimate, should-compress, window bounds, kept messages with summary placement, and the exact summarizer request (incl. iterative update) | Implemented for the default lean strategy on Chat Completions; `legacy` tail mode, pre-summary tool-result pruning, input sampling above 160K chars, post-summary snapshot/anchor/recovery sections, static fallback on summary failure, anti-thrash cooldowns, micro and native compaction, images, system-prompt and tool-schema overhead in the estimate, and Anthropic/Responses summary requests are open |
 | Providers, routing, context, memory, delegation | `agent/`, `providers/`, `plugins/` | Request and event replay, retry limits, cancellation, context and budget boundaries | Planned |
 | Tools, approvals, execution backends | `tools/`, `approval/`, `terminal_backends/` | Catalog and result contracts, admission, capability scope, process cleanup | Planned |
 | Gateway, adapters, service APIs, ACP, scheduling | `gateway/`, `tui_gateway/`, `acp_adapter/`, `cron/` | Identity, auth, framing, replay, duplicate delivery, job claims, restart | Planned |
@@ -1104,3 +1105,39 @@ after `line_trimmed` fails (their match sets are subsets of it), so they are not
 ported separately. `block_anchor`, `context_aware`, upstream's quote/backslash
 escape-drift checks for non-exact strategies, and the Unicode-whitespace
 hard-wrap subset remain open.
+
+## Context compaction
+
+Rust compacts model history with the pinned upstream default (lean tail mode).
+Config keys are `compression.enabled`, `threshold` (0.50), `threshold_tokens`,
+`protect_first_n` (3), `protect_last_n` (20) and `model.context_length`
+(256,000 when unset, upstream's fallback) and `model.max_tokens`. Before each
+model call the runtime estimates the history like `estimate_messages_tokens_rough`
+(ceil UTF-8 bytes / 4 over each upstream-shaped message dict, CJK counted per
+character) and compacts at `threshold_tokens`: the ratio is floored at 0.75
+below a 512K window, the 64K minimum is capped at 85% of the input window, and
+`threshold_tokens` lowers it.
+
+The window keeps the first `protect_first_n` messages (none after a prior
+handoff), a tail sized by the lean budget (2.5% of the window, clamped to
+10K-25K tokens and to half the trigger), anchors on the newest user turn and
+assistant reply, and never splits a tool-call group. The summarizer receives
+`[system, typed turns..., user]` with no tools: real roles are preserved so tool
+output cannot pose as a user turn. The reply becomes a handoff row with the
+upstream prefix and end marker, placed to alternate roles or merged into the
+first tail row. Orphaned tool results are dropped and unanswered calls stripped.
+
+The replacement history is stored in a `compactions` table next to the
+unchanged `messages` rows; `transcript` still shows every row. A resumed
+session reads the newest compaction plus the rows after it. One compaction is
+attempted per turn; a failed summary leaves history unchanged. Compare with:
+
+```sh
+cargo build --locked -p hermes-cli
+/tmp/hermes-venv-gw/bin/python tests/compare_compaction.py \
+  --upstream /path/to/hermes-upstream --rust-binary target/debug/hermes
+```
+
+Other upstream strategies are recorded as open: `tail_mode: legacy`
+(0.20 x threshold tail), micro-compaction, native Responses compaction,
+external context engines and per-model `model_thresholds`.

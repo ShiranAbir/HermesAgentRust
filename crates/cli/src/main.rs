@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod compaction;
 mod cron_list;
 mod directory;
 mod fixture;
@@ -86,6 +87,11 @@ enum Action {
     },
     /// Inspect a Rust session transcript as JSON.
     Transcript { session: SessionId },
+    /// Inspect context compaction decisions.
+    Compaction {
+        #[command(subcommand)]
+        action: CompactionAction,
+    },
     /// Import text and completed tool calls from a Python SQLite snapshot.
     ImportSession {
         #[arg(long)]
@@ -121,6 +127,29 @@ enum Action {
     Skills {
         #[command(subcommand)]
         action: SkillsAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum CompactionAction {
+    /// Print the trigger, kept window and summary request for a JSON message list.
+    Plan {
+        #[arg(long)]
+        messages: PathBuf,
+        #[arg(long, default_value_t = 256_000)]
+        context_length: u64,
+        #[arg(long, default_value_t = 0.50)]
+        threshold: f64,
+        #[arg(long)]
+        threshold_tokens: Option<u64>,
+        #[arg(long)]
+        max_tokens: Option<u64>,
+        #[arg(long, default_value_t = 3)]
+        protect_first_n: usize,
+        #[arg(long, default_value_t = 20)]
+        protect_last_n: usize,
+        #[arg(long, default_value = "")]
+        today: String,
     },
 }
 
@@ -303,6 +332,7 @@ async fn main() -> Result<()> {
                 .or(profile_config.max_turns)
                 .unwrap_or(32);
             let reasoning = profile_config.reasoning.clone();
+            let compaction = Some(compaction::policy(&profile_config));
             let mut model = match fixture {
                 Some(path) => ChatModel::Fixture(FixtureModel::open(&path)?),
                 None => {
@@ -378,6 +408,7 @@ async fn main() -> Result<()> {
                 TurnLimits {
                     max_model_calls,
                     timeout: Duration::from_secs(60),
+                    compaction,
                 },
             );
             let output = tokio::task::spawn_blocking(move || render(receiver, json));
@@ -407,6 +438,28 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        Action::Compaction {
+            action:
+                CompactionAction::Plan {
+                    messages,
+                    context_length,
+                    threshold,
+                    threshold_tokens,
+                    max_tokens,
+                    protect_first_n,
+                    protect_last_n,
+                    today,
+                },
+        } => compaction::plan(compaction::PlanArgs {
+            messages,
+            context_length,
+            threshold,
+            threshold_tokens,
+            max_tokens,
+            protect_first_n,
+            protect_last_n,
+            today,
+        })?,
         Action::Transcript { session } => {
             let root = profiles.select(cli.profile.as_deref())?;
             let session = SqliteSession::open(root, session, true)

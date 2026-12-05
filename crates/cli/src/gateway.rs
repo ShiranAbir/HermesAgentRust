@@ -639,6 +639,7 @@ async fn run_gateway_turn(
         TurnLimits {
             max_model_calls: prepared.max_model_calls,
             timeout: TURN_TIMEOUT,
+            compaction: None,
         },
     );
     let drain = async {
@@ -850,6 +851,7 @@ fn stream_gateway_turn(
             TurnLimits {
                 max_model_calls: prepared.max_model_calls,
                 timeout: TURN_TIMEOUT,
+                compaction: None,
             },
         )
         .await
