@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod cron_list;
 mod directory;
 mod fixture;
 mod gateway;
@@ -110,6 +111,24 @@ enum Action {
     },
     /// Serve gateway health routes and authenticated model listing.
     Gateway,
+    /// Inspect cron jobs stored in the selected Rust profile.
+    Cron {
+        #[command(subcommand)]
+        action: CronAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum CronAction {
+    /// List scheduled jobs from the selected profile's local cron store.
+    List {
+        /// Include disabled and completed jobs.
+        #[arg(long)]
+        all: bool,
+        /// Print stable JSON fields for scripting.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -455,6 +474,12 @@ async fn main() -> Result<()> {
             let profile_name = gateway::selected_profile_name(&profile_root);
             gateway::run(profile_name.as_deref(), profile_root).await?;
         }
+        Action::Cron { action } => match action {
+            CronAction::List { all, json } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                cron_list::list(&root, all, json)?;
+            }
+        },
     }
 
     Ok(())

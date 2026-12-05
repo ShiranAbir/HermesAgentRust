@@ -113,6 +113,7 @@ Track the port against Nous Research Hermes Agent at
 - [ ] **Gateway, scheduling, and protocols.** Port session ownership, messaging
   adapters, gateway APIs, stdio and WebSocket JSON-RPC, ACP, cron, and PTY
   transport. Verify auth, framing, delivery, duplicate suppression, and restart.
+  - [x] List cron jobs from the selected profile without activating scheduling.
   - [x] Serve native gateway health routes and authenticated model listing.
   - [x] Serve authenticated, buffered chat completions for a plain-text user turn.
   - [x] Continue stored conversations through the authenticated session ID header.
