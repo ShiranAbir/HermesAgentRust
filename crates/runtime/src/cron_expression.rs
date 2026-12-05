@@ -1,6 +1,7 @@
 //! Side-effect-free cron occurrence calculation for a deliberately limited croniter subset.
-//! Five numeric fields accept wildcards, lists, ascending ranges and steps. Names,
-//! aliases, seconds, years, and croniter's special day modifiers are rejected.
+//! Five fields accept numeric values, stable three-letter month/weekday aliases,
+//! wildcards, lists, ascending ranges and steps. Seconds, years, and croniter's
+//! special day modifiers are rejected.
 use chrono::{
     DateTime, Datelike, Duration, FixedOffset, LocalResult, NaiveDateTime, Offset, TimeZone,
 };
@@ -23,7 +24,13 @@ struct Field {
     wildcard: bool,
 }
 impl Field {
-    fn parse(raw: &str, min: u32, max: u32, dow: bool) -> Result<Self, CronError> {
+    fn parse(
+        raw: &str,
+        min: u32,
+        max: u32,
+        dow: bool,
+        aliases: Option<&[(&str, u32)]>,
+    ) -> Result<Self, CronError> {
         let mut values = Vec::new();
         for part in raw.split(',') {
             let (base, step) = match part.split_once('/') {
@@ -41,11 +48,19 @@ impl Field {
                 None => (part, 1),
             };
             let parse = |s: &str| -> Result<u32, CronError> {
-                if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err(CronError::InvalidExpression);
+                if s.bytes().all(|b| b.is_ascii_digit()) && !s.is_empty() {
+                    return s
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|n| *n >= min && *n <= max)
+                        .ok_or(CronError::InvalidExpression);
                 }
-                s.parse::<u32>()
-                    .ok()
+                aliases
+                    .and_then(|names| {
+                        names.iter().find_map(|(name, value)| {
+                            name.eq_ignore_ascii_case(s).then_some(*value)
+                        })
+                    })
                     .filter(|n| *n >= min && *n <= max)
                     .ok_or(CronError::InvalidExpression)
             };
@@ -101,7 +116,8 @@ impl Field {
     }
 }
 
-/// A parsed numeric, five-field croniter expression. Unsupported syntax fails closed.
+/// A parsed five-field croniter expression with numeric fields and stable month/weekday aliases.
+/// Unsupported syntax fails closed.
 #[derive(Debug, Clone)]
 pub struct CronExpression {
     minute: Field,
@@ -116,8 +132,31 @@ impl CronExpression {
         if fields.len() != 5 {
             return Err(CronError::InvalidExpression);
         }
-        let mut day = Field::parse(fields[2], 1, 31, false)?;
-        let mut weekday = Field::parse(fields[4], 0, 7, true)?;
+        const MONTHS: &[(&str, u32)] = &[
+            ("jan", 1),
+            ("feb", 2),
+            ("mar", 3),
+            ("apr", 4),
+            ("may", 5),
+            ("jun", 6),
+            ("jul", 7),
+            ("aug", 8),
+            ("sep", 9),
+            ("oct", 10),
+            ("nov", 11),
+            ("dec", 12),
+        ];
+        const WEEKDAYS: &[(&str, u32)] = &[
+            ("sun", 0),
+            ("mon", 1),
+            ("tue", 2),
+            ("wed", 3),
+            ("thu", 4),
+            ("fri", 5),
+            ("sat", 6),
+        ];
+        let mut day = Field::parse(fields[2], 1, 31, false, None)?;
+        let mut weekday = Field::parse(fields[4], 0, 7, true, Some(WEEKDAYS))?;
         if day.values.len() == 31 && fields[4].contains('*') {
             day.wildcard = true;
         }
@@ -125,10 +164,10 @@ impl CronExpression {
             weekday.wildcard = true;
         }
         Ok(Self {
-            minute: Field::parse(fields[0], 0, 59, false)?,
-            hour: Field::parse(fields[1], 0, 23, false)?,
+            minute: Field::parse(fields[0], 0, 59, false, None)?,
+            hour: Field::parse(fields[1], 0, 23, false, None)?,
             day,
-            month: Field::parse(fields[3], 1, 12, false)?,
+            month: Field::parse(fields[3], 1, 12, false, Some(MONTHS))?,
             weekday,
         })
     }

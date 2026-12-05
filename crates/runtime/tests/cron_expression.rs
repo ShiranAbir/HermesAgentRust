@@ -22,9 +22,13 @@ fn matches_pinned_python_reference() {
 fn rejects_unsupported_or_invalid_expressions() {
     for expr in [
         "@daily",
-        "0 0 * jan *",
         "0 0 L * *",
         "0 0 * * MON#2",
+        "0 0 * january *",
+        "0 0 * * monday",
+        "0 0 monday * *",
+        "jan 0 * * *",
+        "0 mon * * *",
         "* * * * * *",
         "0 0 * *",
         "*/0 * * * *",
