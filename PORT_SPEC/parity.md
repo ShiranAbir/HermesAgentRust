@@ -490,7 +490,15 @@ both ends, while replacement spans cover original lines so indentation,
 trailing whitespace, and line layout are retained. Replacement indentation
 is re-anchored to the matched file block. Literal matching remains first.
 Ambiguous matches fail unless `replace_all` is set; overlapping fallback
-spans always fail safely. Other fuzzy strategies remain open. It shares write approval, path protections,
+spans always fail safely. Ambiguity errors use upstream's text, `Found N matches
+for old_string. ... Matches:` followed by up to five `  L<line>: <snippet>` rows
+(snippets stripped and cut to 80 characters) and `  ... and N more`. A plain
+no-match error appends `Did you mean one of these sections?` with numbered
+snippets around the lines most similar to the first line of `old_string`, plus
+the visible-whitespace comparison when only indentation differs. A span located
+by `block_anchor` or `context_aware` adds upstream's `Non-exact match (strategy:
+...)` `note` to the result; for V4A the note is per updated file and uses
+`the hunk's`. V4A no-match errors (validation and apply) carry the same hint. It shares write approval, path protections,
 structured syntax validation, and atomic replacement. A patch can begin
 without a model read, and carries forward overwrite authority only if
 the model already knew the complete file. Patch diffs apply workspace
@@ -553,9 +561,8 @@ Deliberate or open differences:
 - Upstream applies JSON/YAML/TOML syntax gates at write time, so an earlier file
   may already be changed when a later one is refused. Native checks syntax on the
   simulated result during validation and refuses the whole patch.
-- Open: `Did you mean` hints, similarity-strategy boundary notes, lint and LSP
-  fields, the stale-edit `_warning`, and the matching-lines listing in ambiguity
-  errors (native keeps the single-file text).
+- Open: lint and LSP fields and the stale-edit `_warning` (it needs the read
+  tracking that is not ported yet).
 - Deleting a file above the read limit is refused; upstream allows it without a diff.
 - A Move into a missing directory fails in the apply phase with native error text
   (upstream's `mv` text differs).
