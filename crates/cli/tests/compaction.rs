@@ -88,7 +88,7 @@ fn long_session_is_summarized_and_resumes_from_the_compacted_history() {
         root,
         Some(&session),
         &query(5),
-        json!([{"summary": "## Historical Task Snapshot\nSCRIPTED SUMMARY"}, reply("answer 5")]),
+        json!([{"summary": "## Historical Task Snapshot\nStale task\n\n## Goal\nSCRIPTED SUMMARY"}, reply("answer 5")]),
     );
     let after: Vec<Value> =
         serde_json::from_str(text(&run(root, &["transcript", &session]))).unwrap();
@@ -252,7 +252,7 @@ fn anthropic_messages_summary_request_has_system_no_tools_and_the_output_limit()
     let requests = native_summary(
         "anthropic_messages",
         "HERMES_ANTHROPIC_MESSAGES_API_KEY",
-        json!({"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"## Historical Task Snapshot\nNATIVE ANTHROPIC SUMMARY"}]}),
+        json!({"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"## Historical Task Snapshot\nStale task\n\n## Goal\nNATIVE ANTHROPIC SUMMARY"}]}),
         json!({"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"done"}]}),
     );
     let summary = &requests[0];
@@ -282,7 +282,7 @@ fn responses_summary_request_has_instructions_store_false_and_no_tools() {
     let requests = native_summary(
         "codex_responses",
         "HERMES_RESPONSES_API_KEY",
-        json!({"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"## Historical Task Snapshot\nNATIVE RESPONSES SUMMARY"}]}]}),
+        json!({"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"## Historical Task Snapshot\nStale task\n\n## Goal\nNATIVE RESPONSES SUMMARY"}]}]}),
         json!({"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}]}),
     );
     let summary = &requests[0];

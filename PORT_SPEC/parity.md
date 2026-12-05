@@ -1307,3 +1307,11 @@ data. Typed reconstruction closes tool calls across gaps and carries orphan
 results as assistant data. Prior summaries are bounded separately, and the
 latest user language reference still uses the full source. Pinned differential
 scenarios cover oversized tool batches, sampled records, and prior summaries.
+
+## Compacted task snapshot
+
+After summary generation, compaction grounds the historical task section in
+the latest eligible user turn being summarized. It uses the same redactor
+as summary input, bounds long snapshots, and preserves other summary sections.
+Synthetic-only histories do not generate a user snapshot. Pinned cases cover
+canonical and legacy headings, redaction, and bounded representations.
