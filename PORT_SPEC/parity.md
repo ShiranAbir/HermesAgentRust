@@ -1211,6 +1211,28 @@ The caller supplies effective catch-up policy, eligibility after claim and occur
 checks, and any one-shot hold or outage extension. A plan is not authorization to
 execute: a scheduler must persist repairs and claims and enforce fencing atomically.
 Cron expressions, resolving naive timestamps and IANA timezone transitions, missing
-next-run recovery, store access, claims, ledger writes, execution and delivery remain
+next-run recovery, job store access, scheduler integration, ledger writes, execution and delivery remain
 unimplemented. Fixed-offset arithmetic cannot model a timezone transition. No scheduler
 is activated by these primitives.
+
+## Durable cron claim groundwork
+
+`hermes_sqlite::SqliteCronClaims` stores one claim per job in the selected Rust
+profile's SQLite state. Concurrent attempts are serialized by SQLite; an opaque
+token makes a stale release unable to remove a later claim. Claims survive reopen
+and never expire automatically. Recovery requires an explicit release of the observed
+claim after the caller resolves whether the previous execution may still be running
+or produced effects. Release does not mark completion or suppress a later duplicate.
+The caller must normalize occurrence IDs, check eligibility, and coordinate all job
+state and occurrence ledger writes atomically before any future dispatch. This API
+alone is not a dispatch fence and does not authorize execution or delivery.
+
+The pinned Python reference (`cron/jobs.py::claim_job_for_fire`, `claim_dispatch`,
+`mark_job_run` and `_claim_is_live`, at `403e21026342e4fb5856fee10926213e10b9e678`)
+uses the locked JSON job store, owner and timestamp claims, expiry and liveness
+checks, and coordinates claim state with job scheduling and completion. This Rust
+groundwork intentionally does not claim Python parity or interoperate with that
+store. It has no TTL, heartbeat, owner liveness, one-shot dispatch counter, job
+updates, occurrence ledger, or atomic completion fencing. Rust tests cover concurrent
+claim attempts, reopen, explicit release and stale-release rejection; no Python
+differential test applies to this distinct storage contract.
