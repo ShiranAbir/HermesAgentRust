@@ -1238,3 +1238,15 @@ store. It has no TTL, heartbeat, owner liveness, one-shot dispatch counter, job
 updates, or atomic coordination with the JSON job store. Rust tests cover concurrent
 claim attempts, reopen, explicit release, terminal outcomes and stale-token rejection; no Python
 differential test applies to this distinct storage contract.
+
+## Numeric cron expression calculation
+
+`hermes_runtime::cron_expression` computes the next occurrence without starting
+scheduling or delivery. It supports five numeric fields with wildcards, lists,
+ascending ranges, and steps, using IANA wall time and the pinned Python fold and
+gap behavior. Expressions with names, aliases, equal or descending ranges,
+weekday 7 with a step, steps starting at the field maximum, seconds, years, and special day modifiers are rejected
+explicitly. An impossible schedule returns a separate no-occurrence error after
+50 years. The generated reference fixtures use croniter 6.2.4 and the pinned
+`cron/jobs.py::compute_next_run` wall-clock algorithm; timezone database versions
+can affect historical or future transitions. Recovery and dispatch remain separate.

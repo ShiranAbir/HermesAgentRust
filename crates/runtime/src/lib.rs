@@ -2,6 +2,7 @@
 
 pub mod approval;
 pub mod compaction;
+pub mod cron_expression;
 pub mod cron_planning;
 
 use std::collections::HashSet;
