@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
 use std::io;
@@ -168,6 +169,9 @@ fn fuzzy_replacement(content: &str, edit: &Replacement<'_>) -> io::Result<Option
         return Ok(Some(changed));
     }
     if let Some(changed) = build_escape_normalized_result(content, edit.old, edit.new, edit.all)? {
+        return Ok(Some(changed));
+    }
+    if let Some(changed) = build_unicode_normalized_result(content, edit.old, edit.new, edit.all)? {
         return Ok(Some(changed));
     }
     build_whitespace_collapsed_result(content, edit.old, edit.new, edit.all)
@@ -721,6 +725,274 @@ fn build_whitespace_collapsed_result(
     Ok(Some(output))
 }
 
+/// Upstream `UNICODE_MAP`: typographic variants and the Zs space family.
+fn unicode_replacement(ch: char) -> Option<&'static str> {
+    Some(match ch {
+        '\u{201c}' | '\u{201d}' => "\"",
+        '\u{2018}' | '\u{2019}' => "'",
+        '\u{2014}' => "--",
+        '\u{2013}' | '\u{2212}' => "-",
+        '\u{2026}' => "...",
+        '\u{00a0}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}' => " ",
+        _ => return None,
+    })
+}
+
+fn unicode_normalize(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match unicode_replacement(ch) {
+            Some(replacement) => output.push_str(replacement),
+            None => output.push(ch),
+        }
+    }
+    output
+}
+
+/// Python `_strategy_unicode_normalized`: exact, then line-trimmed, matching
+/// after Unicode-to-ASCII normalisation of both sides. Spans are mapped back
+/// to original byte offsets; matches starting inside an expansion are dropped.
+fn unicode_normalized_matches(content: &str, pattern: &str) -> io::Result<Vec<(usize, usize)>> {
+    let norm_pattern = unicode_normalize(pattern);
+    let norm_content = unicode_normalize(content);
+    if norm_content == content && norm_pattern == pattern {
+        return Ok(Vec::new());
+    }
+    let mut matches = norm_content
+        .match_indices(&norm_pattern)
+        .map(|(start, found)| (start, start + found.len()))
+        .collect::<Vec<_>>();
+    if matches.is_empty() {
+        matches = line_trimmed_matches(&norm_content, &norm_pattern)?;
+    }
+    if matches.is_empty() {
+        return Ok(Vec::new());
+    }
+    // (original byte, normalized byte) per character plus a sentinel.
+    let mut boundaries = Vec::with_capacity(content.len() + 1);
+    let mut norm = 0usize;
+    for (offset, ch) in content.char_indices() {
+        boundaries.push((offset, norm));
+        norm += unicode_replacement(ch).map_or(ch.len_utf8(), str::len);
+    }
+    boundaries.push((content.len(), norm));
+    let mut spans = Vec::new();
+    for (norm_start, norm_end) in matches {
+        let Ok(index) = boundaries.binary_search_by_key(&norm_start, |entry| entry.1) else {
+            continue;
+        };
+        if index + 1 == boundaries.len() {
+            continue; // the sentinel is not a character start
+        }
+        let end_index = index + boundaries[index..].partition_point(|entry| entry.1 < norm_end);
+        let end_index = end_index.min(boundaries.len() - 1);
+        spans.push((boundaries[index].0, boundaries[end_index].0));
+    }
+    Ok(spans)
+}
+
+type Opcode = (char, usize, usize, usize, usize);
+
+/// Faithful port of `difflib.SequenceMatcher(None, a, b).get_opcodes()` with
+/// the default `autojunk=True` and no junk predicate.
+fn sequence_opcodes(a: &[char], b: &[char]) -> Vec<Opcode> {
+    let mut b2j: HashMap<char, Vec<usize>> = HashMap::new();
+    for (index, ch) in b.iter().enumerate() {
+        b2j.entry(*ch).or_default().push(index);
+    }
+    if b.len() >= 200 {
+        let limit = b.len() / 100 + 1;
+        b2j.retain(|_, indexes| indexes.len() <= limit);
+    }
+    let longest = |alo: usize, ahi: usize, blo: usize, bhi: usize| {
+        let (mut besti, mut bestj, mut bestsize) = (alo, blo, 0usize);
+        let mut j2len: HashMap<usize, usize> = HashMap::new();
+        for (i, ch) in a.iter().enumerate().take(ahi).skip(alo) {
+            let mut newj2len = HashMap::new();
+            if let Some(indexes) = b2j.get(ch) {
+                for &j in indexes {
+                    if j < blo {
+                        continue;
+                    }
+                    if j >= bhi {
+                        break;
+                    }
+                    let previous = if j > 0 {
+                        j2len.get(&(j - 1)).copied().unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let k = previous + 1;
+                    newj2len.insert(j, k);
+                    if k > bestsize {
+                        besti = i + 1 - k;
+                        bestj = j + 1 - k;
+                        bestsize = k;
+                    }
+                }
+            }
+            j2len = newj2len;
+        }
+        while besti > alo && bestj > blo && a[besti - 1] == b[bestj - 1] {
+            besti -= 1;
+            bestj -= 1;
+            bestsize += 1;
+        }
+        while besti + bestsize < ahi
+            && bestj + bestsize < bhi
+            && a[besti + bestsize] == b[bestj + bestsize]
+        {
+            bestsize += 1;
+        }
+        (besti, bestj, bestsize)
+    };
+    let mut queue = vec![(0, a.len(), 0, b.len())];
+    let mut blocks = Vec::new();
+    while let Some((alo, ahi, blo, bhi)) = queue.pop() {
+        let (i, j, k) = longest(alo, ahi, blo, bhi);
+        if k > 0 {
+            blocks.push((i, j, k));
+            if alo < i && blo < j {
+                queue.push((alo, i, blo, j));
+            }
+            if i + k < ahi && j + k < bhi {
+                queue.push((i + k, ahi, j + k, bhi));
+            }
+        }
+    }
+    blocks.sort_unstable();
+    let mut merged: Vec<(usize, usize, usize)> = Vec::new();
+    for (i, j, k) in blocks {
+        if let Some(last) = merged.last_mut()
+            && last.0 + last.2 == i
+            && last.1 + last.2 == j
+        {
+            last.2 += k;
+        } else {
+            merged.push((i, j, k));
+        }
+    }
+    merged.push((a.len(), b.len(), 0));
+    let (mut i, mut j) = (0, 0);
+    let mut opcodes = Vec::new();
+    for (ai, bj, size) in merged {
+        let tag = if i < ai && j < bj {
+            Some('r')
+        } else if i < ai {
+            Some('d')
+        } else if j < bj {
+            Some('i')
+        } else {
+            None
+        };
+        if let Some(tag) = tag {
+            opcodes.push((tag, i, ai, j, bj));
+        }
+        i = ai + size;
+        j = bj + size;
+        if size > 0 {
+            opcodes.push(('e', ai, i, bj, j));
+        }
+    }
+    opcodes
+}
+
+/// Python `_preserve_unicode_in_replacement`: apply only the old-to-new edits
+/// onto the region's original typography.
+fn preserve_unicode_in_replacement(
+    region: &str,
+    new: &[char],
+    norm_old: &[char],
+    opcodes: &[Opcode],
+) -> String {
+    if norm_old
+        .iter()
+        .copied()
+        .ne(unicode_normalize(region).chars())
+    {
+        return new.iter().collect();
+    }
+    let region_chars = region.chars().collect::<Vec<_>>();
+    let mut orig_to_norm = Vec::with_capacity(region_chars.len() + 1);
+    let mut norm = 0usize;
+    for ch in &region_chars {
+        orig_to_norm.push(norm);
+        norm += unicode_replacement(*ch).map_or(1, |text| text.chars().count());
+    }
+    orig_to_norm.push(norm);
+    let mut output = String::new();
+    for &(tag, i1, i2, j1, j2) in opcodes {
+        match tag {
+            'e' => {
+                let start = orig_to_norm.partition_point(|value| *value <= i1) - 1;
+                let mut end = start;
+                while end < region_chars.len() && orig_to_norm[end] < i2 {
+                    end += 1;
+                }
+                output.extend(&region_chars[start..end]);
+            }
+            'd' => {}
+            _ => output.extend(&new[j1..j2]),
+        }
+    }
+    output
+}
+
+fn build_unicode_normalized_result(
+    content: &str,
+    old: &str,
+    new: &str,
+    replace_all: bool,
+) -> io::Result<Option<String>> {
+    let spans = unicode_normalized_matches(content, old)?;
+    if spans.is_empty() {
+        return Ok(None);
+    }
+    if spans_overlap(&spans) {
+        return Err(io::Error::other(
+            "unicode_normalized matches overlap; provide more context to identify a safe edit",
+        ));
+    }
+    if spans.len() > 1 && !replace_all {
+        return Err(ambiguous_match_error());
+    }
+    let new_has_newline_literal = new.contains("\\n");
+    let old_newline_literals = if new_has_newline_literal {
+        old.match_indices("\\n").count()
+    } else {
+        0
+    };
+    let mut has_matched_tab = false;
+    let mut has_matched_cr = false;
+    for &(start, end) in &spans {
+        let region = &content[start..end];
+        if newline_literal_drift(new_has_newline_literal, old_newline_literals, region) {
+            return Err(newline_literal_drift_error());
+        }
+        has_matched_tab |= region.contains('\t');
+        has_matched_cr |= region.contains('\r');
+    }
+    let effective_new = maybe_unescape_new_string(new, old, has_matched_tab, has_matched_cr);
+    let norm_old = unicode_normalize(old).chars().collect::<Vec<_>>();
+    let new_chars = effective_new.chars().collect::<Vec<_>>();
+    let opcodes = sequence_opcodes(&norm_old, &new_chars);
+    let limit = usize::try_from(MAX_FILE_BYTES).unwrap_or(usize::MAX);
+    let mut output = String::new();
+    let mut cursor = 0usize;
+    for &(start, end) in &spans {
+        append_bounded(&mut output, &content[cursor..start], limit)?;
+        let region = &content[start..end];
+        let adjusted = preserve_unicode_in_replacement(region, &new_chars, &norm_old, &opcodes);
+        let allow_reindent = !match_starts_mid_line(content, start, end);
+        for_each_replacement_piece(region, old, &adjusted, allow_reindent, |piece| {
+            append_bounded(&mut output, piece, limit)
+        })?;
+        cursor = end;
+    }
+    append_bounded(&mut output, &content[cursor..], limit)?;
+    Ok(Some(output))
+}
+
 fn spans_overlap(spans: &[(usize, usize)]) -> bool {
     spans.windows(2).any(|pair| pair[0].1 > pair[1].0)
 }
@@ -935,10 +1207,10 @@ mod tests {
     use std::io;
 
     use super::{
-        build_escape_normalized_result, build_line_trimmed_result,
+        build_escape_normalized_result, build_line_trimmed_result, build_unicode_normalized_result,
         build_whitespace_collapsed_result, build_whitespace_normalized_result, collapse_whitespace,
         file_size_error, is_ascii_whitespace, is_file_size_error, line_trimmed_matches,
-        maybe_unescape_new_string, spans_overlap,
+        maybe_unescape_new_string, sequence_opcodes, spans_overlap, unicode_normalized_matches,
     };
     use crate::read_file::MAX_FILE_BYTES;
 
@@ -1138,5 +1410,63 @@ mod tests {
     fn size_guard_uses_a_typed_error_detail() {
         assert!(is_file_size_error(&file_size_error()));
         assert!(!is_file_size_error(&io::Error::other("file size limit")));
+    }
+
+    #[test]
+    fn unicode_normalized_preserves_file_typography_outside_the_edit() {
+        let content = "say \u{201c}hi\u{201d} \u{2014} now\n";
+        let changed = build_unicode_normalized_result(
+            content,
+            "say \"hi\" -- now",
+            "say \"bye\" -- now",
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(changed, "say \u{201c}bye\u{201d} \u{2014} now\n");
+    }
+
+    #[test]
+    fn unicode_normalized_keeps_each_occurrence_and_refuses_ambiguity() {
+        let content = "a\u{2019}b 1\na\u{2018}b 2\n";
+        let error = build_unicode_normalized_result(content, "a'b", "a'cc", false).unwrap_err();
+        assert!(error.to_string().contains("multiple locations"));
+        let changed = build_unicode_normalized_result(content, "a'b", "a'cc", true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(changed, "a\u{2019}cc 1\na\u{2018}cc 2\n");
+    }
+
+    #[test]
+    fn unicode_normalized_drops_matches_inside_an_expansion() {
+        assert!(
+            unicode_normalized_matches("x\u{2014}y", "-y")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            unicode_normalized_matches("plain", "plain")
+                .unwrap()
+                .is_empty()
+        );
+        let content = "  \u{201c}a\u{201d}\n  \u{201c}b\u{201d}\n";
+        let spans = unicode_normalized_matches(content, "\"a\"\n\"b\"").unwrap();
+        assert_eq!(spans, vec![(0, content.len() - 1)]);
+    }
+
+    #[test]
+    fn sequence_opcodes_match_difflib() {
+        let a = "qabxcd".chars().collect::<Vec<_>>();
+        let b = "abycdf".chars().collect::<Vec<_>>();
+        assert_eq!(
+            sequence_opcodes(&a, &b),
+            vec![
+                ('d', 0, 1, 0, 0),
+                ('e', 1, 3, 0, 2),
+                ('r', 3, 4, 2, 3),
+                ('e', 4, 6, 3, 5),
+                ('i', 6, 6, 5, 6),
+            ]
+        );
     }
 }
