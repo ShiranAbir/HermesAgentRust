@@ -1145,9 +1145,25 @@ Ambiguity is refused without `replace_all`. The Rust-specific refusal for
 overlapping line-trimmed windows is kept (upstream would splice them). The
 upstream `indentation_flexible` and `trimmed_boundary` strategies can never fire
 after `line_trimmed` fails (their match sets are subsets of it), so they are not
-ported separately. `block_anchor`, `context_aware`, upstream's quote/backslash
-escape-drift checks for non-exact strategies, and the Unicode-whitespace
-hard-wrap subset remain open.
+ported separately. Upstream's quote/backslash escape-drift checks for non-exact
+strategies and the Unicode-whitespace hard-wrap subset remain open.
+
+## Similarity patch strategies
+
+`block_anchor` then `context_aware` run last, after every precise strategy
+missed (fuzzy_match.py lines 253-310, tiering at 326-330). `block_anchor`
+needs at least two pattern lines, normalizes Unicode on both sides, requires
+the stripped first and last lines to match, and scores the middle lines with
+`SequenceMatcher.ratio()` (the ported opcode matcher): at least 0.50 for a sole
+anchored candidate, 0.70 when several compete; a two-line pattern needs no
+score. `context_aware` needs the first line, last line and every non-blank
+line to be at least 0.80 similar after stripping. Spans cover whole lines and
+reuse the fuzzy re-indent and `\\n` drift guard. More than one approximate
+match is refused, and `replace_all` never applies to them (it reports the
+strategy name). As upstream, an `old_string` that is a pasted read_file `N|`
+gutter is not matched approximately. Gaps: gutter recovery itself, the
+`Found N matches` location list and the non-exact-match boundary note are not
+ported.
 
 ## Context compaction
 

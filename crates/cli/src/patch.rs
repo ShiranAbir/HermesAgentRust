@@ -229,7 +229,11 @@ fn fuzzy_replacement(content: &str, edit: &Replacement<'_>) -> io::Result<Option
     if let Some(changed) = build_unicode_normalized_result(content, edit.old, edit.new, edit.all)? {
         return Ok(Some(changed));
     }
-    build_whitespace_collapsed_result(content, edit.old, edit.new, edit.all)
+    if let Some(changed) = build_whitespace_collapsed_result(content, edit.old, edit.new, edit.all)?
+    {
+        return Ok(Some(changed));
+    }
+    build_similarity_result(content, edit.old, edit.new, edit.all)
 }
 
 fn is_already_applied(content: &str, old: &str, new: &str) -> bool {
@@ -1052,6 +1056,215 @@ fn build_unicode_normalized_result(
     Ok(Some(output))
 }
 
+/// Byte offset of each `\n`-separated line of `content`.
+fn line_starts(content: &str) -> Vec<usize> {
+    let mut starts = Vec::new();
+    let mut offset = 0usize;
+    for line in content.split('\n') {
+        starts.push(offset);
+        offset += line.len() + 1;
+    }
+    starts
+}
+
+/// Span covering `width` lines from line `index` (Python `_calculate_line_positions`).
+fn window_span(content: &str, starts: &[usize], index: usize, width: usize) -> (usize, usize) {
+    let end = starts
+        .get(index + width)
+        .map_or(content.len(), |next| next - 1);
+    (starts[index], end.min(content.len()))
+}
+
+/// Python `str.strip()` whitespace.
+fn py_strip(text: &str) -> &str {
+    text.trim_matches(is_python_whitespace)
+}
+
+/// `SequenceMatcher(None, a, b).ratio()`.
+fn sequence_ratio(a: &str, b: &str) -> f64 {
+    let a = a.chars().collect::<Vec<_>>();
+    let b = b.chars().collect::<Vec<_>>();
+    let total = a.len() + b.len();
+    if total == 0 {
+        return 1.0;
+    }
+    let matched = sequence_opcodes(&a, &b)
+        .iter()
+        .filter(|opcode| opcode.0 == 'e')
+        .map(|opcode| opcode.2 - opcode.1)
+        .sum::<usize>();
+    2.0 * matched as f64 / total as f64
+}
+
+/// Python `_strategy_block_anchor`: anchor on the first and last lines, then
+/// similarity-score the middle (0.50 for a sole candidate, 0.70 otherwise).
+fn block_anchor_matches(content: &str, pattern: &str) -> Vec<(usize, usize)> {
+    let norm_pattern = unicode_normalize(pattern);
+    let pattern_lines = norm_pattern.split('\n').collect::<Vec<_>>();
+    let width = pattern_lines.len();
+    if width < 2 {
+        return Vec::new();
+    }
+    let first = py_strip(pattern_lines[0]);
+    let last = py_strip(pattern_lines[width - 1]);
+    let norm_content = unicode_normalize(content);
+    let norm_lines = norm_content.split('\n').collect::<Vec<_>>();
+    if width > norm_lines.len() {
+        return Vec::new();
+    }
+    let candidates = (0..=norm_lines.len() - width)
+        .filter(|&i| {
+            py_strip(norm_lines[i]) == first && py_strip(norm_lines[i + width - 1]) == last
+        })
+        .collect::<Vec<_>>();
+    let threshold = if candidates.len() == 1 { 0.50 } else { 0.70 };
+    let pattern_middle = pattern_lines[1..width - 1].join("\n");
+    let starts = line_starts(content);
+    candidates
+        .into_iter()
+        .filter(|&i| {
+            width <= 2
+                || sequence_ratio(
+                    &norm_lines[i + 1..i + width - 1].join("\n"),
+                    &pattern_middle,
+                ) >= threshold
+        })
+        .map(|i| window_span(content, &starts, i, width))
+        .collect()
+}
+
+/// Python `_strategy_context_aware`: first and last lines and every non-blank
+/// pattern line must be at least 0.80 similar to the window's line.
+fn context_aware_matches(content: &str, pattern: &str) -> Vec<(usize, usize)> {
+    let pattern_lines = pattern.split('\n').map(py_strip).collect::<Vec<_>>();
+    let content_lines = content.split('\n').collect::<Vec<_>>();
+    let width = pattern_lines.len();
+    if width > content_lines.len() {
+        return Vec::new();
+    }
+    let similar = |wanted: &str, actual: &str| {
+        let actual = py_strip(actual);
+        wanted == actual || sequence_ratio(wanted, actual) >= 0.80
+    };
+    let starts = line_starts(content);
+    (0..=content_lines.len() - width)
+        .filter(|&i| {
+            let block = &content_lines[i..i + width];
+            similar(pattern_lines[0], block[0])
+                && similar(pattern_lines[width - 1], block[width - 1])
+                && pattern_lines
+                    .iter()
+                    .zip(block)
+                    .all(|(wanted, actual)| wanted.is_empty() || similar(wanted, actual))
+        })
+        .map(|i| window_span(content, &starts, i, width))
+        .collect()
+}
+
+/// Length of a leading `N|` read_file gutter prefix (digits only), if any.
+fn gutter_digits(line: &str) -> Option<usize> {
+    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+    (digits > 0 && line.as_bytes().get(digits) == Some(&b'|')).then_some(digits)
+}
+
+/// Python `_strip_line_number_gutter`: `text` without a verbatim read_file
+/// `N|` gutter, or `None` when it is not one.
+fn strip_line_number_gutter(text: &str, min_numbered: usize) -> Option<String> {
+    let mut stripped = Vec::new();
+    let mut expected: Option<u64> = None;
+    let mut numbered = 0usize;
+    for line in text.split('\n') {
+        let mut line = line;
+        match gutter_digits(line) {
+            None if !py_strip(line).is_empty() => return None,
+            Some(digits) => {
+                let number = line[..digits].parse::<u64>().ok()?;
+                if expected.is_some_and(|wanted| wanted != number) {
+                    return None;
+                }
+                expected = Some(number);
+                numbered += 1;
+                line = &line[digits + 1..];
+            }
+            None => {}
+        }
+        expected = expected.and_then(|value| value.checked_add(1));
+        stripped.push(line);
+    }
+    (numbered >= min_numbered).then(|| stripped.join("\n"))
+}
+
+/// Upstream strips a pasted read_file gutter before any similarity strategy
+/// can see it. Gutter recovery is not ported, so such an `old` is not matched
+/// approximately (a `41|` prefix barely moves per-line similarity and would
+/// be written into the file).
+fn old_has_read_file_gutter(content: &str, old: &str) -> bool {
+    let Some(stripped) = strip_line_number_gutter(old, 1) else {
+        return false;
+    };
+    !py_strip(&stripped).is_empty()
+        && !content
+            .split('\n')
+            .any(|line| gutter_digits(line).is_some())
+}
+
+type SimilarityFinder = fn(&str, &str) -> Vec<(usize, usize)>;
+
+/// Similarity tier (`block_anchor`, then `context_aware`), run only after every
+/// precise strategy missed. A unique approximate match is replaced; several
+/// are refused even under `replace_all`.
+fn build_similarity_result(
+    content: &str,
+    old: &str,
+    new: &str,
+    replace_all: bool,
+) -> io::Result<Option<String>> {
+    if old_has_read_file_gutter(content, old) {
+        return Ok(None);
+    }
+    let strategies: [(&str, SimilarityFinder); 2] = [
+        ("block_anchor", block_anchor_matches),
+        ("context_aware", context_aware_matches),
+    ];
+    for (name, find) in strategies {
+        let spans = find(content, old);
+        let Some(&(start, end)) = spans.first() else {
+            continue;
+        };
+        if spans.len() > 1 {
+            if !replace_all {
+                return Err(ambiguous_match_error());
+            }
+            return Err(io::Error::other(format!(
+                "Found {} approximate matches via the '{name}' strategy; replace_all only applies to exact matches. Provide the precise text (whitespace included) so an exact/line-trimmed match can be made.",
+                spans.len(),
+            )));
+        }
+        let region = &content[start..end];
+        let new_has_newline_literal = new.contains("\\n");
+        let old_newline_literals = if new_has_newline_literal {
+            old.match_indices("\\n").count()
+        } else {
+            0
+        };
+        if newline_literal_drift(new_has_newline_literal, old_newline_literals, region) {
+            return Err(newline_literal_drift_error());
+        }
+        let effective_new =
+            maybe_unescape_new_string(new, old, region.contains('\t'), region.contains('\r'));
+        let limit = usize::try_from(MAX_FILE_BYTES).unwrap_or(usize::MAX);
+        let mut output = String::new();
+        append_bounded(&mut output, &content[..start], limit)?;
+        let allow_reindent = !match_starts_mid_line(content, start, end);
+        for_each_replacement_piece(region, old, &effective_new, allow_reindent, |piece| {
+            append_bounded(&mut output, piece, limit)
+        })?;
+        append_bounded(&mut output, &content[end..], limit)?;
+        return Ok(Some(output));
+    }
+    Ok(None)
+}
+
 fn spans_overlap(spans: &[(usize, usize)]) -> bool {
     spans.windows(2).any(|pair| pair[0].1 > pair[1].0)
 }
@@ -1286,11 +1499,14 @@ fn redact(text: &str) -> String {
 mod tests {
     use std::io;
 
+    use std::path::PathBuf;
+
     use super::{
-        build_escape_normalized_result, build_line_trimmed_result, build_unicode_normalized_result,
-        build_whitespace_collapsed_result, build_whitespace_normalized_result, collapse_whitespace,
-        file_size_error, is_ascii_whitespace, is_file_size_error, line_trimmed_matches,
-        maybe_unescape_new_string, sequence_opcodes, spans_overlap, unicode_normalized_matches,
+        Replacement, build_escape_normalized_result, build_line_trimmed_result,
+        build_unicode_normalized_result, build_whitespace_collapsed_result,
+        build_whitespace_normalized_result, collapse_whitespace, file_size_error,
+        is_ascii_whitespace, is_file_size_error, line_trimmed_matches, maybe_unescape_new_string,
+        replace_text, sequence_opcodes, sequence_ratio, spans_overlap, unicode_normalized_matches,
     };
     use crate::read_file::MAX_FILE_BYTES;
 
@@ -1547,6 +1763,148 @@ mod tests {
                 ('e', 4, 6, 3, 5),
                 ('i', 6, 6, 5, 6),
             ]
+        );
+    }
+
+    fn edit<'a>(old: &'a str, new: &'a str, all: bool) -> Replacement<'a> {
+        Replacement {
+            path: PathBuf::from("f.txt"),
+            old,
+            new,
+            all,
+        }
+    }
+
+    #[test]
+    fn sequence_ratio_matches_difflib() {
+        assert!((sequence_ratio("abcd", "bcde") - 0.75).abs() < 1e-12);
+        assert!((sequence_ratio("", "") - 1.0).abs() < 1e-12);
+        assert!(sequence_ratio("abc", "xyz").abs() < 1e-12);
+    }
+
+    #[test]
+    fn block_anchor_matches_similar_middle() {
+        let content = "def foo():\n    x = 1\n    y = 2\n    return x + y\n";
+        let old = "def foo():\n    x = 1\n    y = 9\n    return x + y";
+        let changed = replace_text(content, &edit(old, "def foo():\n    return 0", false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(changed, "def foo():\n    return 0\n");
+    }
+
+    #[test]
+    fn block_anchor_rejects_unrelated_middle() {
+        let content = "class Foo:\n    completely = 'unrelated'\n    content = 'here'\n    nothing = 'in common'\n    pass\n";
+        let old = "class Foo:\n    x = 1\n    y = 2\n    z = 3\n    pass";
+        assert!(
+            replace_text(content, &edit(old, "replaced", false))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn block_anchor_uses_the_stricter_threshold_for_rival_anchors() {
+        let block = "start\nalpha beta gamma\nend\n";
+        let content = format!("{block}{block}");
+        // Middle ratio is above 0.50 but below 0.70, so rivals are not accepted.
+        let old = "start\nalpha beta xxxxx\nend";
+        assert!(
+            replace_text(&content, &edit(old, "new", false))
+                .unwrap()
+                .is_none()
+        );
+        // A sole candidate accepts the same middle.
+        let sole = format!("{block}other\n");
+        let changed = replace_text(&sole, &edit(old, "new", false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(changed, "new\nother\n");
+    }
+
+    #[test]
+    fn block_anchor_with_two_lines_accepts_every_anchored_pair() {
+        let content = "a\nzzz\nb\n";
+        assert!(
+            replace_text(content, &edit("a\nb", "c", false))
+                .unwrap()
+                .is_none()
+        );
+        let content = "if x:\n  go()\n";
+        let changed = replace_text(content, &edit("if x:\n  go()", "z", false)).unwrap();
+        assert_eq!(changed.as_deref(), Some("z\n"));
+    }
+
+    #[test]
+    fn block_anchor_normalizes_unicode_and_keeps_original_offsets() {
+        let content = "\u{2014} head\nmiddle line one\nmiddle line twp\ntail\n";
+        let old = "-- head\nmiddle line one\nmiddle line two\ntail";
+        let changed = replace_text(content, &edit(old, "replaced", false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(changed, "replaced\n");
+    }
+
+    #[test]
+    fn context_aware_replaces_when_every_line_is_close() {
+        let content = "alpha one\nbeta two\ngamma three\n";
+        let old = "alpha one\nbeta 2\ngamma three";
+        let changed = replace_text(
+            content,
+            &edit(old, "alpha one\nbeta TWO\ngamma three", false),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(changed, "alpha one\nbeta TWO\ngamma three\n");
+    }
+
+    #[test]
+    fn context_aware_rejects_a_half_garbage_block() {
+        let content = "config_value = 100\nthreshold = 200\n";
+        let old = "config_value = 999\ntotally_unrelated_line_here";
+        assert!(
+            replace_text(content, &edit(old, "config_value = 42\nx", false))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn similarity_matches_never_apply_to_replace_all() {
+        let content = "alpha one\nbeta two\nalpha one\nbeta two\n";
+        let error =
+            replace_text(content, &edit("alpha one\nbeta twp", "QQ\nRR", true)).unwrap_err();
+        assert!(error.to_string().contains("approximate matches"));
+        let error =
+            replace_text(content, &edit("alpha one\nbeta twp", "QQ\nRR", false)).unwrap_err();
+        assert!(error.to_string().contains("multiple locations"));
+    }
+
+    #[test]
+    fn similarity_skips_a_pasted_read_file_gutter() {
+        let content = "alpha one\nbeta two\ngamma three\n";
+        let old = "1|alpha one\n2|beta 2\n3|gamma three";
+        assert!(
+            replace_text(content, &edit(old, "x", false))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn context_aware_no_match_on_a_large_file_is_bounded() {
+        let big = (0..10_000)
+            .map(|i| format!("line {i} content here"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let old = (0..40)
+            .map(|i| format!("nomatch xyzzy {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            replace_text(&big, &edit(&old, "x", false))
+                .unwrap()
+                .is_none()
         );
     }
 }
