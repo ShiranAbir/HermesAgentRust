@@ -298,12 +298,16 @@ async fn main() -> Result<()> {
                         ApiMode::resolve(api_mode, config.api_mode.as_deref(), &base_url)?;
                     let definitions = tools.definitions()?;
                     match api_mode {
-                        ApiMode::ChatCompletions => ChatModel::Completions(Completions::new(
-                            &base_url,
-                            model,
-                            stream,
-                            definitions,
-                        )?),
+                        ApiMode::ChatCompletions => {
+                            let system_prompt = profiles::read_soul(&root)?;
+                            ChatModel::Completions(Completions::with_system_prompt(
+                                &base_url,
+                                model,
+                                stream,
+                                definitions,
+                                system_prompt,
+                            )?)
+                        }
                         ApiMode::AnthropicMessages => ChatModel::Messages(Messages::new(
                             &base_url,
                             model,
