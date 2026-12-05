@@ -1505,12 +1505,19 @@ cases that can diverge from the supported cadence calculation return an
 explicit error. Fixtures cover uncapped gaps, DST, and due-window boundaries.
 The upstream cadence cache and dispatch integration remain open.
 
-## Compaction issue and pull request anchors
+## Compaction anchor index
 
-Lean compaction can append exact ASCII issue and pull request identifiers
-from compacted turns. It orders references by frequency and recency, applies
-redaction, and preserves an existing anchor heading. The pinned comparison
-checks the exact issue line. Other identifier categories remain open.
+Lean compaction appends the pinned `_build_anchor_index` ledger: PR/issue
+numbers, commit SHAs, branches, file paths, error strings, `@handles` and URLs
+harvested from the compacted turns with the upstream patterns. Each category is
+ranked by frequency then recency, capped, deduplicated, trimmed of trailing
+punctuation, filtered for the session-owner noise handles, and cut off together
+with every later category once the 7,000-character budget is exceeded. The
+whole section is redacted and an existing anchor heading is preserved. The
+pinned comparison checks the issue line. Unit tests cover every category, the
+caps and the budget cut-off. Skill-scaffold user turns are not rewritten to
+their typed form first, and the pinned comparison does not yet cover the other
+categories.
 
 ## Missing cron next-run proposals
 

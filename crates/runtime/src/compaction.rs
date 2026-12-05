@@ -28,7 +28,6 @@ const ACTIVE_TASK_MAX_CHARS: usize = 1_400;
 const INFLIGHT_TASK_REPLAY_HEADER: &str = "[STILL IN PROGRESS — this is the active request, restated after the compaction boundary because it was not finished yet. Continue it; do not start over.]";
 const ANCHOR_INDEX_HEADING: &str = "## Anchor Index (mechanically extracted, exact)";
 const ANCHOR_INDEX_BUDGET_CHARS: usize = 7_000;
-const ANCHOR_ISSUE_CAP: usize = 120;
 const SYNTHETIC_USER_PREFIXES: &[&str] = &[
     "[System:",
     "[CONTEXT",
@@ -1095,14 +1094,62 @@ mod pruning_tests {
         let turns = vec![Message::User {
             content: "#1234 #1000 #1234 #123 #1234567 #1234x #12".into(),
         }];
-        let section = append_issue_anchor_index("summary", &turns, str::to_owned);
+        let section = append_anchor_index("summary", &turns, str::to_owned);
         assert!(section.contains("PRs/issues: #1234(x2), #123, #1000\n(Exact identifiers"));
-        let redacted = append_issue_anchor_index("summary", &turns, redact_anchor_id);
+        let redacted = append_anchor_index("summary", &turns, redact_anchor_id);
         assert!(redacted.contains("PRs/issues: [REDACTED-ID](x2), #123, #1000"));
         assert_eq!(
             text_of(&turns[0]),
             "#1234 #1000 #1234 #123 #1234567 #1234x #12"
         );
+    }
+
+    #[test]
+    fn anchor_index_extracts_every_category_in_upstream_order() {
+        let turns = vec![
+            Message::User {
+                content: "Fix #1234 on feat/anchor-cats, see abcdef123456 and crates/a/src/lib.rs. @alice ping @teknium".into(),
+            },
+            Message::Assistant {
+                content: "ValueError: bad input.\nref https://example.com/path/to/page), again abcdef123456 crates/a/src/lib.rs".into(),
+                reasoning: Vec::new(),
+            },
+        ];
+        let out = append_anchor_index("s", &turns, str::to_owned);
+        let expected = [
+            "PRs/issues: #1234",
+            "commits: abcdef123456(x2)",
+            "branches: feat/anchor-cats",
+            "files: crates/a/src/lib.rs(x2)",
+            "errors: ValueError: bad input",
+            "handles: @alice",
+            "urls: https://example.com/path/to/page",
+        ]
+        .join("\n");
+        assert!(out.contains(&expected), "{out}");
+    }
+
+    #[test]
+    fn anchor_index_caps_categories_and_drops_over_budget_tail() {
+        let commits: String = (0..60).map(|i| format!("{i:012x} ")).collect();
+        let out = append_anchor_index("s", &[Message::User { content: commits }], str::to_owned);
+        let line = out.lines().find(|l| l.starts_with("commits: ")).unwrap();
+        assert_eq!(line.matches(", ").count(), 39);
+        // Equal counts rank the most recent first.
+        assert!(line.starts_with("commits: 00000000003b, 00000000003a"));
+        // A line that overflows the budget drops itself and every later category.
+        let files: String = (0..90)
+            .map(|i| {
+                format!(
+                    "crates/pkg{i:03}/src/module_with_long_name_{i:03}_{}.rs ",
+                    "x".repeat(70)
+                )
+            })
+            .collect();
+        let content = format!("#1234 {files} https://example.com/some/long/path");
+        let out = append_anchor_index("s", &[Message::User { content }], str::to_owned);
+        assert!(out.contains("PRs/issues: #1234") && !out.contains("files: "));
+        assert!(!out.contains("urls: "));
     }
 
     #[test]
@@ -1112,15 +1159,15 @@ mod pruning_tests {
         }];
         let existing = "summary\n\n## Anchor Index (mechanically extracted, exact)\nmodel text";
         assert_eq!(
-            append_issue_anchor_index(existing, &turns, str::to_owned),
+            append_anchor_index(existing, &turns, str::to_owned),
             existing
         );
         assert_eq!(
-            append_issue_anchor_index("summary", &[], str::to_owned),
+            append_anchor_index("summary", &[], str::to_owned),
             "summary"
         );
         assert_eq!(
-            append_issue_anchor_index(
+            append_anchor_index(
                 "summary",
                 &[Message::User {
                     content: "#12 #1234567".into()
@@ -2117,79 +2164,119 @@ pub fn ground_summary_task_snapshot(
     ground_historical_task_snapshot(summary, turns, &redact)
 }
 
-fn issue_anchor_line(turns: &[Message]) -> Option<String> {
-    let mut counts: std::collections::HashMap<&str, (usize, usize)> =
-        std::collections::HashMap::new();
-    let mut occurrence = 0usize;
-    for message in turns {
-        let text = text_of(message);
-        let bytes = text.as_bytes();
-        let mut index = 0usize;
-        while index < bytes.len() {
-            if bytes[index] != b'#' {
-                index += 1;
-                continue;
-            }
-            let start = index;
-            let mut end = start + 1;
-            while end < bytes.len() && bytes[end].is_ascii_digit() {
-                end += 1;
-            }
-            let digits = end - start - 1;
-            let next_is_word = text
-                .get(end..)
-                .and_then(|rest| rest.chars().next())
-                .is_some_and(|character| character.is_alphanumeric() || character == '_');
-            if (3..=6).contains(&digits) && !next_is_word {
-                let value = &text[start..end];
-                let entry = counts.entry(value).or_default();
-                entry.0 += 1;
-                entry.1 = occurrence;
-                occurrence += 1;
-                index = end;
-            } else {
-                index = start + 1;
-            }
-        }
-    }
-    if counts.is_empty() {
-        return None;
-    }
-    let mut ranked: Vec<_> = counts.into_iter().collect();
-    ranked.sort_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| b.1.1.cmp(&a.1.1)));
-    ranked.truncate(ANCHOR_ISSUE_CAP);
-    let line = format!(
-        "PRs/issues: {}",
-        ranked
+/// `_ANCHOR_PATTERNS`: label, pattern and per-category cap, in upstream order.
+const ANCHOR_PATTERNS: &[(&str, &str, usize)] = &[
+    ("PRs/issues", r"#\d{3,6}\b", 120),
+    ("commits", r"\b[0-9a-f]{9,40}\b", 40),
+    (
+        "branches",
+        r"\b(?:fix|feat|docs|refactor|chore|salvage|ent)/[A-Za-z0-9._/-]{3,60}",
+        40,
+    ),
+    (
+        "files",
+        r"\b[\w./-]+/[\w.-]+\.(?:py|ts|tsx|js|rs|md|yaml|yml|json|toml|sh)\b",
+        80,
+    ),
+    (
+        "errors",
+        r"\b(?:[A-Z][a-zA-Z]*Error|Exception|ENOSPC|EACCES|SIGKILL|Traceback)\b[^\n]{0,90}",
+        40,
+    ),
+    ("handles", r"@[A-Za-z0-9-]{3,30}\b", 40),
+    ("urls", r#"https?://[^\s)"']{10,110}"#, 30),
+];
+/// `_ANCHOR_NOISE`: lower-cased values never indexed (the session owner).
+const ANCHOR_NOISE: &[&str] = &["@teknium", "@teknium1"];
+
+fn anchor_regexes() -> &'static [regex::Regex] {
+    static REGEXES: std::sync::OnceLock<Vec<regex::Regex>> = std::sync::OnceLock::new();
+    REGEXES.get_or_init(|| {
+        ANCHOR_PATTERNS
             .iter()
-            .map(|(value, (count, _))| {
-                if *count > 1 {
-                    format!("{value}(x{count})")
-                } else {
-                    (*value).to_owned()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
-    (char_len(&line) <= ANCHOR_INDEX_BUDGET_CHARS).then_some(line)
+            .map(|(_, pattern, _)| regex::Regex::new(pattern).expect("static anchor pattern"))
+            .collect()
+    })
 }
 
-/// Append the pinned issue/PR subset of the lean mechanical anchor index. The summary and source
-/// transcript remain untouched; only identifiers found in the turns being compacted are added.
-pub fn append_issue_anchor_index(
-    summary: &str,
-    turns: &[Message],
-    redact: fn(&str) -> String,
-) -> String {
+/// Python `str.isspace` (what `str.strip()` trims): Unicode whitespace plus the C0 separators.
+fn py_space(character: char) -> bool {
+    character.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&character)
+}
+
+/// `_build_anchor_index` body lines: per category, values ranked by frequency then recency, capped,
+/// and cut off (this and every later category) once the character budget is exceeded.
+fn anchor_lines(turns: &[Message]) -> Vec<String> {
+    let text = turns
+        .iter()
+        .map(text_of)
+        .filter(|content| !content.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut lines = Vec::new();
+    if text.is_empty() {
+        return lines;
+    }
+    let mut used = 0usize;
+    for ((label, _, cap), regex) in ANCHOR_PATTERNS.iter().zip(anchor_regexes()) {
+        let mut counts: std::collections::HashMap<&str, (usize, usize)> =
+            std::collections::HashMap::new();
+        for (occurrence, found) in regex.find_iter(&text).enumerate() {
+            let value = found
+                .as_str()
+                .trim_matches(py_space)
+                .trim_end_matches(['.', ',', ';', ':']);
+            if ANCHOR_NOISE.contains(&value.to_lowercase().as_str()) {
+                continue;
+            }
+            let entry = counts.entry(value).or_default();
+            entry.0 += 1;
+            entry.1 = occurrence;
+        }
+        if counts.is_empty() {
+            continue;
+        }
+        let mut ranked: Vec<_> = counts.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| b.1.1.cmp(&a.1.1)));
+        ranked.truncate(*cap);
+        let line = format!(
+            "{label}: {}",
+            ranked
+                .iter()
+                .map(|(value, (count, _))| {
+                    if *count > 1 {
+                        format!("{value}(x{count})")
+                    } else {
+                        (*value).to_owned()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        if used + char_len(&line) > ANCHOR_INDEX_BUDGET_CHARS {
+            break;
+        }
+        used += char_len(&line);
+        lines.push(line);
+    }
+    lines
+}
+
+/// Append the lean mechanical anchor index (`_build_anchor_index`): exact PR/issue numbers, commit
+/// SHAs, branches, file paths, error strings, handles and URLs found in the turns being compacted.
+/// The summary and source transcript remain untouched. Skill-scaffold user turns are not rewritten
+/// to their typed form first (`_typed_user_text`).
+pub fn append_anchor_index(summary: &str, turns: &[Message], redact: fn(&str) -> String) -> String {
     if summary.contains(ANCHOR_INDEX_HEADING) {
         return summary.to_owned();
     }
-    let Some(line) = issue_anchor_line(turns) else {
+    let lines = anchor_lines(turns);
+    if lines.is_empty() {
         return summary.to_owned();
-    };
+    }
     let section = format!(
-        "\n\n{ANCHOR_INDEX_HEADING}\n{line}\n(Exact identifiers from the compacted region — use these verbatim, and as session_search query anchors to recover their full context.)"
+        "\n\n{ANCHOR_INDEX_HEADING}\n{}\n(Exact identifiers from the compacted region — use these verbatim, and as session_search query anchors to recover their full context.)",
+        lines.join("\n")
     );
     format!("{summary}{}", redact(&section))
 }

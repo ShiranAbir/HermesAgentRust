@@ -708,6 +708,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "hermes-contracts",
+ "regex",
  "serde_json",
  "thiserror",
  "tokio",
