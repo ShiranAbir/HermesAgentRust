@@ -13,6 +13,8 @@ use hermes_contracts::{Message, ModelReply};
 use hermes_runtime::{AdapterError, TextOutput};
 use regex::Regex;
 
+use super::repetition::{STOP_PATH_MIN_CHARS, is_repetition_dominated, is_runaway_repetition};
+
 /// `_LENGTH_CONTINUATION_OUTPUT_LIMIT`.
 const OUTPUT_LIMIT_NUDGE: &str = "[System: Your previous response was truncated by the output length limit. Continue exactly where you left off. Do not restart or repeat prior text. Finish the answer directly.]";
 
@@ -27,6 +29,32 @@ const TRUNCATED_FINAL: &str = "The model's reply was cut off before it finished 
 /// `_CEILING_NO_TEXT`.
 const CEILING_NO_TEXT: &str = "\u{26a0}\u{fe0f} **No visible answer was produced.** The model hit its output-token limit on every continuation attempt \u{2014} its reasoning consumed the entire budget each time.\n\nTo fix this:\n\u{2192} Lower reasoning effort: `/reasoning low` or `/reasoning none`\n\u{2192} Or raise max_tokens for this model";
 
+/// `repetition_copy` user copy: `outcome` names where the turn stopped.
+fn repetition_notice(outcome: &str) -> String {
+    format!(
+        "\u{26a0}\u{fe0f} **Response Stopped \u{2014} Repetition Detected**\n\nThe model fell into a repetition loop while writing this response, {outcome}\n\n\u{2192} Switch to a different model with `/model`\n\u{2192} Or resend your message (your conversation history is preserved)"
+    )
+}
+
+/// `_REPETITION_DOMINATED`: a length-truncated fragment that is mostly repeats.
+pub(super) fn repetition_truncated() -> String {
+    repetition_notice(
+        "so continuing would only produce more repeated text. The partial response was discarded.",
+    )
+}
+
+/// `_REPETITION_STREAM_CUT`: the stream was cut while the loop was live.
+pub(super) fn repetition_stream_cut() -> String {
+    repetition_notice(
+        "so the stream was stopped instead of running on. The partial response was discarded.",
+    )
+}
+
+/// `_REPETITION_STOPPED`: a completed (`stop`) answer at runaway scale.
+fn repetition_stopped() -> String {
+    repetition_notice("so the repeated output was discarded.")
+}
+
 /// `_THINKING_EXHAUSTED` user copy.
 const THINKING_EXHAUSTED: &str = "\u{26a0}\u{fe0f} **Thinking Budget Exhausted**\n\nThe model used all its output tokens on reasoning and had none left for the actual response.\n\nTo fix this:\n\u{2192} Lower reasoning effort: `/reasoning low` or `/reasoning minimal`\n\u{2192} Or switch to a larger/non-reasoning model with `/model`";
 
@@ -40,6 +68,8 @@ pub(super) enum Attempt {
     },
     /// `content_filter` / Anthropic `refusal`, with whatever explanation came back.
     Refused(String),
+    /// The live stream became a runaway repetition loop and was cut (`_runaway_repetition`).
+    Runaway,
 }
 
 pub(super) enum Step {
@@ -127,7 +157,21 @@ impl Recovery {
         output: &mut TextOutput<'_>,
     ) -> Result<Step, AdapterError> {
         match attempt {
-            Attempt::Reply(reply) => Ok(Step::Done(self.stitch(reply))),
+            Attempt::Reply(reply) => {
+                let reply = self.stitch(reply);
+                if let ModelReply::Text { chunks, .. } = &reply {
+                    let joined = strip_think_blocks(&chunks.concat()).trim().to_owned();
+                    if joined.chars().count() >= STOP_PATH_MIN_CHARS
+                        && is_runaway_repetition(&joined)
+                    {
+                        return Ok(Step::Done(self.notice(repetition_stopped(), output).await?));
+                    }
+                }
+                Ok(Step::Done(reply))
+            }
+            Attempt::Runaway => Ok(Step::Done(
+                self.notice(repetition_stream_cut(), output).await?,
+            )),
             Attempt::Refused(summary) => {
                 let copy = content_policy_reply(&summary);
                 Ok(Step::Done(self.notice(copy, output).await?))
@@ -153,6 +197,11 @@ impl Recovery {
                 if thinking_exhausted(&text) {
                     return Ok(Step::Done(
                         self.notice(THINKING_EXHAUSTED.to_owned(), output).await?,
+                    ));
+                }
+                if is_repetition_dominated(strip_think_blocks(&text).trim()) {
+                    return Ok(Step::Done(
+                        self.notice(repetition_truncated(), output).await?,
                     ));
                 }
                 self.continues += 1;

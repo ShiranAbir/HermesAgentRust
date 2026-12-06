@@ -18,6 +18,7 @@ use truncation::{Attempt, Recovery, Step};
 
 mod anthropic;
 mod reasoning_replay;
+mod repetition;
 mod responses;
 mod truncation;
 
@@ -960,6 +961,7 @@ async fn read_stream(
     let mut finish = None;
     let mut calls = BTreeMap::<usize, PartialCall>::new();
     let mut usage = None;
+    let mut watch = repetition::RunawayStreamWatch::new();
     while let Some(event) = events.next().await {
         let event = event?;
         if event.event == "error" {
@@ -1008,7 +1010,11 @@ async fn read_stream(
             }
             if let Some(content) = delta.content {
                 text.push_str(&content);
+                let runaway = watch.feed(&content);
                 output.push(content).await?;
+                if runaway {
+                    return Ok(Attempt::Runaway);
+                }
             }
             finish = choice.finish_reason;
         }

@@ -226,13 +226,31 @@ fn set_approval(profile: &Path, rest: &[&str]) -> String {
         return format!("{}\nSet with: /skills approval <on|off>", state(profile));
     };
     let arg = arg.trim().to_lowercase();
-    let value = match arg.as_str() {
-        "on" | "true" | "yes" | "1" | "enable" | "enabled" => "true",
-        "off" | "false" | "no" | "0" | "disable" | "disabled" => "false",
+    let enabled = match arg.as_str() {
+        "on" | "true" | "yes" | "1" | "enable" | "enabled" => true,
+        "off" | "false" | "no" | "0" | "disable" | "disabled" => false,
         _ => return format!("Invalid value '{arg}'. Use: on or off."),
     };
-    // This port has no in-session config writer; upstream's no-setter fallback names the command.
+    let saved = crate::profiles::set_config_value(
+        profile,
+        "skills",
+        "write_approval",
+        if enabled { "true" } else { "false" },
+    )
+    .map_err(|error| format!("{error:#}"))
+    .and_then(|()| {
+        // Verify-after-write: the live gate must now read the requested value.
+        if SkillManage::new(profile).write_approval_enabled() == enabled {
+            Ok(())
+        } else {
+            Err("the saved value did not take effect (is skills.write_approval set elsewhere in config.yaml?)".to_owned())
+        }
+    });
+    if let Err(error) = saved {
+        return format!("Failed to set skills.write_approval: {error}");
+    }
     format!(
-        "To change the skills approval gate, run:\n  hermes config set skills.write_approval {value}"
+        "skills.write_approval set to '{}'.",
+        if enabled { "on" } else { "off" }
     )
 }
