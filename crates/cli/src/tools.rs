@@ -28,6 +28,29 @@ pub enum Toolset {
     Skills,
 }
 
+/// Toolsets the interactive `chat` CLI offers when no `--toolset` flag is given. Upstream
+/// resolves `platform_toolsets.cli` and falls back to `hermes-cli`; the workspace-bound `file`
+/// and `terminal` toolsets and `web` stay behind their explicit flags in this port.
+pub fn cli_default_toolsets(source: &str) -> io::Result<Vec<Toolset>> {
+    let selected = hermes_config::toolsets::platform_toolsets(source, "cli")?;
+    let enabled = |name: &str| {
+        selected.as_ref().is_none_or(|names| {
+            names.iter().any(|candidate| {
+                candidate == name || matches!(candidate.as_str(), "hermes-cli" | "hermes")
+            })
+        })
+    };
+    Ok([
+        ("todo", Toolset::Todo),
+        ("memory", Toolset::Memory),
+        ("skills", Toolset::Skills),
+    ]
+    .into_iter()
+    .filter(|(name, _)| enabled(name))
+    .map(|(_, toolset)| toolset)
+    .collect())
+}
+
 enum Tool {
     FixtureEcho,
     TodoList,

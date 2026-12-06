@@ -96,7 +96,7 @@ enum Action {
         /// Maximum model calls for this chat turn (0 or a negative value means unlimited).
         #[arg(long, value_name = "N", allow_hyphen_values = true)]
         max_turns: Option<i64>,
-        /// Enable a native toolset.
+        /// Enable a native toolset (replaces the `platform_toolsets.cli` default).
         #[arg(long = "toolset", value_enum)]
         toolsets: Vec<Toolset>,
         /// Directory the native file toolset is allowed to read.
@@ -439,6 +439,14 @@ async fn main() -> Result<()> {
                 .map(|path| Workspace::open(&path, profiles.state_root()))
                 .transpose()
                 .context("open tool workspace")?;
+            // Without `--toolset`, offer the profile's `platform_toolsets.cli` (default: todo,
+            // memory and skills), as upstream's CLI does.
+            let toolsets = if toolsets.is_empty() {
+                tools::cli_default_toolsets(&profiles::read_config(&root)?)
+                    .context("read selected profile toolsets")?
+            } else {
+                toolsets
+            };
             let mut tools = Tools::new(
                 fixture.is_some() || fixture_tools,
                 &toolsets,

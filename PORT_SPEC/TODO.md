@@ -334,6 +334,8 @@ Track the port against Nous Research Hermes Agent at
     symlink-safe `skill_manage` path. Open: the gateway `/skills` review (gate-off notice, diff
     truncation), `/memory` review, persisting `approval on|off` in-session, `[auto]` background
     origin, `hermes skills` hub subcommands (upstream has no pending CLI subcommands).
+  - [x] Offer the profile's `platform_toolsets.cli` (default todo, memory, skills) in interactive `chat`
+    when no `--toolset` flag is given. Open: file, terminal and web stay behind explicit flags.
   - [x] Filter the local catalog by source and profile skill enablement.
   - [x] List configured MCP servers from the selected profile without contacting them.
 - [ ] **Client rewrites.** Port the TUI, dashboard, and desktop shell using the

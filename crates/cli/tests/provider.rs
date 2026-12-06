@@ -395,6 +395,11 @@ fn anthropic_messages_replays_parallel_tool_results_in_one_user_message() {
     use serde_json::json;
 
     let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("config.yaml"),
+        "platform_toolsets:\n  cli: []\n",
+    )
+    .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let server = thread::spawn(move || {
@@ -1055,6 +1060,11 @@ fn anthropic_messages_withholds_ambient_key_from_custom_endpoint() {
 #[test]
 fn custom_provider_ignores_ambient_openai_key() {
     let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("config.yaml"),
+        "platform_toolsets:\n  cli: []\n",
+    )
+    .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}/v1", listener.local_addr().unwrap());
     let server = thread::spawn(move || {
@@ -1198,6 +1208,11 @@ fn streamed_tool_fragments_replay_in_call_index_order() {
     use serde_json::json;
 
     let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("config.yaml"),
+        "platform_toolsets:\n  cli: []\n",
+    )
+    .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}/v1", listener.local_addr().unwrap());
     let server = thread::spawn(move || {

@@ -1821,6 +1821,11 @@ subcommands answer `not supported by this port yet`; the gateway `/skills` revie
 review and the `[auto]` background-review origin are not ported; upstream has no `hermes skills`
 pending subcommands, so none were added.
 
+Interactive `chat` without `--toolset` offers the toolsets named by the profile's
+`platform_toolsets.cli` (todo, memory and skills when unset, or `hermes-cli`/`hermes`), as
+upstream's CLI does; any `--toolset` flag replaces that default. Deviation: the workspace-bound
+`file` and `terminal` toolsets and `web` are only offered through their explicit flags.
+
 Authenticated gateway chat uses the same profile persona reader in all three
 provider modes. The pinned gateway comparison verifies that unauthorized
 requests do not read the persona, request fields cannot override it, and the

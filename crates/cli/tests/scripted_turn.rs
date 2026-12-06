@@ -575,6 +575,8 @@ fn native_todo_toolset_replays_its_snapshot_across_processes() {
             &read,
             "--resume",
             session,
+            "--toolset",
+            "memory",
         ],
     );
     assert_eq!(text(&disabled).trim(), "done");
