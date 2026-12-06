@@ -109,11 +109,20 @@ async fn mock() -> (String, Seen) {
     (format!("http://{address}/"), seen)
 }
 
+/// Tests asserting exact vendor requests keep the process-wide search memo out of the way.
+fn uncached() -> WebConfig {
+    WebConfig {
+        cache_enabled: false,
+        ..WebConfig::default()
+    }
+}
+
 fn web(api_url: Option<String>, key: Option<&str>) -> Web {
     Web::with_settings(Settings {
         api_key: key.map(str::to_owned),
         api_url,
         allow_private: false,
+        config: uncached(),
         ..Settings::default()
     })
 }
@@ -168,7 +177,7 @@ async fn search_returns_the_result_shape_and_honors_the_limit() {
     let seen = seen.lock().unwrap();
     assert_eq!(seen[0].0, "/v2/search");
     assert_eq!(seen[0].1.as_deref(), Some("Bearer fc-test-key"));
-    assert_eq!(seen[0].2, json!({"query": "rust", "limit": 3}));
+    assert_eq!(seen[0].2, json!({"query": "rust", "limit": 10}));
 }
 
 #[tokio::test]
@@ -190,7 +199,7 @@ async fn search_limit_defaults_to_five_and_is_clamped() {
         "keyless self-hosted calls send no credential"
     );
     assert_eq!(seen[1].2["limit"], 100);
-    assert_eq!(seen[2].2["limit"], 1);
+    assert_eq!(seen[2].2["limit"], 10);
 }
 
 #[tokio::test]
@@ -546,6 +555,7 @@ fn with_policy(api_url: String, rules: &[&str]) -> Web {
     Web::with_settings(Settings {
         api_key: Some("k".to_owned()),
         api_url: Some(api_url),
+        config: uncached(),
         policy: Some(policy::Policy {
             rules: rules
                 .iter()
@@ -597,4 +607,282 @@ async fn extract_refuses_a_redirect_target_on_the_blocklist() {
     assert_eq!(entry["title"], "Hop");
     assert_eq!(entry["content"], "");
     assert_eq!(entry["blocked_by_policy"]["rule"], "93.184.216.35");
+}
+
+fn cached(api_url: String, dir: &std::path::Path, policy: Option<policy::Policy>) -> Web {
+    Web::with_settings(Settings {
+        api_key: Some("k".to_owned()),
+        api_url: Some(api_url),
+        cache_dir: Some(dir.to_path_buf()),
+        policy,
+        ..Settings::default()
+    })
+}
+
+fn calls(seen: &Seen, path: &str) -> usize {
+    seen.lock()
+        .unwrap()
+        .iter()
+        .filter(|(seen_path, _, _)| seen_path == path)
+        .count()
+}
+
+fn blocking(rule: &str) -> policy::Policy {
+    policy::Policy {
+        rules: vec![policy::Rule {
+            pattern: rule.to_owned(),
+            source: "config".to_owned(),
+        }],
+    }
+}
+
+fn index_of(dir: &std::path::Path) -> Value {
+    let text = std::fs::read_to_string(dir.join("extract-index.json")).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+fn body_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|item| item.unwrap().path())
+        .filter(|path| path.to_string_lossy().ends_with(".cache.md"))
+        .collect()
+}
+
+#[test]
+fn limits_bucket_up_to_ten_twenty_fifty_and_a_hundred() {
+    let buckets: Vec<usize> = [1, 10, 11, 20, 21, 50, 51, 100]
+        .into_iter()
+        .map(cache::bucket_limit)
+        .collect();
+    assert_eq!(buckets, [10, 10, 20, 20, 50, 50, 100, 100]);
+}
+
+#[tokio::test]
+async fn search_memo_shares_bucketed_limits_and_normalized_queries() {
+    let (url, seen) = mock().await;
+    let tool = Web::with_settings(Settings {
+        api_url: Some(url),
+        ..Settings::default()
+    });
+    let first = parse(
+        &tool
+            .search(&json!({"query": "Memo  Share", "limit": 3}))
+            .await,
+    );
+    assert_eq!(first["data"]["web"].as_array().unwrap().len(), 3);
+    let second = parse(
+        &tool
+            .search(&json!({"query": " memo share ", "limit": 6}))
+            .await,
+    );
+    assert_eq!(second["data"]["web"].as_array().unwrap().len(), 6);
+    assert_eq!(calls(&seen, "/v2/search"), 1, "one paid call per bucket");
+    assert_eq!(seen.lock().unwrap()[0].2["limit"], 10);
+    tool.search(&json!({"query": "memo share", "limit": 30}))
+        .await;
+    assert_eq!(
+        calls(&seen, "/v2/search"),
+        2,
+        "a larger bucket is a new key"
+    );
+}
+
+#[tokio::test]
+async fn search_memo_skips_failures_disabled_caches_and_expired_entries() {
+    let (url, seen) = mock().await;
+    let tool = Web::with_settings(Settings {
+        api_url: Some(url.clone()),
+        ..Settings::default()
+    });
+    tool.search(&json!({"query": "boom"})).await;
+    tool.search(&json!({"query": "boom"})).await;
+    assert_eq!(calls(&seen, "/v2/search"), 2, "failures are not memoized");
+
+    let off = Web::with_settings(Settings {
+        api_url: Some(url.clone()),
+        config: uncached(),
+        ..Settings::default()
+    });
+    off.search(&json!({"query": "memo off"})).await;
+    off.search(&json!({"query": "memo off"})).await;
+    assert_eq!(calls(&seen, "/v2/search"), 4);
+
+    let expiring = Web::with_settings(Settings {
+        api_url: Some(url),
+        config: WebConfig {
+            cache_ttl_secs: 0,
+            ..WebConfig::default()
+        },
+        ..Settings::default()
+    });
+    expiring.search(&json!({"query": "memo ttl"})).await;
+    expiring.search(&json!({"query": "memo ttl"})).await;
+    assert_eq!(calls(&seen, "/v2/search"), 6);
+}
+
+#[tokio::test]
+async fn extract_cache_serves_the_second_call_and_lays_out_the_profile_cache() {
+    let (url, seen) = mock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache_dir = dir.path().join("cache").join("web");
+    let tool = cached(url, &cache_dir, None);
+    let args = json!({"urls": ["https://93.184.216.34/ok"]});
+    let first = parse(&tool.extract(&args).await);
+    let second = parse(&tool.extract(&args).await);
+    assert_eq!(first, second);
+    assert_eq!(second["results"][0]["title"], "Hello page");
+    assert_eq!(second["results"][0]["content"], "# Hello\n\nbody text");
+    assert_eq!(calls(&seen, "/v2/scrape"), 1);
+
+    let index = index_of(&cache_dir);
+    let entries = index.as_object().unwrap();
+    assert_eq!(entries.len(), 1);
+    let (digest, entry) = entries.iter().next().unwrap();
+    assert_eq!(digest.len(), 16);
+    let file = entry["file"].as_str().unwrap();
+    assert!(file.ends_with(&format!("93.184.216.34-{digest}.cache.md")));
+    assert_eq!(
+        std::fs::read_to_string(file).unwrap(),
+        "# Hello\n\nbody text"
+    );
+    assert_eq!(entry["url"], "https://93.184.216.34/ok");
+    assert_eq!(entry["content_sha256"].as_str().unwrap().len(), 64);
+    assert!(entry.get("final_url").is_none());
+    assert_eq!(cache::cache_dir(dir.path()), cache_dir);
+}
+
+#[tokio::test]
+async fn extract_cache_ignores_errors_local_hosts_exempt_hosts_and_expiry() {
+    let (url, seen) = mock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let tool = cached(url.clone(), dir.path(), None);
+    for _ in 0..2 {
+        tool.extract(&json!({"urls": ["https://93.184.216.34/missing"]}))
+            .await;
+    }
+    assert_eq!(
+        calls(&seen, "/v2/scrape"),
+        2,
+        "origin errors are not cached"
+    );
+
+    let private = Web::with_settings(Settings {
+        api_key: Some("k".to_owned()),
+        api_url: Some(url.clone()),
+        allow_private: true,
+        cache_dir: Some(dir.path().to_path_buf()),
+        ..Settings::default()
+    });
+    for _ in 0..2 {
+        private
+            .extract(&json!({"urls": ["http://127.0.0.1:9/ok"]}))
+            .await;
+    }
+    assert_eq!(
+        calls(&seen, "/v2/scrape"),
+        4,
+        "loopback pages are not cached"
+    );
+
+    let exempt = Web::with_settings(Settings {
+        api_key: Some("k".to_owned()),
+        api_url: Some(url.clone()),
+        cache_dir: Some(dir.path().to_path_buf()),
+        config: WebConfig {
+            cache_exempt_hosts: vec!["*.184.216.34".to_owned()],
+            ..WebConfig::default()
+        },
+        ..Settings::default()
+    });
+    for _ in 0..2 {
+        exempt
+            .extract(&json!({"urls": ["https://93.184.216.34/ok"]}))
+            .await;
+    }
+    assert_eq!(calls(&seen, "/v2/scrape"), 6, "exempt hosts fetch live");
+
+    let expiring = Web::with_settings(Settings {
+        api_key: Some("k".to_owned()),
+        api_url: Some(url),
+        cache_dir: Some(dir.path().to_path_buf()),
+        config: WebConfig {
+            cache_ttl_secs: 0,
+            ..WebConfig::default()
+        },
+        ..Settings::default()
+    });
+    for _ in 0..2 {
+        expiring
+            .extract(&json!({"urls": ["https://93.184.216.34/ok"]}))
+            .await;
+    }
+    assert_eq!(calls(&seen, "/v2/scrape"), 8);
+}
+
+#[tokio::test]
+async fn extract_cache_reruns_the_blocklist_on_hits_and_their_final_urls() {
+    let (url, seen) = mock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let args = json!({"urls": ["https://93.184.216.34/ok", "https://93.184.216.34/hop"]});
+    let warm = parse(&cached(url.clone(), dir.path(), None).extract(&args).await);
+    assert_eq!(warm["results"][1]["url"], "https://93.184.216.35/final");
+    assert_eq!(calls(&seen, "/v2/scrape"), 2);
+    let index = index_of(dir.path());
+    let finals: Vec<&str> = index
+        .as_object()
+        .unwrap()
+        .values()
+        .filter_map(|entry| entry["final_url"].as_str())
+        .collect();
+    assert_eq!(finals, ["https://93.184.216.35/final"]);
+
+    // Unchanged policy: both come from disk, the redirector under its requested URL.
+    let hit = parse(&cached(url.clone(), dir.path(), None).extract(&args).await);
+    assert_eq!(calls(&seen, "/v2/scrape"), 2);
+    assert_eq!(hit["results"][1]["url"], "https://93.184.216.34/hop");
+    assert_eq!(hit["results"][1]["content"], "moved");
+
+    // A blocklist added after caching still bites: a hit whose recorded final URL is now
+    // blocked becomes a miss, and the live fetch refuses the redirect.
+    let blocked = parse(
+        &cached(url.clone(), dir.path(), Some(blocking("93.184.216.35")))
+            .extract(&args)
+            .await,
+    );
+    assert_eq!(calls(&seen, "/v2/scrape"), 3);
+    assert_eq!(blocked["results"][0]["content"], "# Hello\n\nbody text");
+    assert_eq!(
+        blocked["results"][1]["blocked_by_policy"]["host"],
+        "93.184.216.35"
+    );
+    assert_eq!(blocked["results"][1]["content"], "");
+
+    // The requested host itself is refused before any lookup.
+    let refused = parse(
+        &cached(url, dir.path(), Some(blocking("93.184.216.34")))
+            .extract(&args)
+            .await,
+    );
+    assert_eq!(calls(&seen, "/v2/scrape"), 3);
+    assert_eq!(
+        refused["results"][0]["blocked_by_policy"]["host"],
+        "93.184.216.34"
+    );
+}
+
+#[tokio::test]
+async fn extract_cache_serves_only_the_body_its_entry_was_recorded_for() {
+    let (url, seen) = mock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let tool = cached(url, dir.path(), None);
+    let hop = json!({"urls": ["https://93.184.216.34/hop"]});
+    tool.extract(&hop).await;
+    let files = body_files(dir.path());
+    assert_eq!(files.len(), 1);
+    std::fs::write(&files[0], "tampered").unwrap();
+    // The entry carries a final URL, so its body digest must match: a mismatch is a miss.
+    let output = parse(&tool.extract(&hop).await);
+    assert_eq!(output["results"][0]["content"], "moved");
+    assert_eq!(calls(&seen, "/v2/scrape"), 2);
 }

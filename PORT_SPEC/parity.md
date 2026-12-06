@@ -2409,6 +2409,26 @@ blocking without a backend call, redirect into private space, secret URLs,
 truncation, limit clamping, origin errors, binary and image pages, token
 masking, invalid items, the five-URL cap, toolset wiring, and SSRF unit cases.
 
+Result caches (`tools/web_result_cache.py`, `web/cache.rs`): `web_search` is memoized in
+process, keyed by (backend name, case-folded whitespace-collapsed query, limit bucket), with
+a per-key single-flight lock so concurrent identical queries share one vendor call. The
+vendor is asked for the bucketed count (10/20/50/100, rounding up) and the caller's count is
+sliced out; only `success: true` responses are stored. `web_extract` caches each successful
+page on disk under the profile's `cache/web` (a legacy `web_cache` directory is kept when it
+exists and the new one does not): body `{host-slug}-{sha256(url\nmarkdown\nbackend)[:16]}.cache.md`
+and the sidecar `extract-index.json` (digest to `url`, `file`, `title`, `fetched_at`,
+`content_sha256`, `final_url`, newest 500 kept, atomic replace). `web.cache_enabled`
+(default on), `web.cache_ttl_minutes` (default 20, clamped 1 to 1440) and
+`web.cache_exempt_hosts` (exact, `*.` or parent domain) are read; loopback, private, LAN and
+single-label hosts are never cached; pages over 2,000,000 characters are skipped. A hit sits
+after the secret-URL, private-URL and website-blocklist gates, is refused as a miss when the
+index path escapes `cache/web`, the body no longer matches its recorded digest (when a
+`final_url` or digest exists), or the recorded `final_url` now fails the blocklist or the
+private-address check; the live fetch then re-gates the redirect. Hits go through the normal
+truncation pipeline and report the requested URL. Tests: `web/tests.rs` (memo sharing,
+TTL, failures, disabled, cache layout, exemptions, blocklist on final URL, tampered body)
+and config parser tests.
+
 Backends and selection: Tavily (`/search`, `/extract`, `TAVILY_BASE_URL`),
 Perplexity (`/search`, `/sdk/content/snippets` with the URL-path-word query,
 `PERPLEXITY_BASE_URL`), Exa (REST `/search`, `/contents`), Parallel (REST
@@ -2429,10 +2449,10 @@ servers (`web/backend_tests.rs`).
 
 Open gaps: DDGS, xAI, OpenAI-native and the Nous Tool Gateway / managed
 Perplexity; the keyless tiers (Tavily/Exa/Parallel/Keenable without a key
-report the missing-key error) and `web.provider_tier`; Exa and Parallel are
+report the missing-key error) and `web.provider_tier` (they need the keyless MCP ring,
+which is not ported); Exa and Parallel are
 spoken to over REST rather than their SDKs, so SDK-specific error wording
-differs (`<Vendor> <kind> failed: HTTP <code>: <body>`); config values for credentials (the selected profile `.env` and process environment are read); managed-scope pins of `allow_private_urls` and `fake_ip_ranges`, netmask-form CIDR entries; the keyless rescue ring and keyless Firecrawl cloud;
-search memo, bucketed limits, and the extract disk cache; storing the full text
+differs (`<Vendor> <kind> failed: HTTP <code>: <body>`); config values for credentials (the selected profile `.env` and process environment are read); managed-scope pins of `allow_private_urls` and `fake_ip_ranges`, netmask-form CIDR entries; the keyless rescue ring and keyless Firecrawl cloud; storing the full text
 of truncated pages (the footer uses upstream's "could not be stored" variant
 because `read_file` cannot reach `cache/web`); `web.extract_char_limit` and
 `web.extract_timeout` config; HTTP `Interrupted` cancellation; the `search`
@@ -2450,8 +2470,7 @@ backend call and again for a redirect target (after the private-address check
 for Firecrawl, before it for other backends), with upstream's message and a
 `blocked_by_policy` `{host, rule, source}` entry. A malformed config fails open.
 Tests: `web/policy.rs`, `web/tests.rs`, config parser tests. Gaps: the 30 second
-policy cache (Rust re-reads per call), `fnmatch` `[seq]` classes, the cached
-final-URL gate (no extract cache yet), keyless-rescue skipping, and the vision,
+policy cache (Rust re-reads per call), `fnmatch` `[seq]` classes, keyless-rescue skipping, and the vision,
 browser, skills-hub and image-source consumers.
 
 
