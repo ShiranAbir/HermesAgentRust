@@ -470,7 +470,7 @@ cargo build --locked -p hermes-cli
 The fifteen differential cases compare approve versus refuse against the actual
 gate for each case.
 
-### Terminal tool (foreground, local backend)
+### Terminal tool (foreground and background, local backend)
 
 `--toolset terminal --workspace DIR` (and `platform_toolsets.api_server`
 listing `terminal` explicitly) expose upstream's `terminal` tool
@@ -509,6 +509,33 @@ Process handling: each command is its own process group; the group is killed
 (SIGKILL via the `rustix` safe API) on timeout, on cancellation, and when a
 pipe holder outlives the shell.
 
+Background processes (`terminal/background.rs`, `terminal/process.rs`; upstream
+`tools/terminal_tool_background.py`, `terminal_backends/process_registry.py`,
+`tools/process_manage_tool.py`): `background: true` runs the same approval flow
+as foreground (hardline floor, allowlist, prompts, unattended modes) before the
+spawn, then starts the command in its own process group and returns upstream's
+`{output: "Background process started", session_id: "proc_<12 hex>", pid,
+exit_code: 0, error: null}` plus `approval` and the silent-background `hint`.
+`timeout` above 600 s without `background` is promoted to a background process
+(`promoted_from_foreground` note), as upstream. The `process_manage` tool ships
+with upstream's exact schema and the actions `list`, `poll`, `log`, `wait`,
+`kill`, `write`, `submit`, `close`, `handoff`, with upstream's result shapes
+(`not_found`, `exited`, `timeout` with `process_running` and `timeout_note`,
+`killed` with `completion_reason` and `termination_source`, `already_exited`,
+`output_cut`, paged `log` with `total_lines` and `showing`), unique-prefix
+session ids (`4dae` resolves `proc_4dae...`, minimum four characters), output
+ANSI-stripped and redacted, `TERMINAL_TIMEOUT` (default 180) as the wait default
+and cap, and the error texts `session_id is required for <action>` and
+`Unknown process action: <x>. Use: ...`. Caps follow upstream: 200,000-character
+rolling output buffer, 64 tracked processes (oldest finished pruned), finished
+entries listed for 1,800 s after start. `kill` sends SIGTERM to the group, then
+SIGKILL after one second, and reports exit code -15 as upstream. The registry
+is owned by the session's tool set, and dropping it (CLI exit, end of the
+gateway request) SIGKILLs every group still alive, including members that kept
+the pipes after the shell exited. Stdin actions report upstream's no-stdin
+errors, since background processes run with stdin on `/dev/null` and this port
+has no PTY.
+
 ```sh
 cargo test --locked -p hermes-cli --test terminal
 cargo test --locked -p hermes-cli --bin hermes terminal
@@ -516,9 +543,19 @@ cargo test --locked -p hermes-cli --bin hermes terminal
 
 Gaps against the pinned upstream:
 
-- Background processes (`background`, `notify`, `heartbeat`, `persist_on_release`,
-  `process_manage`), PTY, over-cap timeout promotion, `&` auto-backgrounding, and
-  non-local backends (docker, ssh, modal, ...) are refused or absent.
+- Background gaps: `notify` and `heartbeat` are accepted but, as upstream does for
+  a session that cannot receive async completions, report `notify_unsupported`
+  (no notification, watch pattern or heartbeat delivery exists in this port);
+  `persist_on_release` is refused because processes end with the tool set; the
+  wait/poll auto-notify promotion, `acknowledge`, interrupt and steer release of a
+  wait, subagent `handoff` (returns upstream's not-a-subagent error), owner and
+  session-key scoping of ids (one registry per tool set), the crash-recovery
+  checkpoint `processes.json`, the 7-day retained-result store, systemd scopes,
+  and the `A && B &` rewrite are not ported. Persistence across restarts is out of
+  scope: a restarted process answers `not_found`. `pty=true` falls back to pipe
+  mode with a `pty_note` (no PTY), trailing-`&` auto-backgrounding still refuses
+  with upstream's guidance text, and non-local backends (docker, ssh, modal, ...)
+  are absent.
 - No persistent cwd or environment between calls, no sudo password plumbing, no
   environment scrubbing of the child, no spill file for output beyond the capture
   window (the window keeps head and tail; omitted counts are approximate for

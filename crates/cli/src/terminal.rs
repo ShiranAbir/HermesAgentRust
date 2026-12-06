@@ -2,12 +2,13 @@
 //!
 //! Ports the schema of upstream `tools/terminal_tool.py`, its foreground argument rules, the
 //! result envelope, head/tail truncation with redaction, and the approval flow of
-//! `approval/gate.py::check_all_command_guards`. Background processes, PTYs, persistent
-//! shell state and non-local backends are recorded as gaps in the parity ledger.
+//! `approval/gate.py::check_all_command_guards`. Background processes live in `background`
+//! and are managed by the `process` module's `process_manage` tool. PTYs, persistent shell
+//! state and non-local backends are recorded as gaps in the parity ledger.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use hermes_config::approval::{ApprovalPolicy, UnattendedMode};
 use hermes_runtime::ApprovalDecision;
@@ -19,8 +20,10 @@ use crate::write_file::{self, ApprovalContext};
 
 mod aliases;
 mod allowlist;
+pub mod background;
 mod exec;
 pub mod guard;
+pub mod process;
 
 pub const FOREGROUND_MAX_TIMEOUT: u64 = 600;
 const DEFAULT_TIMEOUT: u64 = 180;
@@ -85,6 +88,19 @@ pub struct Request {
     pub command: String,
     pub timeout: u64,
     pub workdir: Option<PathBuf>,
+    pub background: Option<Background>,
+}
+
+/// How a call starts a tracked background process.
+pub struct Background {
+    /// The call asked for a notification (`notify`, `heartbeat`, or a promoted timeout).
+    pub notify: bool,
+    pub patterns: bool,
+    pub heartbeat: i64,
+    pub pty: bool,
+    pub persist: bool,
+    /// The over-cap foreground timeout this call was promoted from.
+    pub promoted_from: Option<u64>,
 }
 
 fn error_json(error: &str, status: Option<&str>) -> String {
@@ -120,7 +136,7 @@ fn is_background_shell(command: &str) -> Option<&'static str> {
             .any(|w| w == *word)
     }) {
         return Some(
-            "Foreground command uses shell-level background wrappers (nohup/disown/setsid). Background processes are not supported by this port yet; run the command in the foreground without the wrapper.",
+            "Foreground command uses shell-level background wrappers (nohup/disown/setsid). Re-send WITHOUT the wrapper as terminal(command=\"<cmd>\", background=true, notify_on_complete=true) so Hermes tracks the process, then run readiness checks and tests in separate commands.",
         );
     }
     let bytes: Vec<char> = unquoted.chars().collect();
@@ -140,7 +156,7 @@ fn is_background_shell(command: &str) -> Option<&'static str> {
             continue;
         }
         return Some(
-            "Foreground command uses '&' backgrounding. Background processes are not supported by this port yet; re-send without the '&' and run it in the foreground.",
+            "Foreground command uses '&' backgrounding. Re-send WITHOUT the '&' as terminal(command=\"<cmd>\", background=true) — add notify_on_complete=true for bounded jobs — then run health checks and tests in follow-up terminal calls.",
         );
     }
     None
@@ -179,15 +195,17 @@ pub fn request(arguments: &Value, cwd: &Path) -> Result<Request, String> {
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let pty = args.get("pty").and_then(Value::as_bool).unwrap_or(false);
-    match args.get("heartbeat") {
-        None | Some(Value::Null) => {}
-        Some(Value::Number(number)) if number.as_i64().is_some_and(|value| value >= 0) => {}
+    let heartbeat = match args.get("heartbeat") {
+        None | Some(Value::Null) => 0,
+        Some(Value::Number(number)) if number.as_i64().is_some_and(|value| value >= 0) => {
+            number.as_i64().unwrap_or(0)
+        }
         Some(_) => {
             return Err(tool_error(
                 "heartbeat must be a whole number of seconds (0 disables; positive values are clamped to min 60).",
             ));
         }
-    }
+    };
     if !background {
         if notify.is_some_and(|value| value != &json!(false)) {
             return Err(tool_error(
@@ -235,22 +253,14 @@ pub fn request(arguments: &Value, cwd: &Path) -> Result<Request, String> {
             None => return Err(tool_error("timeout must be an integer number of seconds.")),
         },
     };
-    if background {
-        return Err(error_json(
-            "Background terminal processes are not supported by this port yet. Run the command in the foreground (background=false) with a suitable timeout.",
-            Some("error"),
-        ));
-    }
-    if let Some(message) = is_background_shell(&command) {
-        return Err(error_json(message, Some("error")));
-    }
-    if timeout.is_some_and(|seconds| seconds > FOREGROUND_MAX_TIMEOUT) {
-        return Err(error_json(
-            &format!(
-                "Foreground timeouts above {FOREGROUND_MAX_TIMEOUT}s would run as a tracked background process upstream; background processes are not supported by this port yet. Use a timeout of at most {FOREGROUND_MAX_TIMEOUT} seconds."
-            ),
-            Some("error"),
-        ));
+    let mut promoted_from = None;
+    if !background {
+        if let Some(message) = is_background_shell(&command) {
+            return Err(error_json(message, Some("error")));
+        }
+        if timeout.is_some_and(|seconds| seconds > FOREGROUND_MAX_TIMEOUT) {
+            promoted_from = timeout;
+        }
     }
     let workdir = match args.get("workdir") {
         None | Some(Value::Null) => None,
@@ -276,10 +286,49 @@ pub fn request(arguments: &Value, cwd: &Path) -> Result<Request, String> {
             ));
         }
     };
+    let background = if background || promoted_from.is_some() {
+        // `notify` is the advertised interface; `notify_on_complete` and `watch_patterns` are
+        // upstream's unadvertised aliases, and an explicit `notify` wins.
+        let mut notify_on_complete = args
+            .get("notify_on_complete")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut patterns = args
+            .get("watch_patterns")
+            .and_then(Value::as_array)
+            .is_some_and(|list| !list.is_empty());
+        match notify {
+            Some(Value::Bool(flag)) => notify_on_complete = *flag,
+            Some(Value::Array(list)) => {
+                patterns = !list.is_empty();
+                notify_on_complete = false;
+            }
+            _ => {}
+        }
+        if heartbeat > 0 {
+            notify_on_complete = true;
+        }
+        if promoted_from.is_some() {
+            // Promotion implies notify_on_complete and drops any pattern list.
+            notify_on_complete = true;
+            patterns = false;
+        }
+        Some(Background {
+            notify: notify_on_complete,
+            patterns,
+            heartbeat,
+            pty,
+            persist,
+            promoted_from,
+        })
+    } else {
+        None
+    };
     Ok(Request {
         command,
         timeout: timeout.unwrap_or(DEFAULT_TIMEOUT),
         workdir,
+        background,
     })
 }
 
@@ -293,6 +342,7 @@ pub struct Terminal {
     pub cwd: PathBuf,
     pub profile: PathBuf,
     verdicts: Mutex<HashMap<String, Verdict>>,
+    registry: Arc<background::Registry>,
 }
 
 fn preview(command: &str) -> String {
@@ -332,7 +382,13 @@ impl Terminal {
             cwd,
             profile,
             verdicts: Mutex::default(),
+            registry: Arc::default(),
         }
+    }
+
+    /// The background processes this tool starts, shared with `process_manage`.
+    pub fn registry(&self) -> Arc<background::Registry> {
+        Arc::clone(&self.registry)
     }
 
     /// The guard of upstream's `check_all_command_guards`, run before the effect starts.
@@ -496,6 +552,9 @@ impl Terminal {
             }
         };
         let cwd = request.workdir.clone().unwrap_or_else(|| self.cwd.clone());
+        if let Some(options) = &request.background {
+            return self.spawn_background(&request.command, &cwd, options, note);
+        }
         match exec::run(&request.command, &cwd, request.timeout).await {
             Ok(outcome) => finalize(&request.command, outcome, note),
             Err(error) => error_json(
@@ -503,6 +562,78 @@ impl Terminal {
                 None,
             ),
         }
+    }
+}
+
+const SILENT_BACKGROUND_HINT: &str = "background=true without notify_on_complete=true means this process runs SILENTLY — you will not be told when it exits. If this is a bounded task (test suite, build, CI poller, deploy, anything with a defined end), you almost certainly wanted notify_on_complete=true so the system pings you on exit. Re-launch with notify_on_complete=true, or call process_manage(action='poll') / process_manage(action='wait') yourself to learn the outcome. Only ignore this hint for genuine long-lived processes that never exit (servers, watchers, daemons).";
+
+const ASYNC_UNSUPPORTED_NOTE: &str = "notify_on_complete / watch_patterns are not available in this session — it cannot receive an async completion after the turn ends (a one-shot runner such as `hermes -z`, a /bg background task, a cron job, a Kanban worker, a hosted agent, or a stateless HTTP endpoint). The process is running in the background; retrieve its result with process_manage(action='poll') or process_manage(action='wait').";
+
+const PROMOTED_NOTE_POLL_ONLY: &str = "Requested foreground timeout {requested}s exceeds the {cap}s cap, so this command was started as a tracked background process instead of being refused. Do NOT re-run it. This session cannot receive completion notifications, so poll it with process_manage(action=\"poll\", session_id=...) until it exits.";
+
+const PTY_UNSUPPORTED_NOTE: &str =
+    "pty=true is not supported by this port, so the process runs in pipe mode without stdin.";
+
+impl Terminal {
+    /// `spawn_background_process`: start a tracked process and return its result. No
+    /// notification can reach a later turn here, so `notify` and patterns are reported as
+    /// unsupported, as upstream does for a session without async delivery.
+    fn spawn_background(
+        &self,
+        command: &str,
+        cwd: &Path,
+        options: &Background,
+        approval: Option<String>,
+    ) -> String {
+        if options.persist {
+            return error_json(
+                "persist_on_release is not supported by this port: background processes end with the session.",
+                Some("error"),
+            );
+        }
+        let process = match self.registry.spawn(command, cwd) {
+            Ok(process) => process,
+            Err(error) => {
+                return json!({
+                    "output": "",
+                    "exit_code": -1,
+                    "error": background::redact(&format!("Failed to start background process: {error}")),
+                })
+                .to_string();
+            }
+        };
+        let mut result = json!({
+            "output": "Background process started",
+            "session_id": process.id(),
+            "pid": process.pid(),
+            "exit_code": 0,
+            "error": null,
+        });
+        if let Some(note) = approval {
+            result["approval"] = json!(note);
+        }
+        if options.pty {
+            result["pty_note"] = json!(PTY_UNSUPPORTED_NOTE);
+        }
+        if !options.notify && !options.patterns {
+            result["hint"] = json!(SILENT_BACKGROUND_HINT);
+        }
+        if options.notify || options.patterns {
+            result["notify_on_complete"] = json!(false);
+            result["notify_unsupported"] = json!(ASYNC_UNSUPPORTED_NOTE);
+        }
+        if options.heartbeat > 0 {
+            result["heartbeat_ignored"] =
+                json!("heartbeat needs notify=true delivery, which this session cannot receive");
+        }
+        if let Some(requested) = options.promoted_from {
+            result["promoted_from_foreground"] = json!(
+                PROMOTED_NOTE_POLL_ONLY
+                    .replace("{requested}", &requested.to_string())
+                    .replace("{cap}", &FOREGROUND_MAX_TIMEOUT.to_string())
+            );
+        }
+        result.to_string()
     }
 }
 
@@ -707,10 +838,8 @@ mod tests {
     fn rejects_background_and_invalid_arguments() {
         let cwd = Path::new("/");
         for arguments in [
-            json!({"command": "ls", "background": true}),
             json!({"command": "ls", "pty": true}),
             json!({"command": "ls", "timeout": 0}),
-            json!({"command": "ls", "timeout": 601}),
             json!({"command": 5}),
             json!({"command": "sleep 5 &"}),
             json!({"command": "ls", "workdir": "relative"}),
@@ -718,5 +847,37 @@ mod tests {
             assert!(request(&arguments, cwd).is_err(), "{arguments}");
         }
         assert!(request(&json!({"command": "echo a && echo b 2>&1"}), cwd).is_ok());
+    }
+
+    #[test]
+    fn background_and_promoted_calls_validate() {
+        let cwd = Path::new("/");
+        let plain = request(&json!({"command": "ls", "background": true}), cwd).unwrap();
+        let options = plain.background.unwrap();
+        assert!(!options.notify && !options.patterns);
+        let notified = request(
+            &json!({"command": "ls", "background": true, "notify": true}),
+            cwd,
+        )
+        .unwrap();
+        assert!(notified.background.unwrap().notify);
+        let watched = request(
+            &json!({"command": "ls", "background": true, "notify": ["ready"]}),
+            cwd,
+        )
+        .unwrap();
+        assert!(watched.background.unwrap().patterns);
+        let promoted = request(&json!({"command": "ls", "timeout": 601}), cwd).unwrap();
+        let options = promoted.background.unwrap();
+        assert!(options.notify);
+        assert_eq!(options.promoted_from, Some(601));
+        assert!(
+            request(&json!({"command": "ls", "timeout": 600}), cwd)
+                .unwrap()
+                .background
+                .is_none()
+        );
+        // A promoted call still refuses shell-level backgrounding.
+        assert!(request(&json!({"command": "nohup ls", "timeout": 601}), cwd).is_err());
     }
 }
