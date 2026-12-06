@@ -185,3 +185,46 @@ async fn each_session_keeps_the_memory_snapshot_it_started_with() {
         "{prompt_b}"
     );
 }
+
+#[tokio::test]
+async fn a_resumed_session_reuses_its_stored_prompt_and_appends_request_system_text() {
+    let (address, task) =
+        scripted_provider(vec![answer("one"), answer("two"), answer("three")]).await;
+    let state = tempdir().unwrap();
+    let (_child, base) = start_gateway(state.path(), address);
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let url = format!("{base}/v1/chat/completions");
+    let first = send(&client, &url, None, "hello").await;
+    assert_eq!(first.status(), reqwest::StatusCode::OK);
+    let session = first.headers()["X-Hermes-Session-Id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+
+    // Neither a persona edit nor a memory edit reaches the resumed session.
+    let profile = state.path().join("profiles/coder");
+    std::fs::write(profile.join("SOUL.md"), "Different persona").unwrap();
+    std::fs::write(profile.join("memories/MEMORY.md"), "Fact Z").unwrap();
+    let second = send(&client, &url, Some(&session), "again").await;
+    assert_eq!(second.status(), reqwest::StatusCode::OK);
+    let third = client
+        .post(&url)
+        .bearer_auth(KEY)
+        .header("X-Hermes-Session-Id", &session)
+        .json(&json!({"messages":[
+            {"role":"system","content":"Request rule"},
+            {"role":"user","content":"third"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(third.status(), reqwest::StatusCode::OK);
+
+    let requests = task.await.unwrap();
+    let original = system(&requests[0]);
+    assert!(original.starts_with("Persona") && original.contains("Fact A"));
+    assert_eq!(system(&requests[1]), original);
+    assert_eq!(system(&requests[2]), format!("{original}\n\nRequest rule"));
+}

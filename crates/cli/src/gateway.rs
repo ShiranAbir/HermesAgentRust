@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::ApiMode;
 use crate::model::{ChatModel, Completions, Messages, Responses};
 use crate::profiles;
-use crate::tools::{Tools, Toolset, join_prompt};
+use crate::tools::{Tools, Toolset};
 use crate::workspace::Workspace;
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
@@ -765,25 +765,16 @@ async fn prepare_gateway_turn(
             }
         }
     };
-    // The session keeps the memory snapshot it started with; a new session reads fresh files.
-    if let Some(fresh) = tools.fresh_memory_snapshot() {
-        let pinned = hermes_sqlite::pin_memory_snapshot(
-            profile_root.to_path_buf(),
-            session.id().clone(),
-            fresh,
-        )
-        .await
-        .map_err(anyhow::Error::from_boxed)
-        .context("pin session memory snapshot")?;
-        tools.pin_memory_snapshot(pinned);
-    }
-    let system_prompt = join_prompt(
-        layer_system_prompt(
-            join_prompt(profiles::read_soul(profile_root)?, tools.memory_guidance()),
-            turn.system_prompt.as_deref(),
-        ),
-        tools.memory_blocks(),
-    );
+    // The session keeps the prompt it started with; request system text is added per turn,
+    // after the stored prompt, as upstream's ephemeral prompt is.
+    let stored = crate::session_prompt::resolve(
+        profile_root,
+        session.id(),
+        &mut tools,
+        profiles::read_soul(profile_root)?,
+    )
+    .await?;
+    let system_prompt = layer_system_prompt(stored, turn.system_prompt.as_deref());
     let mut tools = GatewayTools {
         inner: tools,
         calls: CallLog::default(),

@@ -8,7 +8,7 @@ use clap::ValueEnum;
 use hermes_config::model::ModelConfig;
 use hermes_contracts::SessionId;
 use hermes_runtime::cron_expression::CronExpression;
-use hermes_runtime::{TurnInput, TurnLimits, run_turn};
+use hermes_runtime::{Session, TurnInput, TurnLimits, run_turn};
 use hermes_sqlite::{CronOutcome, SqliteCronClaims, SqliteSession};
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -340,7 +340,7 @@ pub(crate) async fn execute_claimed(
         "Cron claim {} occurrence {}; session {}",
         claim.token, claim.occurrence, session_id
     );
-    let mut session = match SqliteSession::open(root, session_id, false).await {
+    let mut session = match SqliteSession::open(root.clone(), session_id, false).await {
         Ok(session) => session,
         Err(error) => {
             let reason = adapter(error);
@@ -351,6 +351,12 @@ pub(crate) async fn execute_claimed(
             };
         }
     };
+    // Persist the prompt this run sends, as upstream does for every session it builds one for.
+    if let Some(prompt) = model.system_prompt() {
+        hermes_sqlite::pin_system_prompt(root.clone(), session.id().clone(), prompt.to_owned())
+            .await
+            .map_err(adapter)?;
+    }
     let (tx, mut rx) = mpsc::channel(32);
     let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
     let result = run_turn(

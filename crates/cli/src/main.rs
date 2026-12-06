@@ -15,6 +15,7 @@ mod profiles;
 mod read_file;
 mod redact;
 mod search_files;
+mod session_prompt;
 mod skills_list;
 mod terminal;
 mod threat_scan;
@@ -403,14 +404,10 @@ async fn main() -> Result<()> {
             );
             let is_resume = resume.is_some();
             let id = resume.unwrap_or_else(SessionId::new_interactive);
-            // A session keeps the memory snapshot it started with; a new one reads fresh files.
-            if let Some(fresh) = tools.fresh_memory_snapshot() {
-                let pinned = hermes_sqlite::pin_memory_snapshot(root.clone(), id.clone(), fresh)
-                    .await
-                    .map_err(anyhow::Error::from_boxed)
-                    .context("pin session memory snapshot")?;
-                tools.pin_memory_snapshot(pinned);
-            }
+            // A session keeps the system prompt it started with; a new one assembles it fresh.
+            let system_prompt =
+                session_prompt::resolve(&root, &id, &mut tools, profiles::read_soul(&root)?)
+                    .await?;
             let profile_config = ModelConfig::parse(&profiles::read_config(&root)?)
                 .context("read selected profile model settings")?;
             let max_model_calls = max_turns
@@ -443,7 +440,6 @@ async fn main() -> Result<()> {
                     let api_mode =
                         ApiMode::resolve(api_mode, config.api_mode.as_deref(), &base_url)?;
                     let definitions = tools.definitions()?;
-                    let system_prompt = tools.system_prompt(profiles::read_soul(&root)?);
                     match api_mode {
                         ApiMode::ChatCompletions => {
                             ChatModel::Completions(Completions::with_system_prompt(

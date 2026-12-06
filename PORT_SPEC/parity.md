@@ -1342,8 +1342,9 @@ one to `tool_call_count`. A session with no metadata row gets one stamped with
 `last_activity_at` heartbeats are not ported. Missing source columns stay NULL;
 a wrongly typed value (non-text, negative count, non-finite cost, invalid
 `origin_json`) rejects the whole import with an error naming the session and
-column. System prompt, model config, archive/pin flags, activity and
-compression state remain open.
+column. The `system_prompt` column is imported as stored, so a resumed imported
+session sends its original Python prompt (see Built-in persistent memory). Model
+config, archive/pin flags, activity and compression state remain open.
 
 Imports also store each message's timestamp, token count, finish reason,
 reasoning, reasoning content, and reasoning details in nullable columns on the
@@ -1819,15 +1820,26 @@ atomic writes, and strict-scope injection and exfiltration scanning (including
 invisible Unicode) on adds and patched entries. Poisoned entries already on disk
 become a `[BLOCKED: ...]` placeholder in the prompt snapshot only.
 
-Prompt placement matches upstream's tiers: SOUL.md, then the memory guidance
-(only when the tool is offered), then request system text, then the MEMORY.md
-and USER.md blocks. The blocks are read once when the tool set is built, so a
-write mid-turn changes the files but not the prompt. The blocks are pinned per
-session in `session_metadata.memory_snapshot` (written once, first writer wins):
-a new session reads the files fresh, and a resumed session, CLI or gateway,
-reuses the stored text, so a write in one session reaches only later sessions.
-Chat Completions, Anthropic Messages and Responses all send the same text, and
-the blocks are sent whenever a store is enabled, as upstream does without the tool.
+Prompt placement matches upstream: the session prompt is SOUL.md, then the memory
+guidance (only when the tool is offered), then the MEMORY.md and USER.md blocks;
+request system text (gateway `system` messages, run `instructions`) is appended
+after it at send time and never stored, as upstream's ephemeral prompt is. The
+blocks are read once when the prompt is assembled, so a write mid-turn changes
+the files but not the prompt.
+
+The assembled prompt is persisted once per session in
+`session_metadata.system_prompt` (first writer wins) and reused verbatim on every
+later turn for the CLI (`chat --resume`), the gateway (Chat Completions, runs,
+explicit, named and derived session IDs) and cron (each run is a new session and
+stores what it sent). It is rebuilt and re-persisted only when the stored text is
+NULL or empty, as upstream does. A new session reads SOUL.md and the memory files
+fresh; a write in one session reaches only later sessions. Python snapshot
+imports carry the `system_prompt` column, so an imported session resumes with its
+original prompt. `memory_snapshot` is now redundant and no longer written; rows
+that only have it (older Rust builds) still resume: the pinned blocks seed the
+rebuilt prompt, which is then stored. Chat Completions, Anthropic Messages and
+Responses all send the same text, and the blocks are sent whenever a store is
+enabled, as upstream does without the tool.
 
 Open gaps: write-approval gating and staged writes, the background-review delete
 gate, NFKC folding in the threat scan (no normalization crate), external memory

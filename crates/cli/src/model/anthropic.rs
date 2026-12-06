@@ -24,7 +24,7 @@ pub struct Messages {
     key: Option<HeaderValue>,
     tools: Vec<Value>,
     stream: bool,
-    system_prompt: Option<String>,
+    pub(super) system_prompt: Option<String>,
     thinking: ThinkingReplay,
 }
 
