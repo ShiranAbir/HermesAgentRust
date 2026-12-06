@@ -227,7 +227,10 @@ fn a_review_that_comes_due_while_one_runs_is_queued_not_dropped() {
     assert_eq!(starts.len(), 2, "{reviews:?}");
     assert!(starts[1].to_string().contains("second"));
     let memory = memory_file(state.path());
-    assert!(memory.contains("fact-1") && memory.contains("fact-2"), "{memory}");
+    assert!(
+        memory.contains("fact-1") && memory.contains("fact-2"),
+        "{memory}"
+    );
 }
 
 #[test]
@@ -243,7 +246,9 @@ fn a_model_switch_moves_the_reviewers_main_route() {
     let reviews = provider.reviews();
     assert!(!reviews.is_empty());
     assert!(
-        reviews.iter().all(|request| request["model"] == "switched-model"),
+        reviews
+            .iter()
+            .all(|request| request["model"] == "switched-model"),
         "{reviews:?}"
     );
 }
@@ -287,7 +292,10 @@ fn the_reviewer_may_read_and_search_workspace_files_but_not_write_them() {
             let calls = capture.lock().unwrap().len();
             return match calls {
                 1 => (0, tool_call("search_files", &json!({"pattern": "needle"}))),
-                2 => (0, tool_call("write_file", &json!({"path": "x.txt", "content": "y"}))),
+                2 => (
+                    0,
+                    tool_call("write_file", &json!({"path": "x.txt", "content": "y"})),
+                ),
                 _ => (0, completion("Done.")),
             };
         }
@@ -390,7 +398,12 @@ async fn a_gateway_turn_runs_the_review_and_records_its_usage_on_that_session() 
         move || {
             let started = Instant::now();
             loop {
-                let count = requests.lock().unwrap().iter().filter(|r| is_review(r)).count();
+                let count = requests
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|r| is_review(r))
+                    .count();
                 if count >= 2 || started.elapsed() > Duration::from_secs(30) {
                     return count;
                 }
@@ -402,7 +415,8 @@ async fn a_gateway_turn_runs_the_review_and_records_its_usage_on_that_session() 
     .unwrap();
     assert!(reviews >= 2, "no review ran for the gateway turn");
     let started = Instant::now();
-    while !memory_file(state.path()).contains("fact-") && started.elapsed() < Duration::from_secs(10)
+    while !memory_file(state.path()).contains("fact-")
+        && started.elapsed() < Duration::from_secs(10)
     {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }

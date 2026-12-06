@@ -685,11 +685,14 @@ impl PreparedGatewayTurn {
         let Ok(messages) = self.session.inner.load().await else {
             return;
         };
-        review.lock().unwrap_or_else(std::sync::PoisonError::into_inner).after_turn(
-            &messages,
-            self.model.system_prompt().map(str::to_owned),
-            self.session.inner.id(),
-        );
+        review
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .after_turn(
+                &messages,
+                self.model.system_prompt().map(str::to_owned),
+                self.session.inner.id(),
+            );
     }
 }
 
@@ -1066,9 +1069,15 @@ async fn run_gateway_turn(
     turn: &ChatTurn,
     requested_session: RequestedSession,
 ) -> Result<(String, String, TokenUsage)> {
-    let mut prepared =
-        prepare_gateway_turn(profile_root, processes, reviews, requested_session, None, turn)
-            .await?;
+    let mut prepared = prepare_gateway_turn(
+        profile_root,
+        processes,
+        reviews,
+        requested_session,
+        None,
+        turn,
+    )
+    .await?;
     let (sender, mut receiver) = mpsc::channel(16);
     let turn = run_turn(
         &mut prepared.session,
