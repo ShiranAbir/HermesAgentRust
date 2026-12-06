@@ -8,6 +8,7 @@ mod directory;
 mod fixture;
 mod gateway;
 mod mcp_list;
+mod memory_tool;
 mod model;
 mod patch;
 mod profiles;
@@ -15,6 +16,7 @@ mod read_file;
 mod redact;
 mod search_files;
 mod skills_list;
+mod threat_scan;
 mod todo;
 mod tools;
 mod workspace;
@@ -429,7 +431,7 @@ async fn main() -> Result<()> {
                     let api_mode =
                         ApiMode::resolve(api_mode, config.api_mode.as_deref(), &base_url)?;
                     let definitions = tools.definitions()?;
-                    let system_prompt = profiles::read_soul(&root)?;
+                    let system_prompt = tools.system_prompt(profiles::read_soul(&root)?);
                     match api_mode {
                         ApiMode::ChatCompletions => {
                             ChatModel::Completions(Completions::with_system_prompt(

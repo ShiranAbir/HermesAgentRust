@@ -302,7 +302,7 @@ pub(crate) fn build_model(
         .context("set model.default in profile")?;
     let mode = ApiMode::resolve(None, config.api_mode.as_deref(), base_url)?;
     let definitions = tools.definitions()?;
-    let system = profiles::read_soul(root)?;
+    let system = tools.system_prompt(profiles::read_soul(root)?);
     Ok(match mode {
         ApiMode::ChatCompletions => ChatModel::Completions(Completions::with_system_prompt(
             base_url,

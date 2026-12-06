@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::ApiMode;
 use crate::model::{ChatModel, Completions, Messages, Responses};
 use crate::profiles;
-use crate::tools::{Tools, Toolset};
+use crate::tools::{Tools, Toolset, join_prompt};
 use crate::workspace::Workspace;
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
@@ -587,6 +587,9 @@ fn gateway_tools(profile_root: &Path, source: &str) -> Result<Tools> {
     if enabled("todo") {
         toolsets.push(Toolset::Todo);
     }
+    if enabled("memory") {
+        toolsets.push(Toolset::Memory);
+    }
     // File tools resolve against the gateway's working directory, as upstream's do. A
     // directory that overlaps the profile state cannot be a workspace, so only the
     // other toolsets stay available.
@@ -680,11 +683,14 @@ async fn prepare_gateway_turn(
         .model
         .context("model.default is required for the gateway")?;
     let served_model = model_name.clone();
-    let system_prompt = layer_system_prompt(
-        profiles::read_soul(profile_root)?,
-        turn.system_prompt.as_deref(),
-    );
     let tools = gateway_tools(profile_root, &profiles::read_config(profile_root)?)?;
+    let system_prompt = join_prompt(
+        layer_system_prompt(
+            join_prompt(profiles::read_soul(profile_root)?, tools.memory_guidance()),
+            turn.system_prompt.as_deref(),
+        ),
+        tools.memory_blocks(),
+    );
     let definitions = tools.definitions()?;
     let max_model_calls = config.max_turns.unwrap_or(usize::MAX);
     let mut tools = GatewayTools {

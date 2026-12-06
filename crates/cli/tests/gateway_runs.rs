@@ -99,7 +99,7 @@ fn start_gateway(
     std::fs::write(
         profile.join("config.yaml"),
         format!(
-            "model:\n  default: profile-model\n  api_mode: {mode}\n  base_url: http://{provider}/v1/\n{config_tail}"
+            "model:\n  default: profile-model\n  api_mode: {mode}\n  base_url: http://{provider}/v1/\nmemory:\n  memory_enabled: false\n  user_profile_enabled: false\n{config_tail}"
         ),
     )
     .unwrap();
