@@ -511,16 +511,37 @@ fn background_process_groups_are_killed_when_the_session_ends() {
     let fixture = Fixture::new("{}\n");
     let pid_file = fixture.home.join("bg.pid");
     let command = format!("echo $$ > {}; exec sleep 300", pid_file.display());
-    let results =
-        fixture.run_calls(&[("terminal", json!({"command": command, "background": true}))]);
+    // A second call keeps the session alive until the background shell has recorded its
+    // pid, so the session cannot end (and kill the group) before the shell has started.
+    let wait = format!(
+        "i=0; while [ ! -s {f} ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done; [ -s {f} ]",
+        f = pid_file.display()
+    );
+    let results = fixture.run_calls(&[
+        ("terminal", json!({"command": command, "background": true})),
+        ("terminal", json!({"command": wait, "timeout": 120})),
+    ]);
     assert_eq!(results[0]["exit_code"], 0);
-    let pid = std::fs::read_to_string(&pid_file)
-        .unwrap()
-        .trim()
-        .to_owned();
+    assert_eq!(results[1]["exit_code"], 0, "pid file never appeared");
+    // The background shell writes its pid asynchronously; wait for a complete value.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let pid = loop {
+        if let Ok(text) = std::fs::read_to_string(&pid_file)
+            && text.ends_with('\n')
+            && text.trim().parse::<u32>().is_ok()
+        {
+            break text.trim().to_owned();
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "background process never wrote its pid"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
     // The CLI has exited; its process group must be gone with it.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
     let mut alive = true;
-    for _ in 0..50 {
+    while std::time::Instant::now() < deadline {
         let output = Command::new("ps")
             .args(["-o", "stat=", "-p", &pid])
             .output()
