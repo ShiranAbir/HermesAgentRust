@@ -68,6 +68,11 @@ fn job(root: &std::path::Path, id: &str, profile_timezone: Option<&str>) -> Resu
         "created_at",
         "updated_at",
         "catch_up",
+        "grace_minutes",
+        "paused_reason",
+        "last_error",
+        "last_failure",
+        "last_dispatch",
         "skills",
         "no_agent",
         "repeat",
@@ -98,8 +103,8 @@ fn job(root: &std::path::Path, id: &str, profile_timezone: Option<&str>) -> Resu
     ensure!(
         object
             .get("failure_streak")
-            .is_none_or(|v| v.is_null() || v.as_u64() == Some(0)),
-        "unsupported job field: failure_streak"
+            .is_none_or(|v| v.is_null() || v.is_u64()),
+        "invalid failure_streak"
     );
     ensure!(
         object
@@ -110,7 +115,7 @@ fn job(root: &std::path::Path, id: &str, profile_timezone: Option<&str>) -> Resu
     ensure!(
         object
             .get("last_status")
-            .is_none_or(|v| v.is_null() || v.as_str() == Some("ok")),
+            .is_none_or(|v| v.is_null() || matches!(v.as_str(), Some("ok" | "error" | "missed"))),
         "unsupported job field: last_status"
     );
     ensure!(
@@ -118,6 +123,10 @@ fn job(root: &std::path::Path, id: &str, profile_timezone: Option<&str>) -> Resu
             .get("last_run_silent")
             .is_none_or(|v| v.is_null() || v == false),
         "unsupported job field: last_run_silent"
+    );
+    ensure!(
+        object.get("state").and_then(Value::as_str) != Some("completed"),
+        "job is completed (retired one-shot or exhausted repeat); it has no occurrence to run"
     );
     ensure!(
         match object.get("enabled") {
@@ -237,9 +246,12 @@ fn job(root: &std::path::Path, id: &str, profile_timezone: Option<&str>) -> Resu
         );
         let times = repeat.get("times").context("invalid repeat times")?;
         ensure!(
-            times.is_null() || (kind == "once" && times.as_u64() == Some(1)),
+            times.is_null() || times.as_u64().is_some_and(|t| t > 0),
             "unsupported repeat limit"
         );
+        if let Some(times) = times.as_u64() {
+            ensure!(completed < times, "repeat limit already reached");
+        }
     }
     if let Some(display) = schedule.get("display") {
         ensure!(display.is_string(), "invalid schedule display");
@@ -267,52 +279,61 @@ fn job(root: &std::path::Path, id: &str, profile_timezone: Option<&str>) -> Resu
     })
 }
 
-fn adapter(error: hermes_runtime::AdapterError) -> anyhow::Error {
+pub(crate) fn adapter(error: hermes_runtime::AdapterError) -> anyhow::Error {
     anyhow::Error::from_boxed(error)
 }
 
-pub async fn run(root: PathBuf, id: &str, fixture: Option<PathBuf>) -> Result<()> {
-    let config = ModelConfig::parse(&profiles::read_config(&root)?)
-        .context("read profile model settings")?;
-    let job = job(&root, id, config.timezone.as_deref())?;
-    let tools = Tools::new(false, &[], None, &root).in_cron();
-    let mut model =
-        if let Some(path) = fixture {
-            ChatModel::Fixture(FixtureModel::open(&path)?)
-        } else {
-            let base_url = config
-                .base_url
-                .as_deref()
-                .context("set model.base_url in profile")?;
-            let model = config
-                .model
-                .clone()
-                .context("set model.default in profile")?;
-            let mode = ApiMode::resolve(None, config.api_mode.as_deref(), base_url)?;
-            let definitions = tools.definitions()?;
-            let system = profiles::read_soul(&root)?;
-            match mode {
-                ApiMode::ChatCompletions => ChatModel::Completions(
-                    Completions::with_system_prompt(base_url, model, false, definitions, system)?,
-                ),
-                ApiMode::AnthropicMessages => ChatModel::Messages(
-                    Messages::with_system_prompt(base_url, model, false, definitions, system)?
-                        .with_prompt_caching(config.cache_ttl),
-                ),
-                ApiMode::CodexResponses => ChatModel::Responses(
-                    Responses::with_system_prompt(base_url, model, false, definitions, system)?
-                        .with_reasoning(config.reasoning.clone()),
-                ),
-            }
-        };
-    let claims = SqliteCronClaims::open(root.clone())
-        .await
-        .map_err(adapter)?;
-    let claim = claims
-        .try_claim(id, &job.occurrence)
-        .await
-        .map_err(adapter)?
-        .context("occurrence already finished or job has an outstanding claim")?;
+pub(crate) fn build_model(
+    root: &std::path::Path,
+    config: &ModelConfig,
+    tools: &Tools,
+    fixture: Option<&std::path::Path>,
+) -> Result<ChatModel> {
+    if let Some(path) = fixture {
+        return Ok(ChatModel::Fixture(FixtureModel::open(path)?));
+    }
+    let base_url = config
+        .base_url
+        .as_deref()
+        .context("set model.base_url in profile")?;
+    let model = config
+        .model
+        .clone()
+        .context("set model.default in profile")?;
+    let mode = ApiMode::resolve(None, config.api_mode.as_deref(), base_url)?;
+    let definitions = tools.definitions()?;
+    let system = profiles::read_soul(root)?;
+    Ok(match mode {
+        ApiMode::ChatCompletions => ChatModel::Completions(Completions::with_system_prompt(
+            base_url,
+            model,
+            false,
+            definitions,
+            system,
+        )?),
+        ApiMode::AnthropicMessages => ChatModel::Messages(
+            Messages::with_system_prompt(base_url, model, false, definitions, system)?
+                .with_prompt_caching(config.cache_ttl),
+        ),
+        ApiMode::CodexResponses => ChatModel::Responses(
+            Responses::with_system_prompt(base_url, model, false, definitions, system)?
+                .with_reasoning(config.reasoning.clone()),
+        ),
+    })
+}
+
+/// Run one prompt turn under an already-held claim. The outer error means the turn never
+/// dispatched (claim released) or the claim was lost; the inner result is the turn outcome,
+/// already recorded on the claim.
+pub(crate) async fn execute_claimed(
+    root: PathBuf,
+    claims: &SqliteCronClaims,
+    claim: &hermes_sqlite::CronClaim,
+    model: &mut ChatModel,
+    tools: &Tools,
+    config: &ModelConfig,
+    prompt: String,
+) -> Result<Result<String>> {
     // Token-based session ID lets an operator find the transcript after interruption.
     let session_id: SessionId = format!("cron-{}", claim.token).parse()?;
     eprintln!(
@@ -323,7 +344,7 @@ pub async fn run(root: PathBuf, id: &str, fixture: Option<PathBuf>) -> Result<()
         Ok(session) => session,
         Err(error) => {
             let reason = adapter(error);
-            return match claims.release(&claim).await {
+            return match claims.release(claim).await {
                 Ok(true) => Err(reason.context("session setup failed before dispatch; claim released")),
                 Ok(false) => Err(reason.context(format!("session setup failed before dispatch; claim changed, inspect token {}", claim.token))),
                 Err(release_error) => Err(reason.context(format!("session setup failed before dispatch; claim release failed ({release_error}), inspect token {}", claim.token))),
@@ -334,9 +355,9 @@ pub async fn run(root: PathBuf, id: &str, fixture: Option<PathBuf>) -> Result<()
     let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
     let result = run_turn(
         &mut session,
-        &mut model,
-        &tools,
-        TurnInput::New(job.prompt),
+        model,
+        tools,
+        TurnInput::New(prompt),
         tx,
         CancellationToken::new(),
         TurnLimits {
@@ -353,11 +374,33 @@ pub async fn run(root: PathBuf, id: &str, fixture: Option<PathBuf>) -> Result<()
         CronOutcome::Failed
     };
     ensure!(
-        claims.finish(&claim, outcome).await.map_err(adapter)?,
+        claims.finish(claim, outcome).await.map_err(adapter)?,
         "claim lost before completion; inspect session and claim"
     );
-    let completed = result.map_err(anyhow::Error::from)?;
-    println!("{}", completed.response);
+    Ok(result
+        .map(|completed| completed.response)
+        .map_err(anyhow::Error::from))
+}
+
+pub async fn run(root: PathBuf, id: &str, fixture: Option<PathBuf>) -> Result<()> {
+    let config = ModelConfig::parse(&profiles::read_config(&root)?)
+        .context("read profile model settings")?;
+    let job = job(&root, id, config.timezone.as_deref())?;
+    let tools = Tools::new(false, &[], None, &root).in_cron();
+    let mut model = build_model(&root, &config, &tools, fixture.as_deref())?;
+    let claims = SqliteCronClaims::open(root.clone())
+        .await
+        .map_err(adapter)?;
+    let claim = claims
+        .try_claim(id, &job.occurrence)
+        .await
+        .map_err(adapter)?
+        .context("occurrence already finished or job has an outstanding claim")?;
+    let response = execute_claimed(
+        root, &claims, &claim, &mut model, &tools, &config, job.prompt,
+    )
+    .await??;
+    println!("{response}");
     Ok(())
 }
 

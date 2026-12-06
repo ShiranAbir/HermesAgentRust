@@ -219,8 +219,7 @@ fn python_created_job_defaults_run_and_overrides_fail_closed() {
         ("skills", json!(["shell"])),
         ("no_agent", json!(true)),
         ("deliver", json!("origin")),
-        ("repeat", json!({"times": 3, "completed": 0})),
-        ("failure_streak", json!(1)),
+        ("failure_streak", json!(-1)),
         ("state", json!("unexpected")),
         ("state", json!(42)),
     ] {
@@ -505,9 +504,9 @@ fn python_previously_successful_unbounded_interval_runs() {
         String::from_utf8_lossy(&output.stderr)
     );
     for (field, value) in [
-        ("last_status", json!("error")),
+        ("last_status", json!("weird")),
         ("last_run_silent", json!(true)),
-        ("repeat", json!({"times": 2, "completed": 1})),
+        ("repeat", json!({"times": 2, "completed": 2})),
         ("repeat", json!({"times": null, "completed": -1})),
     ] {
         let dir = tempfile::tempdir().unwrap();
