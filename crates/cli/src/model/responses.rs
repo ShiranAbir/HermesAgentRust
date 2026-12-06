@@ -283,9 +283,12 @@ impl Responses {
             .as_deref()
             .is_some_and(|status| status.eq_ignore_ascii_case("completed"))
         {
-            return Err(
-                io::Error::other("Responses API did not return a completed response").into(),
-            );
+            return Err(terminal_failure(
+                response.status.as_deref(),
+                response.incomplete_details.as_ref(),
+                response.error.as_ref(),
+            )
+            .into());
         }
         let usage = response.usage.clone();
         let mut text_parts = Vec::new();
@@ -483,8 +486,10 @@ impl Responses {
                 "response.completed" => {
                     let status = frame.pointer("/response/status").and_then(Value::as_str);
                     if !status.is_some_and(|s| s.eq_ignore_ascii_case("completed")) {
-                        return Err(io::Error::other(
-                            "Responses API stream completed with a non-success status",
+                        return Err(terminal_failure(
+                            status,
+                            frame.pointer("/response/incomplete_details"),
+                            frame.pointer("/response/error"),
                         )
                         .into());
                     }
@@ -507,8 +512,18 @@ impl Responses {
                     break;
                 }
                 "response.failed" | "response.incomplete" => {
-                    return Err(io::Error::other(
-                        "Responses API stream did not complete successfully",
+                    let status = frame
+                        .pointer("/response/status")
+                        .and_then(Value::as_str)
+                        .or(Some(if kind == "response.failed" {
+                            "failed"
+                        } else {
+                            "incomplete"
+                        }));
+                    return Err(terminal_failure(
+                        status,
+                        frame.pointer("/response/incomplete_details"),
+                        frame.pointer("/response/error"),
                     )
                     .into());
                 }
@@ -807,6 +822,8 @@ fn parse_tool_call(id: String, name: String, arguments: &str) -> io::Result<Tool
 #[derive(Deserialize)]
 struct ApiResponse {
     status: Option<String>,
+    incomplete_details: Option<Value>,
+    error: Option<Value>,
     usage: Option<Value>,
     #[serde(default)]
     output: Vec<OutputItem>,
@@ -843,6 +860,49 @@ fn official_openai_api_host(base_url: &str) -> bool {
     };
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     url.scheme() == "https" && (host == "api.openai.com" || host.ends_with(".api.openai.com"))
+}
+
+/// Classify a non-completed terminal Responses object like upstream's
+/// `_normalize_codex_response`: an `incomplete` response with reason
+/// `content_filter` is a provider safety block, other incomplete reasons
+/// (`max_output_tokens`, ...) are truncation, and `failed`/`cancelled` carry
+/// only the status. The provider error body is never surfaced.
+fn terminal_failure(
+    status: Option<&str>,
+    incomplete_details: Option<&Value>,
+    error: Option<&Value>,
+) -> io::Error {
+    let status = status.map(|s| s.trim().to_ascii_lowercase());
+    match status.as_deref() {
+        Some("incomplete") => {
+            let reason = incomplete_details
+                .and_then(|d| d.get("reason"))
+                .and_then(Value::as_str)
+                .map(|r| r.trim().to_ascii_lowercase())
+                .filter(|r| !r.is_empty());
+            match reason.as_deref() {
+                Some("content_filter") => io::Error::other(
+                    "Responses API response blocked by the provider (content_filter)",
+                ),
+                Some(reason)
+                    if reason
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_') =>
+                {
+                    io::Error::other(format!(
+                        "Responses API response was truncated (incomplete: {reason})"
+                    ))
+                }
+                _ => io::Error::other("Responses API response was truncated (incomplete)"),
+            }
+        }
+        Some(kind @ ("failed" | "cancelled")) => {
+            // The provider error body is deliberately not echoed.
+            let _ = error;
+            io::Error::other(format!("Responses API response {kind}"))
+        }
+        _ => io::Error::other("Responses API did not return a completed response"),
+    }
 }
 
 #[cfg(test)]

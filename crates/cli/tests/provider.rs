@@ -654,7 +654,7 @@ fn incomplete_responses_with_complete_function_call_do_not_dispatch() {
         .output()
         .unwrap();
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("completed response"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("truncated (incomplete)"));
     assert!(output.stdout.is_empty());
     server.join().unwrap();
 }
@@ -693,7 +693,7 @@ fn failed_responses_do_not_echo_provider_error_body() {
         .unwrap();
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("completed response"), "{stderr}");
+    assert!(stderr.contains("response failed"), "{stderr}");
     assert!(!stderr.contains("provider-secret-detail"), "{stderr}");
     server.join().unwrap();
 }
@@ -985,9 +985,9 @@ fn streamed_codex_responses_never_dispatches_before_success_terminal() {
         );
         let stderr = String::from_utf8_lossy(&output.stderr);
         if terminal == "failed" {
-            assert!(stderr.contains("did not complete successfully"), "{stderr}");
+            assert!(stderr.contains("response failed"), "{stderr}");
         } else if terminal == "incomplete" {
-            assert!(stderr.contains("non-success status"), "{stderr}");
+            assert!(stderr.contains("truncated (incomplete)"), "{stderr}");
         } else {
             assert!(
                 stderr.contains("ended before response.completed"),
@@ -1679,4 +1679,73 @@ fn responses_reasoning_only_turns_fail_after_nudges_are_exhausted() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("empty response"));
     assert_eq!(server.join().unwrap().len(), 3);
+}
+
+fn terminal_failure_stderr(stream: bool, response: serde_json::Value, event: &str) -> String {
+    let home = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let event = event.to_owned();
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        read_request(&socket);
+        if stream {
+            let frame = serde_json::json!({"type":event,"response":response});
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {frame}\n\n").unwrap();
+        } else {
+            let body = response.to_string();
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hermes"));
+    command
+        .env("HERMES_RESPONSES_API_KEY", "test-only-key")
+        .arg("--state-dir")
+        .arg(home.path())
+        .args(["chat", "-q", "Hi", "--model", "test", "--base-url", &base])
+        .args(["--api-mode", "codex_responses", "--json"]);
+    if stream {
+        command.arg("--stream");
+    }
+    let output = command.output().unwrap();
+    server.join().unwrap();
+    assert!(!output.status.success());
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[test]
+fn responses_classifies_incomplete_and_failed_terminals() {
+    use serde_json::json;
+    for stream in [false, true] {
+        let cases = [
+            (
+                json!({"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[]}),
+                "response.incomplete",
+                "truncated (incomplete: max_output_tokens)",
+            ),
+            (
+                json!({"status":"incomplete","incomplete_details":{"reason":"content_filter"},"output":[]}),
+                "response.incomplete",
+                "blocked by the provider (content_filter)",
+            ),
+            (
+                json!({"status":"failed","error":{"code":"server_error","message":"boom upstream"},"output":[]}),
+                "response.failed",
+                "response failed",
+            ),
+            (
+                json!({"status":"cancelled","output":[]}),
+                "response.completed",
+                "response cancelled",
+            ),
+        ];
+        for (body, event, expected) in cases {
+            let stderr = terminal_failure_stderr(stream, body, event);
+            assert!(stderr.contains(expected), "stream={stream}: {stderr}");
+            assert!(!stderr.contains("boom upstream"), "{stderr}");
+        }
+    }
 }
