@@ -16,7 +16,7 @@ use serde::Serialize;
 
 const MAX_ENTRIES: usize = 512;
 const MAX_DEPTH: usize = 8;
-const MAX_SKILL_BYTES: u64 = 256 * 1024;
+pub(crate) const MAX_SKILL_BYTES: u64 = 256 * 1024;
 const MAX_SKILL_PARSE_CHARS: usize = 4000;
 const MAX_NAME_CHARS: usize = 64;
 const MAX_DESCRIPTION_CHARS: usize = 1024;
@@ -25,12 +25,12 @@ const MAX_PREVIEW_LINES: usize = 50;
 const SKILL_FILE: &str = "SKILL.md";
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
-struct SkillMetadata {
-    name: String,
-    description: String,
-    category: Option<String>,
-    path: String,
-    enabled: bool,
+pub(crate) struct SkillMetadata {
+    pub(crate) name: String,
+    pub(crate) description: String,
+    pub(crate) category: Option<String>,
+    pub(crate) path: String,
+    pub(crate) enabled: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -201,14 +201,14 @@ fn profile_name(profile_root: &Path) -> &str {
         .unwrap_or("default")
 }
 
-fn selected_platform() -> Option<String> {
+pub(crate) fn selected_platform() -> Option<String> {
     ["HERMES_PLATFORM", "HERMES_SESSION_PLATFORM"]
         .into_iter()
         .filter_map(|key| std::env::var(key).ok())
         .find(|platform| !platform.is_empty())
 }
 
-fn disabled_skill_names(config: &str, platform: Option<&str>) -> HashSet<String> {
+pub(crate) fn disabled_skill_names(config: &str, platform: Option<&str>) -> HashSet<String> {
     let mut loader = YamlLoader::<Yaml<'_>>::default();
     loader.early_parse(false);
     loader.alias_limit(1024);
@@ -258,7 +258,7 @@ fn yaml_string_set(value: Option<&Yaml<'_>>) -> HashSet<String> {
     names.into_iter().filter(|name| !name.is_empty()).collect()
 }
 
-fn read_profile_skills(
+pub(crate) fn read_profile_skills(
     profile_root: &Path,
     source: &str,
     enabled_only: bool,
@@ -406,7 +406,7 @@ fn read_skill_file(
     }))
 }
 
-fn read_skill_bytes(directory: &Dir) -> Result<Vec<u8>> {
+pub(crate) fn read_skill_bytes(directory: &Dir) -> Result<Vec<u8>> {
     let mut options = OpenOptions::new();
     options.read(true).follow(FollowSymlinks::No);
     #[cfg(unix)]
@@ -500,7 +500,7 @@ fn parse_frontmatter(content: &str) -> (Frontmatter, &str) {
     (Frontmatter { name, description }, body)
 }
 
-fn scalar_text(value: &Yaml<'_>) -> Option<String> {
+pub(crate) fn scalar_text(value: &Yaml<'_>) -> Option<String> {
     match value {
         Yaml::Representation(text, _, _) => Some(text.to_string()),
         Yaml::Value(Scalar::String(text)) => Some(text.to_string()),

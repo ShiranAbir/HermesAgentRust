@@ -1,0 +1,1252 @@
+//! Model-facing `skills_list` and `skill_view` tools plus the system-prompt skills index.
+//!
+//! Mirrors upstream `tools/skills_tool.py` (progressive disclosure: metadata list, then the
+//! SKILL.md body, then linked files) and `agent.prompt_builder.build_skills_system_prompt`.
+//! The profile-local catalog comes from `skills_list`; every file open is no-follow and
+//! sandboxed to the skill directory. `skill_manage` is not ported.
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+use cap_std::ambient_authority;
+use cap_std::fs::{Dir, OpenOptions};
+use saphyr::{Scalar, Yaml, YamlLoader};
+use saphyr_parser::Parser;
+use serde_json::{Map, Value, json};
+
+use crate::skills_list::{
+    MAX_SKILL_BYTES, SkillMetadata, disabled_skill_names, read_profile_skills, read_skill_bytes,
+    selected_platform,
+};
+
+pub const LIST_TOOL: &str = "skills_list";
+pub const VIEW_TOOL: &str = "skill_view";
+
+const LOOKUP_HINT: &str = "Use a skill name or relative path within the skills directory.";
+const SUPPORT_DIRS: [&str; 4] = ["references", "templates", "assets", "scripts"];
+const SOURCE_EXTS: [&str; 7] = ["md", "py", "yaml", "yml", "json", "tex", "sh"];
+const DEFAULT_INDEX_DESC_LIMIT: usize = 60;
+const MAX_INDEX_DESC_LIMIT: usize = 1024;
+const MAX_LINKED_FILES: usize = 512;
+const MAX_LINKED_DEPTH: usize = 8;
+
+pub fn list_definition() -> Value {
+    json!({
+        "name": LIST_TOOL,
+        "description": "List available skills (name + description). Use skill_view(name) to load full content.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "category": {"type": "string", "description": "Optional category filter to narrow results"}
+            },
+            "required": []
+        }
+    })
+}
+
+pub fn view_definition() -> Value {
+    json!({
+        "name": VIEW_TOOL,
+        "description": "Load a skill's SKILL.md, or one of its linked references, templates or scripts. The first call returns SKILL.md plus a 'linked_files' dict; call again with file_path to read one.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "The skill name (use skills_list to see available skills). For plugin-provided skills, use the qualified form 'plugin:skill'."},
+                "file_path": {"type": "string", "description": "OPTIONAL: Path to a linked file within the skill (e.g., 'references/api.md', 'templates/config.yaml', 'scripts/validate.py'). Omit to get the main SKILL.md content."}
+            },
+            "required": ["name"]
+        }
+    })
+}
+
+/// Ordered JSON rendered like Python's `json.dumps(..., ensure_ascii=False)`.
+enum J {
+    Null,
+    S(String),
+    B(bool),
+    N(String),
+    A(Vec<J>),
+    O(Vec<(&'static str, J)>),
+    M(Vec<(String, J)>),
+}
+
+impl J {
+    fn from_value(value: &Value) -> Self {
+        match value {
+            Value::Null => Self::Null,
+            Value::Bool(flag) => Self::B(*flag),
+            Value::Number(number) => Self::N(number.to_string()),
+            Value::String(text) => Self::S(text.clone()),
+            Value::Array(items) => Self::A(items.iter().map(Self::from_value).collect()),
+            Value::Object(map) => Self::M(
+                map.iter()
+                    .map(|(key, value)| (key.clone(), Self::from_value(value)))
+                    .collect(),
+            ),
+        }
+    }
+
+    fn strings(items: &[String]) -> Self {
+        Self::A(items.iter().cloned().map(Self::S).collect())
+    }
+
+    fn render(&self, out: &mut String) {
+        let quote = |text: &str| serde_json::to_string(text).unwrap_or_default();
+        match self {
+            Self::Null => out.push_str("null"),
+            Self::S(text) => out.push_str(&quote(text)),
+            Self::B(flag) => out.push_str(if *flag { "true" } else { "false" }),
+            Self::N(number) => out.push_str(number),
+            Self::A(items) => {
+                out.push('[');
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        out.push_str(", ");
+                    }
+                    item.render(out);
+                }
+                out.push(']');
+            }
+            Self::O(pairs) => {
+                render_pairs(pairs.iter().map(|(key, value)| (*key, value)), out);
+            }
+            Self::M(pairs) => {
+                render_pairs(pairs.iter().map(|(key, value)| (key.as_str(), value)), out);
+            }
+        }
+    }
+}
+
+fn render_pairs<'a>(pairs: impl Iterator<Item = (&'a str, &'a J)>, out: &mut String) {
+    out.push('{');
+    for (index, (key, value)) in pairs.enumerate() {
+        if index > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&serde_json::to_string(key).unwrap_or_default());
+        out.push_str(": ");
+        value.render(out);
+    }
+    out.push('}');
+}
+
+fn render(value: J) -> String {
+    let mut out = String::new();
+    value.render(&mut out);
+    out
+}
+
+fn fail(error: impl Into<String>, extra: Vec<(&'static str, J)>) -> String {
+    let mut pairs = vec![("success", J::B(false)), ("error", J::S(error.into()))];
+    pairs.extend(extra);
+    render(J::O(pairs))
+}
+
+fn hint(text: &str) -> Vec<(&'static str, J)> {
+    vec![("hint", J::S(text.to_owned()))]
+}
+
+fn opt(value: Option<&str>) -> J {
+    value.map_or(J::Null, |text| J::S(text.to_owned()))
+}
+
+/// The profile's skills, as offered to the model.
+pub struct SkillsTool {
+    profile: PathBuf,
+}
+
+struct Entry {
+    meta: SkillMetadata,
+    /// What `skill_view` accepts: the declared name, or the exact path when names collide.
+    load_name: String,
+    frontmatter: Map<String, Value>,
+}
+
+impl SkillsTool {
+    pub fn new(profile: &Path) -> Self {
+        Self {
+            profile: profile.to_owned(),
+        }
+    }
+
+    fn config(&self) -> Value {
+        crate::profiles::read_config(&self.profile)
+            .ok()
+            .and_then(|source| yaml_to_json(&source))
+            .unwrap_or(Value::Null)
+    }
+
+    fn disabled(&self) -> std::collections::HashSet<String> {
+        let source = crate::profiles::read_config(&self.profile).unwrap_or_default();
+        disabled_skill_names(&source, selected_platform().as_deref())
+    }
+
+    /// Every skill under the profile, disabled and incompatible ones included.
+    fn catalog(&self) -> Result<Vec<Entry>, String> {
+        let disabled = self.disabled();
+        let skills = read_profile_skills(&self.profile, "all", false, &disabled)
+            .map_err(|error| format!("{error:#}"))?;
+        let mut entries: Vec<Entry> = skills
+            .into_iter()
+            .map(|meta| {
+                let frontmatter = self
+                    .read_skill_text(&meta.path)
+                    .map(|text| split_frontmatter(&text).0)
+                    .unwrap_or_default();
+                Entry {
+                    load_name: meta.name.clone(),
+                    meta,
+                    frontmatter,
+                }
+            })
+            .collect();
+        let names: Vec<String> = entries.iter().map(|e| e.meta.name.clone()).collect();
+        for entry in &mut entries {
+            if names
+                .iter()
+                .filter(|name| **name == entry.meta.name)
+                .count()
+                > 1
+            {
+                entry.load_name.clone_from(&entry.meta.path);
+            }
+        }
+        Ok(entries)
+    }
+
+    fn open_skill_dir(&self, relative: &str) -> std::io::Result<Dir> {
+        let profile = Dir::open_ambient_dir(&self.profile, ambient_authority())?;
+        let mut directory = profile.open_dir_nofollow(OsStr::new("skills"))?;
+        for component in Path::new(relative).components() {
+            let Component::Normal(name) = component else {
+                return Err(std::io::Error::other("invalid skill path"));
+            };
+            directory = directory.open_dir_nofollow(name)?;
+        }
+        Ok(directory)
+    }
+
+    fn read_skill_text(&self, relative: &str) -> Result<String, String> {
+        let directory = self
+            .open_skill_dir(relative)
+            .map_err(|error| error.to_string())?;
+        let bytes = read_skill_bytes(&directory).map_err(|error| format!("{error:#}"))?;
+        Ok(String::from_utf8_lossy(&bytes)
+            .trim_start_matches('\u{feff}')
+            .to_owned())
+    }
+
+    /// `skills_list(category=None)`: name, description and category only.
+    pub fn list(&self, arguments: &Value) -> String {
+        let category = arguments
+            .get("category")
+            .and_then(Value::as_str)
+            .filter(|c| !c.is_empty());
+        let entries = match self.catalog() {
+            Ok(entries) => entries,
+            Err(error) => return fail(error, Vec::new()),
+        };
+        let disabled = self.disabled();
+        let mut visible: Vec<&Entry> = entries
+            .iter()
+            .filter(|e| is_enabled(e, &disabled) && platform_ok(&e.frontmatter))
+            .collect();
+        if visible.is_empty() {
+            return render(J::O(vec![
+                ("success", J::B(true)),
+                ("skills", J::A(Vec::new())),
+                ("categories", J::A(Vec::new())),
+                (
+                    "message",
+                    J::S("No skills found in skills/ directory.".to_owned()),
+                ),
+            ]));
+        }
+        if let Some(category) = category {
+            visible.retain(|e| e.meta.category.as_deref() == Some(category));
+        }
+        visible.sort_by(|a, b| {
+            let key = |e: &Entry| {
+                (
+                    e.meta.category.clone().unwrap_or_default(),
+                    e.load_name.clone(),
+                )
+            };
+            key(a).cmp(&key(b))
+        });
+        let categories: BTreeSet<&str> = visible
+            .iter()
+            .filter_map(|e| e.meta.category.as_deref())
+            .filter(|c| !c.is_empty())
+            .collect();
+        let skills = visible
+            .iter()
+            .map(|e| {
+                J::O(vec![
+                    ("name", J::S(e.load_name.clone())),
+                    ("description", J::S(e.meta.description.clone())),
+                    ("category", opt(e.meta.category.as_deref())),
+                ])
+            })
+            .collect();
+        render(J::O(vec![
+            ("success", J::B(true)),
+            ("skills", J::A(skills)),
+            (
+                "categories",
+                J::A(categories.iter().map(|c| J::S((*c).to_owned())).collect()),
+            ),
+            ("count", J::N(visible.len().to_string())),
+            (
+                "hint",
+                J::S("Use skill_view(name) to see full content, tags, and linked files".to_owned()),
+            ),
+        ]))
+    }
+
+    /// `skill_view(name, file_path=None)`.
+    pub fn view(&self, arguments: &Value) -> String {
+        let Some(name) = arguments.get("name").and_then(Value::as_str) else {
+            return fail("Missing required parameter 'name'.", Vec::new());
+        };
+        let file_path = arguments
+            .get("file_path")
+            .and_then(Value::as_str)
+            .filter(|p| !p.is_empty());
+        if let Some(error) = lookup_path_error(name) {
+            return fail(error, hint(LOOKUP_HINT));
+        }
+        // Without plugins, `plugin:skill` falls through to the `plugin/skill` path form.
+        let fallthrough = name
+            .split_once(':')
+            .map(|(namespace, bare)| format!("{namespace}/{bare}"));
+        if let Some(error) = fallthrough.as_deref().and_then(lookup_path_error) {
+            return fail(error, hint(LOOKUP_HINT));
+        }
+        let entries = match self.catalog() {
+            Ok(entries) => entries,
+            Err(error) => return fail(error, Vec::new()),
+        };
+        let disabled = self.disabled();
+        let skills_dir = self.profile.join("skills");
+        let entry = match locate(
+            &entries,
+            name,
+            fallthrough.as_deref(),
+            &skills_dir,
+            &disabled,
+        ) {
+            Ok(entry) => entry,
+            Err(response) => return response,
+        };
+        let content = match self.read_skill_text(&entry.meta.path) {
+            Ok(content) => content,
+            Err(error) => {
+                return fail(
+                    format!("Failed to read skill '{name}': {error}"),
+                    Vec::new(),
+                );
+            }
+        };
+        let (frontmatter, _) = split_frontmatter(&content);
+        if !platform_ok(&frontmatter) {
+            return fail(
+                format!("Skill '{name}' is not supported on this platform."),
+                vec![("readiness_status", J::S("unsupported".to_owned()))],
+            );
+        }
+        let resolved = frontmatter
+            .get("name")
+            .map_or_else(|| dir_name(&entry.meta.path), value_text);
+        if disabled.contains(&resolved) || disabled.contains(&entry.meta.path) {
+            return fail(
+                format!(
+                    "Skill '{resolved}' is disabled. Enable it with `hermes skills` or inspect the files directly on disk."
+                ),
+                Vec::new(),
+            );
+        }
+        let Ok(directory) = self.open_skill_dir(&entry.meta.path) else {
+            return fail(format!("Failed to read skill '{name}'."), Vec::new());
+        };
+        if let Some(file_path) = file_path {
+            return serve_file(&directory, file_path, name);
+        }
+        let metadata = frontmatter.get("metadata");
+        let hermes_meta = metadata
+            .and_then(|m| m.get("hermes"))
+            .filter(|h| h.is_object());
+        let tag_list = |key: &str| {
+            let raw = hermes_meta
+                .and_then(|h| h.get(key))
+                .filter(|v| truthy(v))
+                .or_else(|| frontmatter.get(key));
+            parse_tags(raw)
+        };
+        let linked = linked_files(&directory);
+        let usage_hint = (!linked.is_empty()).then(|| {
+            "To view linked files, call skill_view(name, file_path) where file_path is e.g. 'references/api.md' or 'assets/config.yaml'".to_owned()
+        });
+        let linked_json = if linked.is_empty() {
+            J::Null
+        } else {
+            J::M(
+                linked
+                    .into_iter()
+                    .map(|(group, files)| (group.to_owned(), J::strings(&files)))
+                    .collect(),
+            )
+        };
+        let mut result = vec![
+            ("success", J::B(true)),
+            ("name", J::S(resolved)),
+            (
+                "description",
+                J::S(
+                    frontmatter
+                        .get("description")
+                        .map(value_text)
+                        .unwrap_or_default(),
+                ),
+            ),
+            ("tags", J::strings(&tag_list("tags"))),
+            ("related_skills", J::strings(&tag_list("related_skills"))),
+            ("content", J::S(content)),
+            ("path", J::S(format!("{}/SKILL.md", entry.meta.path))),
+            (
+                "skill_dir",
+                J::S(skills_dir.join(&entry.meta.path).display().to_string()),
+            ),
+            ("linked_files", linked_json),
+            ("usage_hint", opt(usage_hint.as_deref())),
+            ("required_environment_variables", J::A(Vec::new())),
+            ("required_commands", J::A(Vec::new())),
+            ("missing_required_environment_variables", J::A(Vec::new())),
+            ("missing_credential_files", J::A(Vec::new())),
+            ("missing_required_commands", J::A(Vec::new())),
+            ("setup_needed", J::B(false)),
+            ("setup_skipped", J::B(false)),
+            ("readiness_status", J::S("available".to_owned())),
+        ];
+        if let Some(compat) = frontmatter.get("compatibility").filter(|v| truthy(v)) {
+            result.push(("compatibility", J::from_value(compat)));
+        }
+        if let Some(metadata) = metadata.filter(|m| m.is_object()) {
+            result.push(("metadata", J::from_value(metadata)));
+        }
+        render(J::O(result))
+    }
+
+    /// `build_skills_system_prompt`: the compact `## Skills` index, or `None` when empty.
+    /// `tools` are the tool names this session offers, for conditional activation.
+    pub fn index_prompt(&self, tools: &[&str], oneshot: bool) -> Option<String> {
+        let entries = self.catalog().ok()?;
+        let disabled = self.disabled();
+        let limit = self.index_desc_limit();
+        let toolsets: BTreeSet<&str> = tools.iter().filter_map(|t| toolset_of(t)).collect();
+        let mut by_category: std::collections::BTreeMap<String, Vec<(String, String)>> =
+            std::collections::BTreeMap::new();
+        for entry in &entries {
+            if !is_enabled(entry, &disabled)
+                || !platform_ok(&entry.frontmatter)
+                || !conditions_allow(&entry.frontmatter, tools, &toolsets)
+            {
+                continue;
+            }
+            let description = entry
+                .frontmatter
+                .get("description")
+                .filter(|v| truthy(v))
+                .map(|v| value_text(v).trim().trim_matches(['\'', '"']).to_owned())
+                .map(|text| clip_description(&text, limit))
+                .unwrap_or_default();
+            by_category
+                .entry(index_category(&entry.meta.path))
+                .or_default()
+                .push((entry.load_name.clone(), description));
+        }
+        if by_category.is_empty() {
+            return None;
+        }
+        let basic = if tools.contains(&"web_search") {
+            "web_search or terminal"
+        } else {
+            "terminal"
+        };
+        let mut lines = Vec::new();
+        for (category, mut rows) in by_category {
+            rows.sort_by(|a, b| a.0.cmp(&b.0));
+            rows.dedup_by(|later, first| later.0 == first.0);
+            let indent = if rows.len() == 1 { "  " } else { "    " };
+            if rows.len() > 1 {
+                lines.push(format!("  {category}:"));
+            }
+            for (name, description) in rows {
+                lines.push(if description.is_empty() {
+                    format!("{indent}- {name}")
+                } else {
+                    format!("{indent}- {name}: {description}")
+                });
+            }
+        }
+        let listing = lines.join("\n");
+        if oneshot {
+            return Some(format!(
+                "## Skills\nScan the skills below and load one with skill_view(name) only when it carries domain knowledge you lack for THIS task (an API, a tool's commands, a project's conventions). Do not load general process skills (testing, debugging, review methodology) for work you already know how to do.\n\n<available_skills>\n{listing}\n</available_skills>"
+            ));
+        }
+        Some(format!(
+            "## Skills\nBefore replying, scan the skills below. If a skill matches or is even partially relevant to your task, you MUST load it with skill_view(name) and follow its instructions. Err on the side of loading — it is always better to have context you don't need than to miss critical steps, pitfalls, or established workflows. Skills contain specialized knowledge — API endpoints, tool-specific commands, and proven workflows that outperform general-purpose approaches. Load the skill even if you think you could handle the task with basic tools like {basic}. Skills also encode the user's preferred approach, conventions, and quality standards for tasks like code review, planning, and testing — load them even for tasks you already know how to do, because the skill defines how it should be done here.\nIf a skill has issues, fix it with skill_manage(action='patch').\nAfter difficult/iterative tasks, offer to save as a skill. If a skill you loaded was missing steps, had wrong commands, or needed pitfalls you discovered, update it before finishing.\n\n<available_skills>\n{listing}\n</available_skills>\n\nOnly proceed without loading a skill if genuinely none are relevant to the task."
+        ))
+    }
+
+    /// `skills.index_desc_limit`, clamped to 60..=1024; 60 when unset or not an integer.
+    fn index_desc_limit(&self) -> usize {
+        let config = self.config();
+        let raw = config.get("skills").and_then(|s| s.get("index_desc_limit"));
+        let parsed = match raw {
+            Some(Value::Number(number)) => number.as_i64(),
+            Some(Value::String(text)) => text.trim().parse::<i64>().ok(),
+            _ => None,
+        };
+        parsed.map_or(DEFAULT_INDEX_DESC_LIMIT, |value| {
+            usize::try_from(value)
+                .unwrap_or(0)
+                .clamp(DEFAULT_INDEX_DESC_LIMIT, MAX_INDEX_DESC_LIMIT)
+        })
+    }
+}
+
+fn is_enabled(entry: &Entry, disabled: &std::collections::HashSet<String>) -> bool {
+    entry.meta.enabled && !disabled.contains(&entry.meta.name)
+}
+
+fn dir_name(path: &str) -> String {
+    path.rsplit('/').next().unwrap_or(path).to_owned()
+}
+
+/// Category the index groups a skill under (`_build_snapshot_entry`).
+fn index_category(path: &str) -> String {
+    let parts: Vec<&str> = path.split('/').collect();
+    match parts.len() {
+        0 | 1 => parts.first().map_or("general", |p| p).to_owned(),
+        2 => parts[0].to_owned(),
+        n => parts[..n - 1].join("/"),
+    }
+}
+
+fn lookup_path_error(name: &str) -> Option<&'static str> {
+    let candidate = name.trim();
+    let windows_drive = candidate.as_bytes().get(1) == Some(&b':')
+        && candidate
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic);
+    if candidate.starts_with('/') || candidate.starts_with('\\') || windows_drive {
+        return Some("Skill name must be a relative path within the skills directory.");
+    }
+    if candidate.split(['/', '\\']).any(|part| part == "..") {
+        return Some("Skill name cannot contain '..' path traversal components.");
+    }
+    None
+}
+
+fn locate<'a>(
+    entries: &'a [Entry],
+    name: &str,
+    fallthrough: Option<&str>,
+    skills_dir: &Path,
+    disabled: &std::collections::HashSet<String>,
+) -> Result<&'a Entry, String> {
+    let direct = entries
+        .iter()
+        .find(|e| e.meta.path == name || fallthrough.is_some_and(|f| e.meta.path == f));
+    if let Some(entry) = direct {
+        return Ok(entry);
+    }
+    let matches: Vec<&Entry> = entries
+        .iter()
+        .filter(|e| {
+            let by =
+                |candidate: &str| e.meta.name == candidate || dir_name(&e.meta.path) == candidate;
+            by(name) || fallthrough.is_some_and(by)
+        })
+        .collect();
+    match matches.as_slice() {
+        [one] => Ok(one),
+        [] => {
+            let mut available: Vec<&Entry> = entries
+                .iter()
+                .filter(|e| is_enabled(e, disabled) && platform_ok(&e.frontmatter))
+                .collect();
+            available.sort_by(|a, b| {
+                (a.meta.category.clone().unwrap_or_default(), &a.load_name)
+                    .cmp(&(b.meta.category.clone().unwrap_or_default(), &b.load_name))
+            });
+            let names: Vec<String> = available
+                .iter()
+                .take(20)
+                .map(|e| e.load_name.clone())
+                .collect();
+            Err(fail(
+                format!("Skill '{name}' not found."),
+                vec![
+                    ("available_skills", J::strings(&names)),
+                    (
+                        "hint",
+                        J::S("Use skills_list to see all available skills".to_owned()),
+                    ),
+                ],
+            ))
+        }
+        many => {
+            let paths: Vec<String> = many
+                .iter()
+                .map(|e| {
+                    skills_dir
+                        .join(&e.meta.path)
+                        .join("SKILL.md")
+                        .display()
+                        .to_string()
+                })
+                .collect();
+            let mut load_names: Vec<String> = many
+                .iter()
+                .map(|e| e.meta.path.clone())
+                .filter(|p| p != name)
+                .collect();
+            load_names.sort();
+            load_names.dedup();
+            let choose = if load_names.is_empty() {
+                String::new()
+            } else {
+                format!("use one of {}. ", load_names.join(", "))
+            };
+            Err(fail(
+                format!(
+                    "Ambiguous skill name '{name}': {choose}{} different skills share this name in the same skills directory tier; refusing to guess.",
+                    many.len()
+                ),
+                vec![
+                    ("matches", J::strings(&paths)),
+                    ("load_names", J::strings(&load_names)),
+                    (
+                        "hint",
+                        J::S("Pass the exact relative path instead of the bare name, or rename one of the colliding skills so each name is unique.".to_owned()),
+                    ),
+                ],
+            ))
+        }
+    }
+}
+
+fn serve_file(directory: &Dir, file_path: &str, label: &str) -> String {
+    let extra = || hint("Use a relative path within the skill directory");
+    if Path::new(file_path)
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return fail("Path traversal ('..') is not allowed.", extra());
+    }
+    let escapes = Path::new(file_path).is_absolute()
+        || Path::new(file_path)
+            .components()
+            .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir));
+    if escapes {
+        return fail(
+            format!(
+                "Path escapes allowed directory: '{file_path}' is not inside the skill directory"
+            ),
+            extra(),
+        );
+    }
+    let not_found = || {
+        fail(
+            format!("File '{file_path}' not found in skill '{label}'."),
+            vec![
+                ("available_files", available_files(directory)),
+                (
+                    "hint",
+                    J::S("Use one of the available file paths listed above".to_owned()),
+                ),
+            ],
+        )
+    };
+    let mut current = match directory.try_clone() {
+        Ok(dir) => dir,
+        Err(error) => return fail(format!("Failed to read '{file_path}': {error}"), Vec::new()),
+    };
+    let parts: Vec<&OsStr> = Path::new(file_path)
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .collect();
+    let Some((last, parents)) = parts.split_last() else {
+        return not_found();
+    };
+    for part in parents {
+        match current.symlink_metadata(part) {
+            Ok(meta) if meta.is_symlink() => {
+                return fail(
+                    "Path escapes allowed directory: symbolic links are not followed",
+                    extra(),
+                );
+            }
+            Ok(meta) if meta.is_dir() => {}
+            _ => return not_found(),
+        }
+        current = match current.open_dir_nofollow(part) {
+            Ok(dir) => dir,
+            Err(_) => return not_found(),
+        };
+    }
+    match current.symlink_metadata(last) {
+        Ok(meta) if meta.is_symlink() => {
+            return fail(
+                "Path escapes allowed directory: symbolic links are not followed",
+                extra(),
+            );
+        }
+        Ok(meta) if meta.is_file() => {
+            if meta.len() > MAX_SKILL_BYTES {
+                return fail(
+                    format!(
+                        "File '{file_path}' is too large to read ({} bytes; the limit is {MAX_SKILL_BYTES} bytes).",
+                        meta.len()
+                    ),
+                    Vec::new(),
+                );
+            }
+        }
+        _ => return not_found(),
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    let bytes = current
+        .open_with(last, &options)
+        .and_then(|file| {
+            let mut bytes = Vec::new();
+            file.take(MAX_SKILL_BYTES + 1).read_to_end(&mut bytes)?;
+            Ok(bytes)
+        })
+        .map_err(|error| fail(format!("Failed to read '{file_path}': {error}"), Vec::new()));
+    let bytes = match bytes {
+        Ok(bytes) => bytes,
+        Err(response) => return response,
+    };
+    if bytes.len() as u64 > MAX_SKILL_BYTES {
+        return fail(
+            format!(
+                "File '{file_path}' is too large to read (the limit is {MAX_SKILL_BYTES} bytes)."
+            ),
+            Vec::new(),
+        );
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let extension = Path::new(file_path)
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    render(J::O(vec![
+        ("success", J::B(true)),
+        ("name", J::S(label.to_owned())),
+        ("file", J::S(file_path.to_owned())),
+        (
+            "content",
+            J::S(text.trim_start_matches('\u{feff}').to_owned()),
+        ),
+        ("file_type", J::S(extension)),
+    ]))
+}
+
+/// Every regular file below `directory` (no links followed), as sorted relative paths.
+fn walk_files(directory: &Dir, prefix: &str, depth: usize, out: &mut Vec<String>) {
+    if depth > MAX_LINKED_DEPTH || out.len() >= MAX_LINKED_FILES {
+        return;
+    }
+    let Ok(entries) = directory.entries() else {
+        return;
+    };
+    let mut names: Vec<(String, bool)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let kind = entry.file_type().ok()?;
+            if kind.is_symlink() {
+                return None;
+            }
+            Some((
+                entry.file_name().to_string_lossy().into_owned(),
+                kind.is_dir(),
+            ))
+        })
+        .collect();
+    names.sort();
+    for (name, is_dir) in names {
+        let relative = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if is_dir {
+            if let Ok(child) = directory.open_dir_nofollow(&name) {
+                walk_files(&child, &relative, depth + 1, out);
+            }
+        } else if out.len() < MAX_LINKED_FILES {
+            out.push(relative);
+        }
+    }
+}
+
+fn extension(path: &str) -> &str {
+    Path::new(path)
+        .extension()
+        .and_then(OsStr::to_str)
+        .unwrap_or_default()
+}
+
+/// Whether `path` belongs to the named linked-file group.
+fn in_group(group: &str, path: &str) -> bool {
+    let direct = |prefix: &str| {
+        path.strip_prefix(prefix)
+            .is_some_and(|rest| !rest.contains('/'))
+    };
+    match group {
+        "references" => direct("references/") && extension(path) == "md",
+        "templates" => path.starts_with("templates/") && SOURCE_EXTS.contains(&extension(path)),
+        "assets" => path.starts_with("assets/"),
+        _ => {
+            direct("scripts/") && ["py", "sh", "bash", "js", "ts", "rb"].contains(&extension(path))
+        }
+    }
+}
+
+/// `references/templates/assets/scripts` of a directory skill; empty groups are dropped.
+fn linked_files(directory: &Dir) -> Vec<(&'static str, Vec<String>)> {
+    let mut all = Vec::new();
+    walk_files(directory, "", 0, &mut all);
+    SUPPORT_DIRS
+        .iter()
+        .filter_map(|group| {
+            let files: Vec<String> = all.iter().filter(|p| in_group(group, p)).cloned().collect();
+            (!files.is_empty()).then_some((*group, files))
+        })
+        .collect()
+}
+
+/// The `available_files` listing of a not-found linked file.
+fn available_files(directory: &Dir) -> J {
+    let mut all = Vec::new();
+    walk_files(directory, "", 0, &mut all);
+    let mut groups: Vec<(String, J)> = Vec::new();
+    for group in SUPPORT_DIRS.iter().copied().chain(["other"]) {
+        let files: Vec<String> = all
+            .iter()
+            .filter(|p| p.rsplit('/').next() != Some("SKILL.md"))
+            .filter(|p| {
+                let top = p.split_once('/').map(|(top, _)| top);
+                match top.filter(|t| SUPPORT_DIRS.contains(t)) {
+                    Some(top) => top == group,
+                    None => group == "other" && SOURCE_EXTS.contains(&extension(p)),
+                }
+            })
+            .cloned()
+            .collect();
+        if !files.is_empty() {
+            groups.push((group.to_owned(), J::strings(&files)));
+        }
+    }
+    J::M(groups)
+}
+
+fn truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(flag) => *flag,
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+        Value::Number(number) => number.as_f64().is_some_and(|n| n != 0.0),
+    }
+}
+
+fn value_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Null => "None".to_owned(),
+        other => other.to_string(),
+    }
+}
+
+/// Tags from frontmatter: a parsed list, `[a, b]`, or `a, b`.
+fn parse_tags(value: Option<&Value>) -> Vec<String> {
+    match value {
+        None => Vec::new(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter(|item| truthy(item))
+            .map(|item| value_text(item).trim().to_owned())
+            .collect(),
+        Some(other) if !truthy(other) => Vec::new(),
+        Some(other) => {
+            let text = value_text(other);
+            let text = text.trim();
+            let text = text
+                .strip_prefix('[')
+                .and_then(|t| t.strip_suffix(']'))
+                .unwrap_or(text);
+            text.split(',')
+                .map(|tag| tag.trim().trim_matches(['"', '\'']).to_owned())
+                .filter(|tag| !tag.is_empty())
+                .collect()
+        }
+    }
+}
+
+/// `platforms:` gate; empty or absent means every platform.
+fn platform_ok(frontmatter: &Map<String, Value>) -> bool {
+    let wanted: Vec<String> = match frontmatter.get("platforms") {
+        Some(Value::Array(items)) => items.iter().map(value_text).collect(),
+        Some(Value::String(text)) if !text.is_empty() => vec![text.clone()],
+        _ => return true,
+    };
+    if wanted.is_empty() {
+        return true;
+    }
+    let current = match std::env::consts::OS {
+        "macos" => "macos",
+        "windows" => "windows",
+        _ => "linux",
+    };
+    wanted.iter().any(|platform| {
+        let platform = platform.trim().to_lowercase();
+        match platform.as_str() {
+            "macos" | "darwin" => current == "macos",
+            "linux" => current == "linux",
+            "windows" | "win32" => current == "windows",
+            _ => false,
+        }
+    })
+}
+
+/// Toolset a native tool belongs to, for `fallback_for_toolsets` / `requires_toolsets`.
+fn toolset_of(tool: &str) -> Option<&'static str> {
+    Some(match tool {
+        "web_search" | "web_extract" => "web",
+        "terminal" | "process" | "process_manage" => "terminal",
+        "read_file" | "write_file" | "patch" | "search_files" => "file",
+        "todo_list" => "todo",
+        "memory" => "memory",
+        LIST_TOOL | VIEW_TOOL => "skills",
+        _ => return None,
+    })
+}
+
+/// `metadata.hermes` conditional activation (`_skill_should_show`).
+fn conditions_allow(
+    frontmatter: &Map<String, Value>,
+    tools: &[&str],
+    toolsets: &BTreeSet<&str>,
+) -> bool {
+    let list = |key: &str| -> Vec<String> {
+        frontmatter
+            .get("metadata")
+            .and_then(|m| m.get("hermes"))
+            .and_then(|h| h.get(key))
+            .and_then(Value::as_array)
+            .map(|items| items.iter().map(value_text).collect())
+            .unwrap_or_default()
+    };
+    !(list("fallback_for_toolsets")
+        .iter()
+        .any(|t| toolsets.contains(t.as_str()))
+        || list("fallback_for_tools")
+            .iter()
+            .any(|t| tools.contains(&t.as_str()))
+        || list("requires_toolsets")
+            .iter()
+            .any(|t| !toolsets.contains(t.as_str()))
+        || list("requires_tools")
+            .iter()
+            .any(|t| !tools.contains(&t.as_str())))
+}
+
+/// `clip_skill_description`: fit to `limit` chars at a word boundary.
+fn clip_description(description: &str, limit: usize) -> String {
+    let chars: Vec<char> = description.chars().collect();
+    if chars.len() <= limit {
+        return description.to_owned();
+    }
+    let head = &chars[..limit - 2];
+    let boundary = head.iter().rposition(|c| c.is_whitespace());
+    match boundary {
+        Some(at) if at > 0 => {
+            let trimmed: String = head[..at].iter().collect();
+            let trimmed = trimmed.trim_end_matches(|c: char| {
+                c.is_whitespace() || ".,;:-\u{2013}\u{2014}(/".contains(c)
+            });
+            format!("{trimmed}...")
+        }
+        _ => format!("{}...", chars[..limit - 3].iter().collect::<String>()),
+    }
+}
+
+/// Parse the leading `---` frontmatter into a JSON map and return it with the body.
+fn split_frontmatter(content: &str) -> (Map<String, Value>, &str) {
+    let Some(rest) = content.strip_prefix("---") else {
+        return (Map::new(), content);
+    };
+    let Some(fence) = rest.find("\n---") else {
+        return (Map::new(), content);
+    };
+    let tail = &rest[fence + 4..];
+    let Some(body_start) = tail.find('\n') else {
+        return (Map::new(), content);
+    };
+    let map = match yaml_to_json(&rest[..fence]) {
+        Some(Value::Object(map)) => map,
+        _ => Map::new(),
+    };
+    (map, &tail[body_start + 1..])
+}
+
+fn yaml_to_json(source: &str) -> Option<Value> {
+    let mut loader = YamlLoader::<Yaml<'_>>::default();
+    loader.early_parse(false);
+    loader.alias_limit(1024);
+    Parser::new_from_str(source).load(&mut loader, true).ok()?;
+    if loader.error().is_some() {
+        return None;
+    }
+    let document = loader.into_documents().into_iter().next()?;
+    Some(node_json(&document, 0))
+}
+
+fn node_json(node: &Yaml<'_>, depth: usize) -> Value {
+    if depth > 16 {
+        return Value::Null;
+    }
+    match node {
+        Yaml::Sequence(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| node_json(item, depth + 1))
+                .collect(),
+        ),
+        Yaml::Mapping(mapping) => Value::Object(
+            mapping
+                .iter()
+                .map(|(key, value)| {
+                    let key = match node_json(key, depth + 1) {
+                        Value::String(text) => text,
+                        other => other.to_string(),
+                    };
+                    (key, node_json(value, depth + 1))
+                })
+                .collect(),
+        ),
+        Yaml::Representation(text, style, tag) => {
+            match Scalar::parse_from_cow_and_metadata(text.as_ref().into(), *style, tag.as_ref()) {
+                Some(scalar) => scalar_json(&scalar),
+                None => Value::String(text.to_string()),
+            }
+        }
+        Yaml::Value(scalar) => scalar_json(scalar),
+        _ => Value::Null,
+    }
+}
+
+fn scalar_json(scalar: &Scalar<'_>) -> Value {
+    match scalar {
+        Scalar::Null => Value::Null,
+        Scalar::Boolean(flag) => Value::Bool(*flag),
+        Scalar::Integer(number) => json!(number),
+        Scalar::FloatingPoint(number) => json!(number.into_inner()),
+        Scalar::String(text) => Value::String(text.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(root: &Path, relative: &str, content: &str) {
+        let path = root.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+
+    fn profile() -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        write(
+            root.path(),
+            "skills/writing/drafting/SKILL.md",
+            "---\nname: drafting\ndescription: Writes concise drafts.\nmetadata:\n  hermes:\n    tags: [writing, prose]\n---\n# Drafting\nBody.\n",
+        );
+        write(
+            root.path(),
+            "skills/writing/drafting/references/api.md",
+            "API notes\n",
+        );
+        write(
+            root.path(),
+            "skills/writing/drafting/scripts/run.py",
+            "print(1)\n",
+        );
+        write(
+            root.path(),
+            "skills/ops/deploy/SKILL.md",
+            "---\nname: deploy\ndescription: Ship it.\n---\nSteps\n",
+        );
+        write(root.path(), "secret.txt", "outside\n");
+        root
+    }
+
+    fn parse(text: &str) -> Value {
+        serde_json::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn lists_names_descriptions_and_categories() {
+        let root = profile();
+        let tool = SkillsTool::new(root.path());
+        let all = parse(&tool.list(&json!({})));
+        assert_eq!(all["success"], true);
+        assert_eq!(all["count"], 2);
+        assert_eq!(all["skills"][0]["name"], "deploy");
+        assert_eq!(all["skills"][0]["category"], "ops");
+        assert_eq!(all["categories"], json!(["ops", "writing"]));
+        let writing = parse(&tool.list(&json!({"category": "writing"})));
+        assert_eq!(writing["count"], 1);
+        assert!(
+            tool.list(&json!({}))
+                .starts_with("{\"success\": true, \"skills\": [{\"name\": \"deploy\"")
+        );
+    }
+
+    #[test]
+    fn views_skill_then_linked_file() {
+        let root = profile();
+        let tool = SkillsTool::new(root.path());
+        let view = parse(&tool.view(&json!({"name": "drafting"})));
+        assert_eq!(view["success"], true);
+        assert_eq!(view["name"], "drafting");
+        assert_eq!(view["tags"], json!(["writing", "prose"]));
+        assert_eq!(view["path"], "writing/drafting/SKILL.md");
+        assert_eq!(
+            view["linked_files"]["references"],
+            json!(["references/api.md"])
+        );
+        assert_eq!(view["linked_files"]["scripts"], json!(["scripts/run.py"]));
+        assert!(view["content"].as_str().unwrap().contains("# Drafting"));
+        let by_path = parse(&tool.view(&json!({"name": "writing/drafting"})));
+        assert_eq!(by_path["success"], true);
+        let file =
+            parse(&tool.view(&json!({"name": "drafting", "file_path": "references/api.md"})));
+        assert_eq!(file["content"], "API notes\n");
+        assert_eq!(file["file_type"], ".md");
+        let missing =
+            parse(&tool.view(&json!({"name": "drafting", "file_path": "references/nope.md"})));
+        assert_eq!(missing["success"], false);
+        assert_eq!(
+            missing["available_files"]["references"],
+            json!(["references/api.md"])
+        );
+        let unknown = parse(&tool.view(&json!({"name": "nope"})));
+        assert_eq!(unknown["error"], "Skill 'nope' not found.");
+        assert_eq!(unknown["available_skills"], json!(["deploy", "drafting"]));
+    }
+
+    #[test]
+    fn linked_file_path_escapes_are_refused() {
+        let root = profile();
+        let tool = SkillsTool::new(root.path());
+        for path in [
+            "../../../../secret.txt",
+            "references/../../x",
+            "/etc/passwd",
+        ] {
+            let result = parse(&tool.view(&json!({"name": "drafting", "file_path": path})));
+            assert_eq!(result["success"], false, "{path}");
+            assert!(result["error"].as_str().unwrap().contains("Path"), "{path}");
+        }
+        for name in ["../x", "/etc/passwd", "a/../b"] {
+            let result = parse(&tool.view(&json!({"name": name})));
+            assert_eq!(result["success"], false);
+            assert_eq!(result["hint"], LOOKUP_HINT);
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                root.path().join("secret.txt"),
+                root.path()
+                    .join("skills/writing/drafting/references/link.md"),
+            )
+            .unwrap();
+            let result =
+                parse(&tool.view(&json!({"name": "drafting", "file_path": "references/link.md"})));
+            assert_eq!(result["success"], false);
+            assert!(
+                result["error"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Path escapes")
+            );
+        }
+    }
+
+    #[test]
+    fn disabled_skills_are_hidden_everywhere_and_refused_by_view() {
+        let root = profile();
+        write(
+            root.path(),
+            "config.yaml",
+            "skills:\n  disabled: [deploy]\n",
+        );
+        let tool = SkillsTool::new(root.path());
+        let list = parse(&tool.list(&json!({})));
+        assert_eq!(list["count"], 1);
+        let view = parse(&tool.view(&json!({"name": "deploy"})));
+        assert_eq!(view["success"], false);
+        assert!(view["error"].as_str().unwrap().contains("is disabled"));
+        let index = tool.index_prompt(&["skill_view"], false).unwrap();
+        assert!(index.contains("drafting") && !index.contains("deploy"));
+    }
+
+    #[test]
+    fn index_prompt_lists_enabled_skills_by_category() {
+        let root = profile();
+        let tool = SkillsTool::new(root.path());
+        let index = tool
+            .index_prompt(&["skill_view", "terminal"], false)
+            .unwrap();
+        assert!(index.starts_with("## Skills\nBefore replying, scan the skills below."));
+        assert!(index.contains("tools like terminal."));
+        assert!(index.contains("<available_skills>\n  - deploy: Ship it.\n  - drafting: Writes concise drafts.\n</available_skills>"), "{index}");
+        assert!(index.ends_with("task."));
+        let oneshot = tool.index_prompt(&["skill_view"], true).unwrap();
+        assert!(oneshot.starts_with("## Skills\nScan the skills below and load one"));
+        assert!(
+            SkillsTool::new(tempfile::tempdir().unwrap().path())
+                .index_prompt(&[], false)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn description_clipping_follows_word_boundaries() {
+        let text =
+            "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron";
+        let clipped = clip_description(text, 60);
+        assert!(clipped.ends_with("..."));
+        assert!(clipped.chars().count() <= 60);
+        assert!(!clipped.contains("omicron"));
+        assert_eq!(
+            clip_description(&"x".repeat(80), 60),
+            format!("{}...", "x".repeat(57))
+        );
+    }
+}
