@@ -6,6 +6,8 @@
 
 use serde_json::{Value, json};
 
+use super::failure::{FailureKind as Kind, SummaryFailure};
+
 /// `_SUMMARY_FAILURE_COOLDOWN_SECONDS`: no auxiliary provider.
 const NO_PROVIDER_COOLDOWN: f64 = 600.0;
 /// `_TIMEOUT_COOLDOWN_LADDER`.
@@ -14,6 +16,12 @@ const TIMEOUT_LADDER: [f64; 3] = [60.0, 300.0, 900.0];
 const RECOVERY_SECONDS: f64 = 300.0;
 /// `_CONSECUTIVE_OVERLOAD_ABORT_ESCALATION`.
 const OVERLOAD_ESCALATION: u32 = 3;
+/// `_STRUCTURAL_NO_OP_BACKOFF_SECONDS`.
+const STRUCTURAL_BACKOFF_SECONDS: f64 = 300.0;
+/// `_FEASIBILITY_SKIP_MIDDLE_FRACTION`.
+const FEASIBILITY_MIDDLE_FRACTION: f64 = 0.10;
+/// Consecutive fallback summaries that bench the summary model (`_fallback_streak_skip`).
+const FALLBACK_STREAK_BENCH: u32 = 2;
 /// Two provider-confirmed ineffective compactions trip the breaker (`_tripped`).
 const TRIP_COUNT: u32 = 2;
 
@@ -34,12 +42,21 @@ pub struct CompactionGuard {
     pub overload_aborts: u32,
     /// `_verify_compaction_cleared_threshold`: the next real prompt count judges the compaction.
     pub verify_pending: bool,
+    /// `_structural_no_op_backoff_until` (Unix seconds, 0 = none). Upstream keeps it in memory
+    /// on a compressor that lives across turns; a turn here is a fresh load, so it is stored.
+    pub structural_backoff_until: f64,
+    /// `_structural_no_op_len`: the message count the no-op verdict was reached on.
+    pub structural_len: u32,
+    /// `_fallback_probe_at` (Unix seconds, 0 = unarmed): when the benched summary model is
+    /// probed again.
+    pub fallback_probe_at: f64,
 }
 
 /// Why automatic compaction is not attempted.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Block {
     Cooldown { remaining: f64 },
+    StructuralBackoff { remaining: f64 },
     Ineffective { retry_in: f64 },
 }
 
@@ -63,45 +80,80 @@ struct FailureKind {
     overloaded: bool,
 }
 
-fn classify(error: &str) -> FailureKind {
-    let err = error.to_lowercase();
+/// `_SUMMARY_PERMANENT_QUOTA_MARKERS` and `_SUMMARY_MISSING_CREDENTIAL_MARKERS`.
+const ACCESS_MARKERS: [&str; 10] = [
+    "insufficient_quota",
+    "quota exceeded",
+    "quota_exceeded",
+    "out of funds",
+    "out of credits",
+    "out of credit",
+    "out of extra usage",
+    "no api key was found",
+    "no api key found",
+    "no credentials were found",
+];
+
+/// `_classify_summary_failure` and `_is_summary_access_or_quota_error`: the typed class and HTTP
+/// status decide first; message text is only consulted where upstream also reads it, plus, for
+/// an error the adapter did not type, the status and class markers an untyped message carries.
+fn classify(failure: &SummaryFailure) -> FailureKind {
+    let err = failure.text.to_lowercase();
     let has = |markers: &[&str]| markers.iter().any(|marker| err.contains(marker));
+    let typed = failure.is_typed();
+    let kind = failure.kind;
+    let status = failure.status;
+    let status_in = |codes: &[u16]| status.is_some_and(|status| codes.contains(&status));
+    let access = status != Some(429)
+        && (status_in(&[401, 402, 403])
+            || has(&ACCESS_MARKERS)
+            || (!typed
+                && has(&[
+                    "401",
+                    "402",
+                    "403",
+                    "unauthorized",
+                    "forbidden",
+                    "permission",
+                    "quota",
+                    "insufficient",
+                    "billing",
+                    "invalid api key",
+                ])));
     FailureKind {
-        no_provider: has(&[
-            "no llm provider configured",
-            "cannot summarize for context compaction",
-        ]),
-        access: has(&[
-            "401",
-            "402",
-            "403",
-            "unauthorized",
-            "forbidden",
-            "permission",
-            "quota",
-            "insufficient",
-            "billing",
-            "invalid api key",
-        ]),
-        timeout: has(&["timeout", "timed out", "429", "rate limit", "502", "504"]),
-        json_decode: has(&["expecting value", "invalid json", "non-json"]),
-        network: has(&[
-            "connection",
-            "error sending request",
-            "stream closed",
-            "broken pipe",
-            "dns",
-            "certificate",
-            "tls",
-        ]),
-        empty: has(&[
-            "empty content",
-            "refusal content",
-            "returned none",
-            "invalid response",
-        ]),
-        truncated: has(&["truncated", "finish_reason=length", "output token cap"]),
-        overloaded: has(&["overloaded", "at capacity", "over capacity"]),
+        no_provider: failure.is_no_provider(),
+        access,
+        timeout: kind == Some(Kind::Timeout)
+            || status_in(&[408, 429, 502, 504])
+            || has(&["timeout", "timed out"])
+            || (!typed && has(&["429", "rate limit", "502", "504"])),
+        json_decode: kind == Some(Kind::InvalidJson)
+            || has(&["expecting value"])
+            || (!typed && has(&["invalid json", "non-json"])),
+        network: matches!(kind, Some(Kind::Connection | Kind::Certificate))
+            || (!typed
+                && has(&[
+                    "connection",
+                    "error sending request",
+                    "stream closed",
+                    "broken pipe",
+                    "dns",
+                    "certificate",
+                    "tls",
+                ])),
+        empty: matches!(kind, Some(Kind::Empty | Kind::Refusal))
+            || has(&[
+                "empty content",
+                "refusal content",
+                "llm returned none response",
+                "llm returned invalid response",
+                "returned none",
+                "invalid response",
+            ]),
+        truncated: kind == Some(Kind::Truncated)
+            || has(&["finish_reason=length"])
+            || (!typed && has(&["truncated", "output token cap"])),
+        overloaded: status_in(&[503, 529]) || has(&["overloaded", "at capacity", "over capacity"]),
     }
 }
 
@@ -127,6 +179,11 @@ impl CompactionGuard {
         if self.cooldown_until > now {
             return Some(Block::Cooldown {
                 remaining: self.cooldown_until - now,
+            });
+        }
+        if self.structural_backoff_until > now {
+            return Some(Block::StructuralBackoff {
+                remaining: self.structural_backoff_until - now,
             });
         }
         if !self.tripped() {
@@ -170,11 +227,26 @@ impl CompactionGuard {
     /// `compression.abort_on_summary_failure`.
     pub fn record_summary_failure(
         &mut self,
-        error: &str,
+        failure: impl Into<SummaryFailure>,
         now: f64,
         abort_configured: bool,
     ) -> FailureAction {
-        let kind = classify(error);
+        self.record_summary_failure_after(failure, false, now, abort_configured)
+    }
+
+    /// `record_summary_failure` after a main-model retry. Upstream flags an access or quota
+    /// failure the moment a summary model fails and only a later success clears the flag, so
+    /// `access_carried` keeps the first attempt's access verdict terminal.
+    pub fn record_summary_failure_after(
+        &mut self,
+        failure: impl Into<SummaryFailure>,
+        access_carried: bool,
+        now: f64,
+        abort_configured: bool,
+    ) -> FailureAction {
+        let failure = failure.into();
+        let kind = classify(&failure);
+        let error = failure.text.as_str();
         if kind.no_provider {
             self.arm_cooldown(
                 NO_PROVIDER_COOLDOWN,
@@ -187,6 +259,7 @@ impl CompactionGuard {
                 FailureAction::Fallback
             };
         }
+        let access = kind.access || access_carried;
         let seconds = if kind.timeout {
             Self::ladder(&mut self.timeout_failures)
         } else if kind.truncated {
@@ -197,8 +270,8 @@ impl CompactionGuard {
             60.0
         };
         self.arm_cooldown(seconds, now, &short_error(error));
-        let mut terminal = kind.access || kind.network || kind.truncated || kind.empty;
-        if kind.overloaded && !kind.access {
+        let mut terminal = access || kind.network || kind.truncated || kind.empty;
+        if kind.overloaded && !access {
             self.overload_aborts += 1;
             // Sustained overload stops being terminal and clears stale terminal flags.
             terminal = self.overload_aborts < OVERLOAD_ESCALATION;
@@ -210,9 +283,74 @@ impl CompactionGuard {
         }
     }
 
+    /// Whether this failure is an access or quota error (`_is_summary_access_or_quota_error`).
+    pub fn is_access_failure(failure: &SummaryFailure) -> bool {
+        classify(failure).access
+    }
+
+    /// `_fallback_to_main_for_compression`: the distinct summary model failed, so the main
+    /// model retries at once with no cooldown and fresh ladders.
+    pub fn clear_for_main_retry(&mut self) {
+        self.cooldown_until = 0.0;
+        self.cooldown_error = None;
+        self.timeout_failures = 0;
+        self.truncation_failures = 0;
+    }
+
+    /// `_record_structural_no_op`: nothing was eligible among `n_messages`. Defers the next
+    /// attempt without an ineffectiveness strike.
+    pub fn record_structural_no_op(&mut self, now: f64, n_messages: usize) {
+        self.structural_backoff_until = now + STRUCTURAL_BACKOFF_SECONDS;
+        self.structural_len = u32::try_from(n_messages).unwrap_or(u32::MAX);
+    }
+
+    /// `lift_structural_backoff_if_grown`: more messages is new evidence.
+    pub fn lift_structural_if_grown(&mut self, n_messages: usize) {
+        if self.structural_backoff_until > 0.0
+            && u32::try_from(n_messages).unwrap_or(u32::MAX) > self.structural_len
+        {
+            self.structural_backoff_until = 0.0;
+        }
+    }
+
+    /// `_fallback_streak_skip`: while two summaries in a row fell back, compact
+    /// deterministically instead of paying for a failing summary model; one probe per window.
+    pub fn fallback_streak_skip(&mut self, now: f64) -> bool {
+        if self.fallback_streak < FALLBACK_STREAK_BENCH {
+            self.fallback_probe_at = 0.0;
+            return false;
+        }
+        if self.fallback_probe_at > 0.0 && now >= self.fallback_probe_at {
+            self.fallback_probe_at = 0.0;
+            return false;
+        }
+        if self.fallback_probe_at <= 0.0 || self.fallback_probe_at - now > RECOVERY_SECONDS {
+            self.fallback_probe_at = now + RECOVERY_SECONDS;
+        }
+        true
+    }
+
+    /// `_feasibility_skip`: after an ineffectiveness strike, a middle window below 10% of the
+    /// threshold is dropped without a summary call.
+    pub fn feasibility_skip(&self, middle_tokens: u64, threshold_tokens: u64) -> bool {
+        self.ineffective_count >= 1
+            && middle_tokens < (threshold_tokens as f64 * FEASIBILITY_MIDDLE_FRACTION) as u64
+    }
+
     /// `record_completed_compaction`: a committed boundary arms the real-usage verdict.
     pub fn record_completed(&mut self, used_fallback: bool) {
+        self.record_completed_with(used_fallback, false);
+    }
+
+    /// `record_completed_compaction(used_fallback, feasibility_skip)`: a deliberate pre-LLM
+    /// skip is streak-neutral and leaves the overload budget alone, but still arms the verdict.
+    pub fn record_completed_with(&mut self, used_fallback: bool, feasibility_skip: bool) {
+        // A completed boundary proves compressibility: lift any structural no-op backoff.
+        self.structural_backoff_until = 0.0;
         self.verify_pending = true;
+        if feasibility_skip {
+            return;
+        }
         if used_fallback {
             self.fallback_streak += 1;
         } else {
@@ -250,6 +388,9 @@ impl CompactionGuard {
             "truncation_failures": self.truncation_failures,
             "overload_aborts": self.overload_aborts,
             "verify_pending": self.verify_pending,
+            "structural_backoff_until": self.structural_backoff_until,
+            "structural_len": self.structural_len,
+            "fallback_probe_at": self.fallback_probe_at,
         })
     }
 
@@ -277,6 +418,9 @@ impl CompactionGuard {
                 .get("verify_pending")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            structural_backoff_until: seconds("structural_backoff_until"),
+            structural_len: count("structural_len"),
+            fallback_probe_at: seconds("fallback_probe_at"),
         }
     }
 }
@@ -351,6 +495,99 @@ mod tests {
         }
     }
 
+    fn http(status: u16, text: &str) -> SummaryFailure {
+        SummaryFailure {
+            text: text.to_owned(),
+            kind: Some(Kind::Http),
+            status: Some(status),
+        }
+    }
+
+    #[test]
+    fn a_status_decides_before_the_text_and_429_is_never_access() {
+        // `rate_limit` wins over quota wording; 401/402/403 are access whatever the text says.
+        assert!(!classify(&http(429, "quota exceeded")).access);
+        assert!(classify(&http(429, "rate")).timeout);
+        for status in [401, 402, 403] {
+            assert!(classify(&http(status, "nothing to see")).access);
+        }
+        // A typed 500 whose text mentions "403" is not an access error.
+        assert!(!classify(&http(500, "upstream said 403 once")).access);
+        assert!(classify(&http(503, "x")).overloaded);
+        assert!(classify(&http(529, "x")).overloaded);
+        assert!(classify(&http(504, "x")).timeout);
+        // Upstream's quota and credential markers still apply to any typed error.
+        assert!(classify(&http(400, "You are out of credits")).access);
+    }
+
+    #[test]
+    fn a_403_overload_is_an_access_abort_not_an_overload_strike() {
+        let mut guard = CompactionGuard::default();
+        let action = guard.record_summary_failure(http(403, "overloaded"), 0.0, false);
+        assert_eq!(action, FailureAction::Abort);
+        assert_eq!(guard.overload_aborts, 0);
+    }
+
+    #[test]
+    fn structural_backoff_blocks_until_it_lapses_or_the_transcript_grows() {
+        let mut guard = CompactionGuard::default();
+        guard.record_structural_no_op(1000.0, 6);
+        assert!(matches!(
+            guard.check(1100.0),
+            Some(Block::StructuralBackoff { remaining }) if (remaining - 200.0).abs() < 1e-9
+        ));
+        guard.lift_structural_if_grown(6);
+        assert!(guard.check(1100.0).is_some());
+        guard.lift_structural_if_grown(7);
+        assert!(guard.check(1100.0).is_none());
+        guard.record_structural_no_op(1000.0, 6);
+        assert!(guard.check(1300.0).is_none());
+        // It never strikes the anti-thrash breaker.
+        assert_eq!(guard.ineffective_count, 0);
+        // A completed boundary lifts it.
+        guard.record_structural_no_op(2000.0, 6);
+        guard.record_completed(false);
+        assert_eq!(guard.structural_backoff_until, 0.0);
+    }
+
+    #[test]
+    fn the_fallback_streak_benches_the_summary_model_with_one_probe_per_window() {
+        let mut guard = CompactionGuard {
+            fallback_streak: 1,
+            ..CompactionGuard::default()
+        };
+        assert!(!guard.fallback_streak_skip(100.0));
+        guard.fallback_streak = 2;
+        assert!(guard.fallback_streak_skip(100.0));
+        assert_eq!(guard.fallback_probe_at, 400.0);
+        assert!(guard.fallback_streak_skip(399.0));
+        assert!(!guard.fallback_streak_skip(400.0));
+        assert_eq!(guard.fallback_probe_at, 0.0);
+        // A clock that jumped back never waits longer than one window.
+        guard.fallback_probe_at = 10_000.0;
+        assert!(guard.fallback_streak_skip(100.0));
+        assert_eq!(guard.fallback_probe_at, 400.0);
+        // A healthy summary (streak reset) disarms the probe.
+        guard.fallback_streak = 0;
+        assert!(!guard.fallback_streak_skip(100.0));
+        assert_eq!(guard.fallback_probe_at, 0.0);
+    }
+
+    #[test]
+    fn the_feasibility_skip_needs_a_strike_and_a_middle_under_a_tenth_of_the_threshold() {
+        let mut guard = CompactionGuard::default();
+        assert!(!guard.feasibility_skip(0, 1000));
+        guard.ineffective_count = 1;
+        assert!(guard.feasibility_skip(99, 1000));
+        assert!(!guard.feasibility_skip(100, 1000));
+        // A skip is streak-neutral and leaves the overload budget alone.
+        guard.fallback_streak = 3;
+        guard.overload_aborts = 2;
+        guard.record_completed_with(true, true);
+        assert_eq!((guard.fallback_streak, guard.overload_aborts), (3, 2));
+        assert!(guard.verify_pending);
+    }
+
     #[test]
     fn json_round_trips() {
         let guard = CompactionGuard {
@@ -363,6 +600,9 @@ mod tests {
             truncation_failures: 2,
             overload_aborts: 1,
             verify_pending: true,
+            structural_backoff_until: 7.5,
+            structural_len: 4,
+            fallback_probe_at: 8.5,
         };
         assert_eq!(CompactionGuard::from_json(&guard.to_json()), guard);
     }

@@ -7,7 +7,8 @@ use anyhow::{Result, ensure};
 use futures_util::StreamExt;
 use hermes_config::model::ReasoningConfig;
 use hermes_contracts::{Message, ModelReply, ToolCall};
-use hermes_runtime::{AdapterError, TextOutput};
+use hermes_runtime::compaction::FailureKind;
+use hermes_runtime::{AdapterError, SummaryRoute, TextOutput};
 use reqwest::{Client, Url};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -26,6 +27,7 @@ pub struct Responses {
     pub(super) system_prompt: Option<String>,
     base_url: String,
     reasoning: Option<ReasoningConfig>,
+    pub(super) summary_model: Option<String>,
 }
 
 impl Responses {
@@ -90,7 +92,33 @@ impl Responses {
             system_prompt,
             base_url: base_url.to_owned(),
             reasoning: None,
+            summary_model: None,
         })
+    }
+
+    /// Route summary calls to `auxiliary.compression.model`; a model equal to the main one is
+    /// not distinct.
+    #[must_use]
+    pub fn with_summary_model(mut self, model: Option<String>) -> Self {
+        self.summary_model = model.filter(|name| !name.trim().is_empty() && *name != self.model);
+        self
+    }
+
+    fn summary_model_name(&self, route: SummaryRoute) -> &str {
+        match (route, &self.summary_model) {
+            (SummaryRoute::Configured, Some(model)) => model,
+            _ => &self.model,
+        }
+    }
+
+    pub(super) fn summary_billing_route(
+        &self,
+        route: SummaryRoute,
+    ) -> hermes_runtime::pricing::BillingRoute {
+        let mut billing = self.billing_route();
+        self.summary_model_name(route)
+            .clone_into(&mut billing.model);
+        billing
     }
 
     /// The summary request body (`_CodexCompletionsAdapter._build_responses_kwargs`).
@@ -113,22 +141,27 @@ impl Responses {
     /// no reasoning, `include`, tools or output cap).
     pub async fn summarize(
         &self,
+        route: SummaryRoute,
         wire: &[Value],
     ) -> Result<(String, Option<hermes_contracts::TokenUsage>), AdapterError> {
-        let body = self.summary_body(wire)?;
+        let mut body = self.summary_body(wire)?;
+        body["model"] = json!(self.summary_model_name(route));
         let mut request = self.client.post(self.endpoint.clone()).json(&body);
         if let Some(key) = &self.key {
             request = request.bearer_auth(key);
         }
-        let response = request.send().await.map_err(reqwest::Error::without_url)?;
+        let response = request.send().await.map_err(super::transport_failure)?;
         if !response.status().is_success() {
-            return Err(
-                io::Error::other(format!("model HTTP status {}", response.status())).into(),
-            );
+            return Err(super::http_failure(response.status()));
         }
         let bytes = read_response(response).await?;
-        let response: ApiResponse = serde_json::from_slice(&bytes)
-            .map_err(|_| io::Error::other("invalid Responses API response"))?;
+        let response: ApiResponse = serde_json::from_slice(&bytes).map_err(|_| {
+            super::summary_failure(
+                FailureKind::InvalidJson,
+                "invalid Responses API response",
+                None,
+            )
+        })?;
         let usage = super::normalize_usage(response.usage.as_ref(), super::UsageMode::Responses);
         if !response
             .status
@@ -156,7 +189,11 @@ impl Responses {
             text
         };
         if text.trim().is_empty() {
-            return Err(io::Error::other("summary response was empty").into());
+            return Err(super::summary_failure(
+                FailureKind::Empty,
+                "summary response was empty",
+                usage,
+            ));
         }
         Ok((text, usage))
     }
