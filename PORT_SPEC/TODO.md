@@ -115,13 +115,15 @@ Track the port against Nous Research Hermes Agent at
       validated in full before any write.
     - [x] Port the similarity fuzzy patch strategies (`block_anchor`, `context_aware`;
       `indentation_flexible` and `trimmed_boundary` are subsumed by `line_trimmed`).
-    - [ ] Port the Unicode-whitespace hard-wrap subset of `whitespace_collapsed`.
+    - [x] Port the Unicode-whitespace hard-wrap subset of `whitespace_collapsed`.
+    - [x] Port read_file `N|` gutter recovery for targeted and V4A patches (strip, whole-line rule
+      for a single numbered line, `new_string` gutter refusal, stripped note, miss suffix).
     - [x] Port patch match diagnostics: `Did you mean` hints on no-match, the `Found N matches`
       listing of matching lines in ambiguity errors, and the similarity-strategy boundary
       `note`, for both the targeted patch and V4A.
     - [x] Port the stale-edit `_warning` for targeted and V4A `patch` (mtime drift since
       the last read or write, partial-read notice; never-read files stay silent).
-    - [ ] V4A gaps: lint and LSP fields, the read_file gutter-miss suffix, and deleting files above the read limit.
+    - [ ] V4A gaps: lint and LSP fields and deleting files above the read limit.
     - [ ] Port document reads, redaction and read tracking, writes,
       search, and backend-specific file behavior.
 - [ ] **Profiles, configuration, and migration.** Port config precedence,

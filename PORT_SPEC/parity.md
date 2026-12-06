@@ -1353,11 +1353,12 @@ persona stays out of stored history.
 
 ## Hard-wrapped patch anchors
 
-The hard-wrap fallback collapses ASCII whitespace runs and maps the result
-back to original byte spans. It refuses the fallback when unsupported Python
-whitespace appears, preventing a Unicode occurrence from hiding ambiguity.
-The pinned comparison checks original layout, rival anchors, and unchanged
-bytes after refusal. Unicode normalization and other fuzzy strategies remain open.
+The hard-wrap fallback (`whitespace_collapsed`) collapses every Python `\s+` run,
+Unicode whitespace included (NBSP, U+0085, U+2000 family, U+3000, `\x1c`-`\x1f`),
+to one space on both sides and maps the result back to original byte spans, so
+Unicode-whitespace occurrences count toward ambiguity like any other. A pattern
+with leading or trailing whitespace is declined. Original layout, rival anchors
+and unchanged bytes around the span are preserved.
 
 ## Unicode-normalized patch anchors
 
@@ -1374,7 +1375,7 @@ overlapping line-trimmed windows is kept (upstream would splice them). The
 upstream `indentation_flexible` and `trimmed_boundary` strategies can never fire
 after `line_trimmed` fails (their match sets are subsets of it), so they are not
 ported separately. Upstream's quote/backslash escape-drift checks for non-exact
-strategies and the Unicode-whitespace hard-wrap subset remain open.
+strategies remain open.
 
 ## Similarity patch strategies
 
@@ -1388,10 +1389,24 @@ score. `context_aware` needs the first line, last line and every non-blank
 line to be at least 0.80 similar after stripping. Spans cover whole lines and
 reuse the fuzzy re-indent and `\\n` drift guard. More than one approximate
 match is refused, and `replace_all` never applies to them (it reports the
-strategy name). As upstream, an `old_string` that is a pasted read_file `N|`
-gutter is not matched approximately. Gaps: gutter recovery itself, the
-`Found N matches` location list and the non-exact-match boundary note are not
-ported.
+strategy name).
+
+## read_file gutter recovery in patches
+
+When no precise strategy (exact through hard-wrap) matches the raw `old_string`,
+a verbatim read_file paste is stripped before the similarity tier runs
+(fuzzy_match.py lines 481-555). The strip needs every non-blank line numbered,
+strictly consecutive numbers (blank lines may lose their prefix but consume a
+number) and at least two numbered lines; one numbered line is allowed but then
+matches only whole lines (`line_trimmed`). Recovery is skipped when the stripped
+text is blank or the file itself has `N|` lines. `new_string` is stripped with a
+one-line minimum; a partly numbered `new_string` is refused with the pinned
+`GUTTER_NEW_STRING_ERROR`, and identical stripped strings with the identical-strings
+error. Only precise strategies may match the stripped text, never similarity.
+A success adds `GUTTER_STRIPPED_NOTE` to the `note` (before any boundary note);
+a miss appends `GUTTER_MISS_SUFFIX` to the no-match error. Targeted patch and V4A
+hunks (including the context-hint retry window and validation) share this path.
+Gaps: the gutter regex uses ASCII digits (Python `\d` also accepts other Unicode digits).
 
 ## Context compaction
 
