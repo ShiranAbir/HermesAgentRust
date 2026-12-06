@@ -1843,7 +1843,7 @@ record. Record ids must be plain file names. `approval on|off` persists `skills.
 `set_config_value`, re-reads it to verify, and replies `skills.write_approval set to 'on'.` /
 `Failed to set skills.write_approval: ...`; the `skill_manage` gate reads the config per call, so it
 takes effect in the running session (CLI and gateway share the handler). Deviations: other `/skills`
-subcommands answer `not supported by this port yet`; the gateway `/skills` review answers a buffered (non-stream) chat message starting `/skills` before any model turn (gate-off notice unless writes are staged, unknown-subcommand reply, `diff` cut at 3000 chars with the pending-file pointer; the API key is the only identity so upstream's per-sender slash gate, off without `allow_admin_from`, does not apply; streaming and messaging platforms are not ported); the `[auto]` tag renders for
+subcommands answer `not supported by this port yet`; the gateway `/skills` review answers a buffered (non-stream) chat message starting `/skills` before any model turn (gate-off notice unless writes are staged, unknown-subcommand reply, `diff` cut at 3000 chars with the pending-file pointer; the API key is the only identity so upstream's per-sender slash gate, off without `allow_admin_from`, does not apply; streaming and messaging platforms are not ported); the gateway `/memory` answers the same way through the shared memory review (no gate-off notice or diff upstream; `approval on|off` is persisted to `memory.write_approval` and read back); the `[auto]` tag renders for
 `background_review` records but the port has no background reviewer that writes them; upstream has no `hermes skills`
 pending subcommands, so none were added.
 

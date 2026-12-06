@@ -336,7 +336,7 @@ Track the port against Nous Research Hermes Agent at
     symlink-safe `skill_manage` path. The gateway answers the same review for a buffered chat message
     `/skills ...` (gate-off notice, unknown-subcommand reply, 3000-char diff truncation).
     `/skills approval on|off` (CLI and gateway) persists `skills.write_approval` (verified after
-    write) and gates the running session live. Open: `/memory` gateway review, `[auto]` background
+    write) and gates the running session live. The gateway answers `/memory ...` the same way (shared memory review; `approval on|off` persisted and read back; upstream has no gate-off notice or diff there). Open: `[auto]` background
     origin (tag renders; no background reviewer yet), `hermes skills` hub subcommands (upstream has no pending CLI subcommands).
   - [x] Offer the profile's `platform_toolsets.cli` (default todo, memory, skills) in interactive `chat`
     when no `--toolset` flag is given. Open: file, terminal and web stay behind explicit flags.

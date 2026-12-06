@@ -399,12 +399,20 @@ fn skills_review_reply(
     turn: &messages::ChatTurn,
     body: &Value,
 ) -> Option<Response> {
-    let args = turn.user_message.trim().strip_prefix("/skills")?;
+    let message = turn.user_message.trim();
+    let (memory, args) = match message.strip_prefix("/skills") {
+        Some(args) => (false, args),
+        None => (true, message.strip_prefix("/memory")?),
+    };
     if !args.is_empty() && !args.starts_with(char::is_whitespace) {
         return None;
     }
     let words: Vec<&str> = args.split_whitespace().collect();
-    let out = crate::skill_review::handle_gateway(&state.profile_root, &words);
+    let out = if memory {
+        memory_review_reply(&state.profile_root, &words)
+    } else {
+        crate::skill_review::handle_gateway(&state.profile_root, &words)
+    };
     let model = body
         .get("model")
         .and_then(Value::as_str)
@@ -422,6 +430,32 @@ fn skills_review_reply(
         }))
         .into_response(),
     )
+}
+
+/// Gateway `/memory` (upstream `_handle_memory_command`): the shared review, with
+/// `memory.write_approval` persisted to the profile config and read back to verify.
+fn memory_review_reply(root: &std::path::Path, words: &[&str]) -> String {
+    let enabled = |root: &std::path::Path| {
+        crate::profiles::read_config(root)
+            .ok()
+            .and_then(|source| hermes_config::memory::MemoryConfig::parse(&source).ok())
+            .is_some_and(|config| config.write_approval)
+    };
+    let save = |on: bool| {
+        crate::profiles::set_config_value(
+            root,
+            "memory",
+            "write_approval",
+            if on { "true" } else { "false" },
+        )
+        .map_err(|error| format!("{error:#}"))?;
+        if enabled(root) == on {
+            Ok(())
+        } else {
+            Err("the saved value could not be read back".to_owned())
+        }
+    };
+    crate::memory_review::handle(root, enabled(root), words, &save)
 }
 
 /// The `Idempotency-Key` header as upstream reads it: the first value, unstripped, with
