@@ -2422,6 +2422,7 @@ Compared with Python Hermes at `403e21026342e4fb5856fee10926213e10b9e678`.
 ## Integrated branch review
 
 - Interactive chat retains profile-selected default tools. One-shot chat selects tools explicitly, so transport fixtures and callers that omit `--toolset` receive the original tool-free request.
+- Interactive and streamed gateway dispatch honor the native `skill_manage` write policy, including staging when review is enabled. The interactive skill fixture covers staging and approval.
 - A model switch recalculates model-dependent reasoning behavior. The Responses loopback fixture covers a custom provider's default model followed by an interactive model switch to a model with reasoning disabled.
 - Python import loads the active transcript and leaves soft-deleted turns in the source snapshot. The differential fixture compares that transcript with Python `SessionDB.get_messages`.
 - The V4A differential compares normalized ambiguity messages, including match counts and line excerpts.

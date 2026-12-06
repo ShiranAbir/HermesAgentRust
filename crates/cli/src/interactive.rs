@@ -192,7 +192,7 @@ impl InteractiveTools {
             let prompt = Some((&self.approvals, &self.prompt as &dyn ApprovalPrompt));
             return self.inner.approve_terminal(session, call, prompt).await;
         }
-        if self.inner.is_ungated_write(call) {
+        if self.inner.uses_native_write_policy(call) {
             return ApprovalDecision::Approved;
         }
         let Some(profile) = self.inner.profile_for_approval(call) else {
