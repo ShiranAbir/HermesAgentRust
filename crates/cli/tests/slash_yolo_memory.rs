@@ -37,6 +37,10 @@ impl Fixture {
     }
 
     fn run(&self, extra: &[&str], replies: &[Value], stdin: &str) -> Output {
+        self.run_with("terminal", extra, replies, stdin)
+    }
+
+    fn run_with(&self, toolset: &str, extra: &[&str], replies: &[Value], stdin: &str) -> Output {
         let replies = self.replies(replies);
         let mut child = Command::new(env!("CARGO_BIN_EXE_hermes"))
             .env("HOME", self.root())
@@ -46,8 +50,12 @@ impl Fixture {
             .args(extra)
             .args(["chat", "--fixture"])
             .arg(&replies)
-            .args(["--toolset", "terminal", "--workspace"])
-            .arg(self.root().join("work"))
+            .args(["--toolset", toolset])
+            .args(if toolset == "terminal" {
+                vec!["--workspace".into(), self.root().join("work")]
+            } else {
+                Vec::new()
+            })
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -221,4 +229,52 @@ fn memory_reviews_staged_records_on_disk() {
          No pending memory writes.\n"
     );
     assert!(std::fs::read_dir(&pending).unwrap().next().is_none());
+}
+
+#[test]
+fn approval_toggled_mid_session_stages_then_approve_applies() {
+    let fixture = Fixture::new("memory:\n  memory_enabled: true\n");
+    let call = |content: &str| {
+        json!({"reply":{"type":"tool_calls","calls":[{"id":"m","name":"memory","arguments":
+            {"target":"memory","action":"add","content":content}}]}})
+    };
+    let replies = [call("Likes tea"), text("ok")];
+    let output = fixture.run_with(
+        "memory",
+        &[],
+        &replies,
+        "/memory approval on\nremember tea\n/memory pending\n",
+    );
+    let shown = out(&output);
+    let memory = fixture.root().join("state/memories/MEMORY.md");
+    assert!(
+        std::fs::read_to_string(&memory)
+            .unwrap_or_default()
+            .is_empty(),
+        "{shown}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        shown.contains("Pending memory writes (1)"),
+        "{shown}\n{:?}\n{}",
+        std::fs::read_dir(fixture.root().join("state"))
+            .unwrap()
+            .collect::<Vec<_>>(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let record = std::fs::read_dir(fixture.root().join("state/pending/memory"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let id = record.file_stem().unwrap().to_str().unwrap().to_owned();
+    let output = fixture.run_with("memory", &[], &[], &format!("/memory approve {id}\n"));
+    assert!(out(&output).contains("Approved 1 memory write(s)."));
+    assert!(
+        std::fs::read_to_string(&memory)
+            .unwrap()
+            .contains("Likes tea")
+    );
+    assert!(!record.exists());
 }

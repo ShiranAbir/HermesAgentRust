@@ -183,6 +183,7 @@ pub struct MemoryStore {
     entries: [Vec<String>; 2],
     snapshot: [String; 2],
     failures: u32,
+    dry_run: bool,
 }
 
 fn dedupe(entries: Vec<String>) -> Vec<String> {
@@ -355,6 +356,14 @@ fn patch_entry(entry: &str, old: &str, new: &str) -> Result<String, (String, &'s
     Ok(patched)
 }
 
+fn parsed_name(payload: &Value) -> &'static str {
+    if payload.get("target").and_then(Value::as_str) == Some("user") {
+        Target::User.filename()
+    } else {
+        Target::Memory.filename()
+    }
+}
+
 fn cut_80(entry: &str) -> String {
     if chars(entry) > 80 {
         format!("{}...", entry.chars().take(80).collect::<String>())
@@ -373,6 +382,7 @@ impl MemoryStore {
             entries: [Vec::new(), Vec::new()],
             snapshot: [String::new(), String::new()],
             failures: 0,
+            dry_run: false,
         };
         store.reload();
         store
@@ -689,6 +699,10 @@ impl MemoryStore {
                 extra.push(pair("drift_backup", s(backup)));
             }
         }
+        if self.dry_run {
+            self.entries[target.index()] = before;
+            return self.success_response(target, Some(&message), extra);
+        }
         self.entries[target.index()] = new_entries.clone();
         if let Err(error) = self.write_file(target, &new_entries) {
             self.entries[target.index()] = before;
@@ -975,13 +989,27 @@ impl MemoryStore {
 
     /// The `memory` tool entry point: returns the JSON result string.
     pub fn call(&mut self, args: &Value) -> String {
-        self.run(args, self.config.write_approval)
+        let live = self
+            .dir
+            .parent()
+            .and_then(|profile| crate::profiles::read_config(profile).ok())
+            .filter(|source| !source.trim().is_empty())
+            .and_then(|source| MemoryConfig::parse(&source).ok())
+            .map_or(self.config.write_approval, |config| config.write_approval);
+        if live {
+            return self.stage_checked(args);
+        }
+        self.run(args)
     }
 
     /// Replay a staged payload with the approval gate bypassed (`apply_memory_pending`).
     /// `Err` carries the tool's own error text; the store files are written on success.
     pub fn apply_pending(&mut self, payload: &Value) -> Result<(), String> {
-        let reply = self.run(payload, false);
+        self.reload();
+        if let Some(error) = self.stale_pin(payload) {
+            return Err(error);
+        }
+        let reply = self.run(payload);
         let parsed: Value = serde_json::from_str(&reply).unwrap_or(Value::Null);
         if parsed.get("success").and_then(Value::as_bool) == Some(true) {
             Ok(())
@@ -1034,7 +1062,76 @@ impl MemoryStore {
         id
     }
 
-    fn run(&mut self, args: &Value, stage: bool) -> String {
+    /// Validate the write exactly as a real call would (dry run, nothing persisted), then
+    /// stage it with each patch/remove pinned to the full entry it matched.
+    fn stage_checked(&mut self, args: &Value) -> String {
+        self.dry_run = true;
+        let reply = self.run(args);
+        self.dry_run = false;
+        let parsed: Value = serde_json::from_str(&reply).unwrap_or(Value::Null);
+        if parsed.get("success").and_then(Value::as_bool) != Some(true) {
+            return reply;
+        }
+        let mut payload = args.clone();
+        let index = match payload.get("target").and_then(Value::as_str) {
+            Some("user") => Target::User.index(),
+            _ => Target::Memory.index(),
+        };
+        let entries = self.entries[index].clone();
+        let pin = |op: &mut Value| {
+            let action = op.get("action").and_then(Value::as_str).unwrap_or("");
+            if !matches!(action, "patch" | "remove") {
+                return;
+            }
+            let old = op.get("old_text").and_then(Value::as_str).unwrap_or("");
+            if let (Some(found), false) = find_unique_match(&entries, old)
+                && let Some(map) = op.as_object_mut()
+            {
+                map.insert("matched_entry".into(), Value::from(entries[found].clone()));
+            }
+        };
+        if let Some(ops) = payload.get_mut("operations").and_then(Value::as_array_mut) {
+            ops.iter_mut().for_each(pin);
+        } else {
+            pin(&mut payload);
+        }
+        let summary = match payload.get("operations").and_then(Value::as_array) {
+            Some(ops) => format!("{} operation(s) on {}", ops.len(), parsed_name(&payload)),
+            None => {
+                let text = |key: &str| payload.get(key).and_then(Value::as_str).unwrap_or("");
+                let action = text("action");
+                let detail = if action == "remove" {
+                    text("old_text")
+                } else {
+                    text("content")
+                };
+                format!("{action} {}: {}", parsed_name(&payload), cut_80(detail))
+            }
+        };
+        self.staged_doc(&payload, &summary)
+    }
+
+    /// An error when a pinned entry no longer exists, so a stale approval cannot hit
+    /// a different entry.
+    fn stale_pin(&self, payload: &Value) -> Option<String> {
+        let index = match payload.get("target").and_then(Value::as_str) {
+            Some("user") => Target::User.index(),
+            _ => Target::Memory.index(),
+        };
+        let ops: Vec<&Value> = match payload.get("operations").and_then(Value::as_array) {
+            Some(ops) => ops.iter().collect(),
+            None => vec![payload],
+        };
+        ops.into_iter()
+            .filter_map(|op| op.get("matched_entry").and_then(Value::as_str))
+            .find(|entry| !self.entries[index].iter().any(|e| e == entry))
+            .map(|_| {
+                "the entry this write targeted has changed since it was staged; reject it and retry"
+                    .to_owned()
+            })
+    }
+
+    fn run(&mut self, args: &Value) -> String {
         let string = |key: &str| args.get(key).and_then(Value::as_str).map(str::to_owned);
         let action = string("action").unwrap_or_default();
         let mut content = string("content").unwrap_or_default();
@@ -1060,10 +1157,6 @@ impl MemoryStore {
                 .any(|op| op.get("action").and_then(Value::as_str) == Some("replace"));
             if replace {
                 return tool_error(REPLACE_REMOVED);
-            }
-            if stage {
-                let summary = format!("{} operation(s) on {}", list.len(), target.filename());
-                return self.staged_doc(args, &summary);
             }
             return to_json(&self.apply_batch(target, list));
         }
@@ -1101,15 +1194,6 @@ impl MemoryStore {
             return tool_error(&format!(
                 "content (the new text for the old_text span) is required for 'patch' action. {PATCH_DROP_HINT}"
             ));
-        }
-        if stage {
-            let detail = if action == "remove" {
-                &old_text
-            } else {
-                &content
-            };
-            let summary = format!("{action} {}: {}", target.filename(), cut_80(detail));
-            return self.staged_doc(args, &summary);
         }
         let doc = match action.as_str() {
             "add" => self.add(target, &content),
@@ -1316,6 +1400,39 @@ mod tests {
         .unwrap();
         assert_eq!(record["payload"], args);
         store.apply_pending(&record["payload"]).unwrap();
+        assert!(file(dir.path(), "MEMORY.md").contains("Likes tea"));
+    }
+
+    #[test]
+    fn invalid_writes_fail_before_staging_and_removes_are_pinned() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = MemoryConfig {
+            write_approval: true,
+            ..MemoryConfig::default()
+        };
+        let mut store = MemoryStore::load(dir.path().join("memories"), config);
+        let bad = run(
+            &mut store,
+            json!({"target": "memory", "action": "remove", "old_text": "nothing"}),
+        );
+        assert_ne!(bad["success"], true);
+        assert!(!dir.path().join("pending/memory").exists());
+        let mut plain = MemoryStore::load(dir.path().join("memories"), MemoryConfig::default());
+        run(
+            &mut plain,
+            json!({"target": "memory", "action": "add", "content": "Likes tea"}),
+        );
+        store.reload();
+        let staged = run(
+            &mut store,
+            json!({"target": "memory", "action": "remove", "old_text": "tea"}),
+        );
+        let id = staged["pending_id"].as_str().unwrap();
+        let record: Value = serde_json::from_str(
+            &fs::read_to_string(dir.path().join(format!("pending/memory/{id}.json"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(record["payload"]["matched_entry"], "Likes tea");
         assert!(file(dir.path(), "MEMORY.md").contains("Likes tea"));
     }
 
