@@ -2325,8 +2325,10 @@ rebuilt prompt, which is then stored. Chat Completions, Anthropic Messages and
 Responses all send the same text, and the blocks are sent whenever a store is
 enabled, as upstream does without the tool.
 
+Ported: the threat scan NFKC-folds content (`unicode-normalization`) before matching, so full-width variants such as `ｉｇｎｏｒｅ` hit; invisible code points are still checked on the raw text.
+
 Open gaps: write-approval gating and staged writes, the background-review delete
-gate, NFKC folding in the threat scan (no normalization crate), external memory
+gate, external memory
 providers, `/memory` commands and nudges, hosted-feature denial, persisting the
 whole system prompt per session (Rust pins only the memory blocks; persona and
 guidance are rebuilt each turn, and cron runs do not pin), upstream's creation of the `memories/` directory at load (Rust creates it on first
