@@ -20,7 +20,10 @@ use hermes_runtime::compaction::CompactionPolicy;
 use hermes_runtime::{
     AdapterError, ApprovalDecision, Model, Session, SummaryRoute, ToolDispatcher, ToolPreparation,
 };
-use hermes_sqlite::{SessionNotFound, SqliteApprovalGrants, SqliteSession};
+use hermes_sqlite::{
+    SessionNotFound, SessionTargetLookup, SqliteApprovalGrants, SqliteSession,
+    lookup_session_target,
+};
 use tokio::sync::{Mutex, mpsc};
 
 use crate::model::ChatModel;
@@ -545,7 +548,7 @@ impl Repl {
         Ok(())
     }
 
-    /// Switch to an existing session by exact ID. The new lease and its prompt are prepared
+    /// Switch to an existing session by exact ID, title, or unique ID prefix. The new lease and its prompt are prepared
     /// before replacing any live REPL state, so missing, locked, or unreadable targets leave
     /// the current session usable.
     async fn resume_session(&mut self, raw_target: &str) -> Result<()> {
@@ -568,7 +571,37 @@ impl Repl {
             say(self.json, "  Usage: /resume <exact-session-id>");
             return Ok(());
         }
-        let id = match target.parse::<SessionId>() {
+        let root = self.root.clone();
+        let lookup_target = target.to_owned();
+        let lookup =
+            tokio::task::spawn_blocking(move || lookup_session_target(&root, &lookup_target))
+                .await
+                .context("lookup session target")?;
+        let resolved_target = match lookup {
+            Ok(SessionTargetLookup::Resolved(id)) => id,
+            Ok(SessionTargetLookup::AmbiguousPrefix) => {
+                say(
+                    self.json,
+                    &format!(
+                        "  Session ID prefix '{}' is ambiguous.",
+                        target.escape_debug()
+                    ),
+                );
+                return Ok(());
+            }
+            Ok(SessionTargetLookup::NotFound) => target.to_owned(),
+            Err(error) => {
+                say(
+                    self.json,
+                    &format!(
+                        "  Could not look up session '{}': {error}",
+                        target.escape_debug()
+                    ),
+                );
+                return Ok(());
+            }
+        };
+        let id = match resolved_target.parse::<SessionId>() {
             Ok(id) => id,
             Err(_) => {
                 say(
