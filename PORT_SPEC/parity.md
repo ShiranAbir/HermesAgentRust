@@ -276,6 +276,42 @@ Explicit mode selection leaves prior Chat Completions invocations working. The
 client uses the pinned model output-token table, native tool schemas, and
 ordered tool-result blocks in the following user message.
 
+### Anthropic prompt caching
+
+Messages requests carry `cache_control` breakpoints as upstream's
+`apply_anthropic_cache_control` and `build_prompt_cache_plan` place them in the
+native layout (`agent/prompt_caching.py`, `anthropic_prompt_cache_policy` in
+`agent/agent_runtime_helpers.py`). Without a tools array on a gateway, the
+system prompt becomes a single marked text block and the last three history
+messages carry the rest (four markers; without a system prompt, the last four
+messages). A user turn becomes a marked text block, a tool result carries the
+marker on its `tool_result`, and a tool-calling turn marks its text block, else
+its last `tool_use`. Consecutive tool results merge into one user message and
+keep their own markers. On the exact host `api.anthropic.com` with tools, the
+tool-cache layout applies: the last tool and the last two completed
+transactions are marked (the system prompt is not, since no static prefix
+exists), with ends of tool runs and ordinary turns selected as upstream's
+`_completed_transaction_endpoint_indexes` does. Compaction summary requests
+stay unmarked, as upstream's one-shot rule leaves them.
+
+Caching is on for `api.anthropic.com`, any Claude model behind an
+Anthropic-wire gateway, and MiniMax M2 on `api.minimax.io` / `api.minimaxi.com`;
+off for MiniMax-M3 and every other model. `prompt_caching.cache_ttl` accepts
+`auto` (default), `5m`, `1h`; false, null, `off`, `none`, `no`, `disabled`
+turn caching off, and unknown values keep `5m`. `1h` writes `{"type":
+"ephemeral", "ttl": "1h"}` and is clamped to `5m` for Qwen models. `auto`
+starts on 5m, as upstream's adaptive start tier does.
+`tests/compare_anthropic_messages.py` places upstream's plan on the same
+transcript, with and without a persona, buffered and streamed. Rust unit tests
+hand-derive the tool-cache layout, merges, TTL clamp and disabled routes.
+
+Open: the `auto` upgrade to 1h after a 5-minute idle gap and machine-paced
+source detection, `prompt_caching.route_ttl_ceilings` and provider-profile
+ceilings, provider-name based routes (provider `anthropic`/`minimax`, Bedrock),
+per-model custom-provider `prompt_caching` capabilities, the static system
+prefix and session-prompt boundary splits, scaffold splitting, and the
+keep-alive warmer.
+
 `tests/compare_anthropic_messages.py` compares two loopback requests, a
 parallel tool batch, and a multi-block text response against the pinned
 `AnthropicTransport`. The Rust fixture checks the request path and headers.

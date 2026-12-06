@@ -152,6 +152,8 @@ Track the port against Nous Research Hermes Agent at
   - [x] Capture, persist, and replay encrypted Responses reasoning items (buffered and streamed) and request `include: ["reasoning.encrypted_content"]`.
   - [x] Send the generic Responses `reasoning: {effort, summary}` field and conditional `include` from `agent.reasoning_effort` (none/false disable, per-route effort clamping), retry reasoning-only turns with upstream's nudges, and replay reasoning that follows a function call by output index.
   - [ ] Port Codex OAuth, endpoint routing quirks, issuer stamping and cross-model drop, compaction items, message-item id replay, cache controls, `agent.reasoning_overrides`, profile-declared effort vocabularies, `reasoning.context`, xAI and profile-reasoning routes, the `invalid_encrypted_content` retry ladder, and full request policy.
+  - [x] Place Anthropic Messages `cache_control` breakpoints (system and last three, or the tool-cache layout on `api.anthropic.com`), honour `prompt_caching.cache_ttl` (`auto`/`5m`/`1h`/off) and the route policy.
+  - [ ] Port the adaptive `auto` 1h upgrade, `route_ttl_ceilings`, provider-name routes, custom-provider `prompt_caching` capabilities, static system prefix splits, and the cache warmer.
   - [x] Infer supported native API modes from the selected provider URL.
   - [x] Emit normalized token usage for completed buffered provider replies.
   - [x] Emit normalized token usage for successful provider streams.

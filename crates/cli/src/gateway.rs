@@ -740,13 +740,16 @@ async fn prepare_gateway_turn(
             definitions,
             system_prompt,
         )?),
-        ApiMode::AnthropicMessages => ChatModel::Messages(Messages::with_system_prompt(
-            &base_url,
-            model_name,
-            streaming,
-            definitions,
-            system_prompt,
-        )?),
+        ApiMode::AnthropicMessages => ChatModel::Messages(
+            Messages::with_system_prompt(
+                &base_url,
+                model_name,
+                streaming,
+                definitions,
+                system_prompt,
+            )?
+            .with_prompt_caching(config.cache_ttl),
+        ),
         ApiMode::CodexResponses => ChatModel::Responses(
             Responses::with_system_prompt(
                 &base_url,
