@@ -524,6 +524,26 @@ gateway-only notice match `process_command`. Ported, with upstream strings from
   (provider shown as `unknown`), approvals, created, last activity (the REPL
   start time; no stored activity stamp), lifetime tokens and `Agent Running: No`.
   The reasoning, context-usage and yolo-bypass lines and the egress section are open.
+- `/yolo` flips an in-memory session bypass, as upstream's `_toggle_yolo` does for
+  `approval.gate._session_yolo`: it prints `YOLO mode ON/OFF` and skips the dangerous
+  command prompt and the external-tool prompt for the rest of the session, below the
+  hardline floor. A `HERMES_YOLO_MODE` truthy through the profile `.env` or process
+  environment prints the "locked ON" notice instead. Nothing writes the environment.
+  `/new` and `/resume` start with the bypass off. Gaps: the bypass is not persisted in
+  session metadata or restored on resume, the state word has no ANSI color, and the
+  `/status` yolo line is open.
+- `/memory [pending|approve|reject|approval]` follows `handle_pending_subcommand` for
+  memory: the `memory.write_approval = on|off` state plus pending list, `reject <id|all>`
+  deleting `<profile>/pending/memory/<id>.json`, `approval <on|off>` persisting
+  `memory.write_approval` in `config.yaml` (comment-preserving edit), and the usage and
+  unknown-subcommand lines. With `memory.write_approval` on (read when the store loads),
+  the memory tool stages every well-formed write to `<profile>/pending/memory/<id>.json`
+  and `approve <id|all>` replays the payload (`apply_memory_pending`) then deletes the
+  record. The gate is re-read from `config.yaml` on every call (so `/memory approval on`
+  applies mid-session); writes are dry-run validated (limits, threat scan, matching)
+  before staging, and patch/remove records pin `matched_entry`, which `approve` checks
+  is still present. Gaps: no background-review `[auto]` origin; batch pins are computed
+  against the pre-batch entries only.
 - `/version` and `/v` display the Rust package version and build target.
   Python release channel, install type, and Git metadata remain open.
 - `/title [name]` prints the active session ID and title, or sanitizes and saves
@@ -583,8 +603,7 @@ Startup and in-REPL resume both use the Rust store's current row-level history.
   friction recording, no media/non-text retry check, and no user;user alternation
   repair when addressing turns.
 Every other registry command prints a notice and is not sent to the
-model, notably the model picker, `/yolo`, `/memory` (no pending-write
-review gate), expanded `/context all`, `/save`, `/rewind`, `/branch`,
+model, notably the model picker, expanded `/context all`, `/save`, `/rewind`, `/branch`,
 and the rest. `/compress here [N]`, a focus topic and `--preview`
 are rejected. `/usage` omits the rate-limit and account blocks, the Compressions
 and Prompt cache rows and the live prompt-token figure; the compress token

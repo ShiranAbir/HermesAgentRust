@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use hermes_config::approval::{ApprovalPolicy, UnattendedMode};
@@ -343,6 +344,8 @@ pub struct Terminal {
     pub profile: PathBuf,
     verdicts: Mutex<HashMap<String, Verdict>>,
     registry: Arc<background::Registry>,
+    /// The interactive `/yolo` toggle: approves without asking, below the hardline floor.
+    session_yolo: Arc<AtomicBool>,
 }
 
 fn preview(command: &str) -> String {
@@ -383,7 +386,13 @@ impl Terminal {
             profile,
             verdicts: Mutex::default(),
             registry: Arc::default(),
+            session_yolo: Arc::default(),
         }
+    }
+
+    /// Share the interactive session's `/yolo` flag.
+    pub fn use_session_yolo(&mut self, flag: Arc<AtomicBool>) {
+        self.session_yolo = flag;
     }
 
     /// The background processes this tool starts, shared with `process_manage`.
@@ -428,7 +437,9 @@ impl Terminal {
                 "BLOCKED (hardline): {description}. This command is on the unconditional blocklist and cannot be executed via the agent — not even with --yolo, /yolo, approvals.mode=off, or cron approve mode. If you genuinely need to run it, run it yourself in a terminal outside the agent."
             ));
         }
-        if write_file::bypasses_prompt(self.profile.clone()).await {
+        if self.session_yolo.load(Ordering::Relaxed)
+            || write_file::bypasses_prompt(self.profile.clone()).await
+        {
             return Verdict::Run { note: None };
         }
         let entries = match self.grants().await {

@@ -8,6 +8,7 @@
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -154,6 +155,8 @@ fn timeout_notice(timeout: Duration) -> String {
 struct InteractiveTools {
     inner: Tools,
     approvals: SessionApprovals<'static>,
+    /// `/yolo`: the live session's approval bypass (upstream `_session_yolo`).
+    session_yolo: Arc<AtomicBool>,
     prompt: StdinPrompt,
     timeout: Duration,
 }
@@ -196,7 +199,9 @@ impl InteractiveTools {
             return ApprovalDecision::Unavailable;
         };
         // Upstream checks yolo and `approvals.mode: off` before it prompts anyone.
-        if crate::write_file::bypasses_prompt(profile).await {
+        if self.session_yolo.load(Ordering::Relaxed)
+            || crate::write_file::bypasses_prompt(profile).await
+        {
             return ApprovalDecision::Approved;
         }
         let Some(request) = self.inner.external_request(call) else {
@@ -569,6 +574,14 @@ impl Repl {
                 self.approvals(args)?;
                 Ok(Flow::Continue)
             }
+            "yolo" => {
+                self.yolo();
+                Ok(Flow::Continue)
+            }
+            "memory" => {
+                self.memory(args);
+                Ok(Flow::Continue)
+            }
             _ => {
                 eprintln!("/{} is not supported by this port yet.", def.name);
                 Ok(Flow::Continue)
@@ -598,6 +611,7 @@ impl Repl {
                 self.model.replace_system_prompt(&previous, &fresh);
             }
         }
+        self.tools.session_yolo.store(false, Ordering::Relaxed);
         self.tools.approvals =
             SessionApprovals::with_shared_grants(id, self.timeout, Arc::clone(&self.grants) as _);
         self.session = session;
@@ -754,6 +768,7 @@ impl Repl {
         self.tools.inner.scope_process_registry(&id);
 
         self.model.set_system_prompt(target_prompt);
+        self.tools.session_yolo.store(false, Ordering::Relaxed);
         self.tools.approvals = SessionApprovals::with_shared_grants(
             id.clone(),
             self.timeout,
@@ -1443,6 +1458,52 @@ impl Repl {
         Ok(())
     }
 
+    /// `_toggle_yolo`: flip the live session bypass. A process-level `HERMES_YOLO_MODE`
+    /// (resolved through the profile `.env`, never written back) is locked on.
+    fn yolo(&self) {
+        if crate::write_file::process_yolo() {
+            say(
+                self.json,
+                "  \u{26a1} YOLO is locked ON for this process (started with --yolo / HERMES_YOLO_MODE). /yolo cannot disable it \u{2014} restart without the flag to re-enable approvals.",
+            );
+            return;
+        }
+        let enabled = !self.tools.session_yolo.fetch_not(Ordering::Relaxed);
+        if enabled {
+            say(
+                self.json,
+                "  \u{26a1} YOLO mode ON \u{2014} all commands auto-approved. Use with caution.",
+            );
+        } else {
+            say(
+                self.json,
+                "  \u{26a0} YOLO mode OFF \u{2014} dangerous commands will require approval.",
+            );
+        }
+    }
+
+    /// `_handle_memory_command`: pending-write review and the `memory.write_approval` gate.
+    fn memory(&self, args: &str) {
+        let enabled = crate::profiles::read_config(&self.root)
+            .ok()
+            .and_then(|source| hermes_config::memory::MemoryConfig::parse(&source).ok())
+            .is_some_and(|config| config.write_approval);
+        let words: Vec<&str> = args.split_whitespace().collect();
+        let save = |on: bool| {
+            crate::profiles::set_config_value(
+                &self.root,
+                "memory",
+                "write_approval",
+                if on { "true" } else { "false" },
+            )
+            .map_err(|error| format!("{error:#}"))
+        };
+        say(
+            self.json,
+            &crate::memory_review::handle(&self.root, enabled, &words, &save),
+        );
+    }
+
     /// `/approvals [mode]`: show or persist `approvals.mode` (`run_approval_mode_command`).
     fn approvals(&self, args: &str) -> Result<()> {
         use hermes_config::approval::ApprovalPolicy;
@@ -1514,9 +1575,12 @@ pub async fn run(setup: Setup) -> Result<()> {
     );
     let lines = spawn_reader();
     let mut tools = tools;
+    let session_yolo = Arc::new(AtomicBool::new(false));
+    tools.use_session_yolo(Arc::clone(&session_yolo));
     tools.scope_process_registry(session.id());
     let tools = InteractiveTools {
         inner: tools,
+        session_yolo,
         approvals: SessionApprovals::with_shared_grants(
             session.id().clone(),
             timeout,

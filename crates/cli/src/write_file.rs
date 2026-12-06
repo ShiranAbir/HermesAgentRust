@@ -193,18 +193,23 @@ pub fn lint_result(resolved: &Path, pre: Option<&str>, post: Option<&str>) -> Va
     crate::lint::check_delta(&crate::lint::Toolchain::system(), resolved, pre, post).to_value()
 }
 
-/// The approval settings that approve without asking: `HERMES_YOLO_MODE` or
-/// `approvals.mode: off`, the first checks of upstream's `_run_approval_gate`.
-pub async fn bypasses_prompt(profile: PathBuf) -> bool {
-    let yolo = crate::credentials::get("HERMES_YOLO_MODE").is_some_and(|value| {
+/// `HERMES_YOLO_MODE` through the profile `.env` and process environment.
+pub fn process_yolo() -> bool {
+    crate::credentials::get("HERMES_YOLO_MODE").is_some_and(|value| {
         matches!(
             value.trim().to_lowercase().as_str(),
             "1" | "true" | "yes" | "on"
         )
-    });
-    yolo || policy(profile)
-        .await
-        .is_some_and(|policy| policy.mode == ApprovalMode::Off)
+    })
+}
+
+/// The approval settings that approve without asking: `HERMES_YOLO_MODE` or
+/// `approvals.mode: off`, the first checks of upstream's `_run_approval_gate`.
+pub async fn bypasses_prompt(profile: PathBuf) -> bool {
+    process_yolo()
+        || policy(profile)
+            .await
+            .is_some_and(|policy| policy.mode == ApprovalMode::Off)
 }
 
 async fn policy(profile: PathBuf) -> Option<ApprovalPolicy> {
