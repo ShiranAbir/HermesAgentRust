@@ -364,6 +364,10 @@ fn the_skills_index_joins_the_persisted_prompt_and_is_reused_after_skills_change
 
     // Without the toolset no index is offered.
     let (base, server) = serve(vec![answer()]);
-    assert!(chat(home.path(), &base, &[]).status.success());
+    assert!(
+        chat(home.path(), &base, &["--toolset", "todo"])
+            .status
+            .success()
+    );
     assert!(!system(&server.join().unwrap()[0]).contains("## Skills"));
 }
