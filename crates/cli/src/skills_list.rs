@@ -140,7 +140,12 @@ pub fn inspect(profile_root: &Path, identifier: &str, json: bool) -> Result<()> 
                 "disabled"
             },
             details.metadata.description.escape_debug(),
-            details.skill_md_preview.escape_debug(),
+            details
+                .skill_md_preview
+                .split('\n')
+                .map(|line| line.escape_debug().to_string())
+                .collect::<Vec<_>>()
+                .join("\n"),
         );
     }
     Ok(())
