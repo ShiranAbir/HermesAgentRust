@@ -530,9 +530,17 @@ and cap, and the error texts `session_id is required for <action>` and
 rolling output buffer, 64 tracked processes (oldest finished pruned), finished
 entries listed for 1,800 s after start. `kill` sends SIGTERM to the group, then
 SIGKILL after one second, and reports exit code -15 as upstream. The registry
-is owned by the session's tool set, and dropping it (CLI exit, end of the
-gateway request) SIGKILLs every group still alive, including members that kept
-the pipes after the shell exited. Stdin actions report upstream's no-stdin
+is owned by the CLI session's tool set (dropping it at exit SIGKILLs every
+group still alive, including members that kept the pipes after the shell
+exited). The gateway instead holds one registry for its lifetime, shared by
+every request: a request's tool set gets a view scoped to its session id, which
+is stamped as each process's `owner_task_id`. As upstream's
+`session_action_allowed`, poll/log/wait/kill/stdin on an id owned by another
+session answer the same `not_found` as a miss, `list` shows only the caller's
+processes, and a caller or process with no identity is trusted. The gateway
+kills every group on SIGINT/SIGTERM shutdown (tests: `gateway_tools.rs`
+`background_processes_outlive_requests_and_are_scoped_to_their_session`,
+`gateway_shutdown_kills_background_processes`). Stdin actions report upstream's no-stdin
 errors, since background processes run with stdin on `/dev/null` and this port
 has no PTY.
 
@@ -548,11 +556,14 @@ Gaps against the pinned upstream:
   (no notification, watch pattern or heartbeat delivery exists in this port);
   `persist_on_release` is refused because processes end with the tool set; the
   wait/poll auto-notify promotion, `acknowledge`, interrupt and steer release of a
-  wait, subagent `handoff` (returns upstream's not-a-subagent error), owner and
-  session-key scoping of ids (one registry per tool set), the crash-recovery
-  checkpoint `processes.json`, the 7-day retained-result store, systemd scopes,
-  and the `A && B &` rewrite are not ported. Persistence across restarts is out of
-  scope: a restarted process answers `not_found`. `pty=true` falls back to pipe
+  wait, subagent `handoff` (returns upstream's not-a-subagent error), the
+  `session_scoped` list flag and task-id/session-key lineage matching (ownership
+  is the gateway session id only; `/v1/runs` upstream uses a fresh session key per
+  run, here the stored session id owns), the crash-recovery checkpoint
+  `processes.json` (upstream re-attaches detached pids after a restart; this
+  port kills every group on shutdown instead, so nothing survives to recover),
+  the 7-day retained-result store, systemd scopes, and the `A && B &` rewrite
+  are not ported. A restarted gateway answers `not_found` for old ids. `pty=true` falls back to pipe
   mode with a `pty_note` (no PTY), trailing-`&` auto-backgrounding still refuses
   with upstream's guidance text, and non-local backends (docker, ssh, modal, ...)
   are absent.

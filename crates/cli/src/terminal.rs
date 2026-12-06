@@ -391,6 +391,11 @@ impl Terminal {
         Arc::clone(&self.registry)
     }
 
+    /// Start background processes in `registry` instead of this tool's own.
+    pub fn use_registry(&mut self, registry: Arc<background::Registry>) {
+        self.registry = registry;
+    }
+
     /// The guard of upstream's `check_all_command_guards`, run before the effect starts.
     /// Always records a verdict; the call itself is approved so `invoke` can return the
     /// upstream blocked envelope.

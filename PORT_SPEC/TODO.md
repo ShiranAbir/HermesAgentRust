@@ -99,6 +99,9 @@ Track the port against Nous Research Hermes Agent at
       with output caps, process-group kill on kill and on session end. Notifications,
       watch patterns, heartbeat, `persist_on_release`, handoff and restart
       persistence are recorded gaps.
+    - [x] Gateway-lifetime background process registry shared across requests, ids
+      scoped per session (foreign ids answer `not_found`), killed on SIGINT/SIGTERM
+      shutdown. The `processes.json` restart-recovery checkpoint is a recorded gap.
     - [ ] Terminal gaps: PTY and stdin for background processes, non-local
       backends, persistent shell state, the full detection tables, spill files, and
       default `hermes-api-server` exposure (see the parity ledger).

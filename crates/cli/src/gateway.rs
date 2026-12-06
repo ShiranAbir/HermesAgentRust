@@ -122,6 +122,9 @@ struct GatewayState {
     runs: Arc<runs::RunRegistry>,
     /// Per process, in memory, as upstream's `_idem_cache`.
     idempotency: Arc<IdempotencyCache<CompletedTurn>>,
+    /// Terminal background processes, alive across requests and scoped per session. Killed on
+    /// shutdown (and when the last state clone drops).
+    processes: Arc<crate::terminal::background::Registry>,
 }
 
 impl GatewayState {
@@ -152,6 +155,7 @@ impl GatewayState {
                     .map_err(|error| anyhow::anyhow!("open the run store: {error}"))?,
             ),
             idempotency: Arc::new(IdempotencyCache::new()),
+            processes: Arc::default(),
         })
     }
 }
@@ -206,10 +210,13 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     let runs = Arc::clone(&state.runs);
-    // Unfinished runs settle as `interrupted` (and persist so) before connections drain.
+    let processes = Arc::clone(&state.processes);
+    // Unfinished runs settle as `interrupted` (and persist so) before connections drain, and
+    // background processes die with the gateway.
     let shutdown = async move {
         shutdown.await;
         runs.interrupt_all().await;
+        processes.kill_all();
     };
     axum::serve(listener, router(state))
         .with_graceful_shutdown(shutdown)
@@ -306,8 +313,14 @@ async fn chat_completions(
             run_id: completion_id.clone(),
             events,
         };
-        return match prepare_gateway_turn(&state.profile_root, session_id, Some(stream), &turn)
-            .await
+        return match prepare_gateway_turn(
+            &state.profile_root,
+            &state.processes,
+            session_id,
+            Some(stream),
+            &turn,
+        )
+        .await
         {
             Ok(prepared) => {
                 state
@@ -335,9 +348,11 @@ async fn chat_completions(
     // before `_run_idempotent`. An empty header counts as absent.
     let idempotency_key = idempotency_key_header(&headers);
     let root = state.profile_root.clone();
+    let processes = Arc::clone(&state.processes);
     let owned_turn = turn.clone();
     let compute = async move {
-        let (session_id, answer, usage) = run_gateway_turn(&root, &owned_turn, session_id).await?;
+        let (session_id, answer, usage) =
+            run_gateway_turn(&root, &processes, &owned_turn, session_id).await?;
         Ok(CompletedTurn {
             session_id,
             answer,
@@ -705,6 +720,7 @@ impl ToolDispatcher for GatewayTools {
 
 async fn prepare_gateway_turn(
     profile_root: &Path,
+    processes: &crate::terminal::background::Registry,
     requested_session: RequestedSession,
     stream: Option<StreamSetup>,
     turn: &ChatTurn,
@@ -720,7 +736,7 @@ async fn prepare_gateway_turn(
         .model
         .context("model.default is required for the gateway")?;
     let served_model = model_name.clone();
-    let mut tools = gateway_tools(profile_root, &profiles::read_config(profile_root)?)?;
+    let tools = gateway_tools(profile_root, &profiles::read_config(profile_root)?)?;
     let definitions = tools.definitions()?;
     let max_model_calls = config.max_turns.unwrap_or(usize::MAX);
     let mode = ApiMode::resolve(None, config.api_mode.as_deref(), &base_url)?;
@@ -781,6 +797,7 @@ async fn prepare_gateway_turn(
     };
     // The session keeps the prompt it started with; request system text is added per turn,
     // after the stored prompt, as upstream's ephemeral prompt is.
+    let mut tools = tools.with_process_registry(processes.scoped(&session.id().to_string()));
     let stored = crate::session_prompt::resolve(
         profile_root,
         session.id(),
@@ -880,10 +897,12 @@ fn layer_system_prompt(persona: Option<String>, ephemeral: Option<&str>) -> Opti
 
 async fn run_gateway_turn(
     profile_root: &Path,
+    processes: &crate::terminal::background::Registry,
     turn: &ChatTurn,
     requested_session: RequestedSession,
 ) -> Result<(String, String, TokenUsage)> {
-    let mut prepared = prepare_gateway_turn(profile_root, requested_session, None, turn).await?;
+    let mut prepared =
+        prepare_gateway_turn(profile_root, processes, requested_session, None, turn).await?;
     let (sender, mut receiver) = mpsc::channel(16);
     let turn = run_turn(
         &mut prepared.session,
@@ -1280,6 +1299,17 @@ fn has_usable_api_key(value: &str) -> bool {
 }
 
 async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = terminate.recv() => {}
+            }
+            return;
+        }
+    }
     let _ = tokio::signal::ctrl_c().await;
 }
 
