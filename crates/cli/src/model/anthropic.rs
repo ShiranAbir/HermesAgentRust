@@ -1,7 +1,7 @@
 use std::io;
 
 use anyhow::{Context, Result, ensure};
-use hermes_config::model::{CacheTtl, CacheTtlCeilings};
+use hermes_config::model::{CacheTtl, CacheTtlCeilings, ReasoningConfig};
 use hermes_contracts::{Message, ModelReply, ToolCall};
 use hermes_runtime::compaction::FailureKind;
 use hermes_runtime::{AdapterError, SummaryRoute, TextOutput};
@@ -10,12 +10,13 @@ use reqwest::{Client, Url};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::reasoning_replay::ThinkingReplay;
+use super::reasoning_replay::{self, ThinkingReplay};
 use super::truncation::{Attempt, Recovery, Step};
 use super::{UsageMode, model_endpoint, read_response, report_normalized_usage};
 
 mod cache;
 mod streaming;
+mod thinking;
 
 pub struct Messages {
     cache: Option<cache::Plan>,
@@ -27,6 +28,7 @@ pub struct Messages {
     stream: bool,
     pub(super) system_prompt: Option<String>,
     thinking: ThinkingReplay,
+    pub(super) reasoning: Option<ReasoningConfig>,
     pub(super) summary_model: Option<String>,
     pub(super) auxiliary: Option<Box<super::Auxiliary>>,
     pub(super) api_note: Option<String>,
@@ -95,6 +97,7 @@ impl Messages {
         Ok(Self {
             cache,
             thinking,
+            reasoning: None,
             client,
             endpoint,
             model,
@@ -106,6 +109,17 @@ impl Messages {
             api_note: None,
             auxiliary: None,
         })
+    }
+
+    /// Apply the profile's `agent.reasoning_effort` (`_thinking_kwargs`).
+    #[must_use]
+    pub fn with_reasoning(mut self, reasoning: Option<ReasoningConfig>) -> Self {
+        self.reasoning = reasoning;
+        self
+    }
+
+    fn thinking_request(&self) -> thinking::Thinking {
+        thinking::Thinking::resolve(self.reasoning.as_ref(), &self.model)
     }
 
     /// Send requests with an explicit API key instead of the ambient one.
@@ -162,11 +176,13 @@ impl Messages {
     pub fn request_body(&self, history: &[Message]) -> io::Result<Value> {
         let tools_enabled = !self.tools.is_empty();
         let (messages, carriers) = messages_with_carriers(history, tools_enabled, &self.thinking)?;
+        let request = self.thinking_request();
         let mut body = json!({
             "model": self.model,
             "messages": messages,
-            "max_tokens": output_limit(&self.model),
+            "max_tokens": request.max_tokens(output_limit(&self.model)),
         });
+        request.decorate(&mut body);
         if let Some(prompt) = &self.system_prompt {
             body["system"] = json!(prompt);
         }
@@ -279,14 +295,18 @@ impl Messages {
     ) -> Result<Attempt, AdapterError> {
         let tools_enabled = !self.tools.is_empty();
         let mut body = self.request_body(history)?;
+        let thinking = self.thinking_request();
         if let Some(cap) = max_tokens {
-            body["max_tokens"] = json!(cap);
+            body["max_tokens"] = json!(thinking.max_tokens(cap));
         }
         let mut request = self
             .client
             .post(self.endpoint.clone())
             .header("anthropic-version", "2023-06-01")
             .json(&body);
+        if thinking.is_on() {
+            request = request.header("anthropic-beta", INTERLEAVED_THINKING_BETA);
+        }
         if let Some(key) = &self.key {
             request = request.header("x-api-key", key);
         }
@@ -308,6 +328,10 @@ impl Messages {
         Ok(result)
     }
 }
+
+/// The `_COMMON_BETAS` entry thinking needs for interleaving with tool use on manual-budget
+/// models; a no-op on adaptive ones. The other upstream betas are not sent.
+const INTERLEAVED_THINKING_BETA: &str = "interleaved-thinking-2025-05-14";
 
 /// A request that declares no tools sends its tool history as assistant text, since Messages
 /// rejects `tool_use`/`tool_result` blocks without tool definitions (`tool_history_for_request`).
@@ -374,6 +398,22 @@ fn messages_with_carriers(
                 let mut blocks = thinking.blocks(reasoning, false);
                 blocks.push(text_block(nonblank(content, "(empty message)")));
                 carrier_block = blocks.len() - 1;
+                ("assistant", Value::Array(blocks))
+            }
+            Message::AssistantToolCalls {
+                calls, reasoning, ..
+            } if tools_enabled && thinking.ordered_blocks(reasoning, calls).is_some() => {
+                // Signed thinking interleaved with tool use replays from the stored block
+                // order; the breakpoint rides the last cacheable block.
+                let blocks = thinking
+                    .ordered_blocks(reasoning, calls)
+                    .unwrap_or_default();
+                carrier_block = blocks
+                    .iter()
+                    .rposition(|block| {
+                        block["type"] != "thinking" && block["type"] != "redacted_thinking"
+                    })
+                    .unwrap_or(blocks.len() - 1);
                 ("assistant", Value::Array(blocks))
             }
             Message::AssistantToolCalls {
@@ -496,8 +536,35 @@ enum Block {
         name: String,
         input: Value,
     },
+    Thinking {
+        #[serde(default)]
+        thinking: String,
+        #[serde(default)]
+        signature: Option<String>,
+    },
+    RedactedThinking {
+        #[serde(default)]
+        data: String,
+    },
     #[serde(other)]
     Unsupported,
+}
+
+/// The sanitised replay form of a thinking block (`_sanitize_replay_block`); a redacted block
+/// without data has none.
+fn thinking_block(block: &Block) -> Option<Value> {
+    match block {
+        Block::Thinking {
+            thinking,
+            signature,
+        } => reasoning_replay::sanitize_replay_block(
+            &json!({"type": "thinking", "thinking": thinking, "signature": signature}),
+        ),
+        Block::RedactedThinking { data } => reasoning_replay::sanitize_replay_block(
+            &json!({"type": "redacted_thinking", "data": data}),
+        ),
+        _ => None,
+    }
 }
 
 impl Reply {
@@ -507,13 +574,23 @@ impl Reply {
         }
         let mut chunks = Vec::new();
         let mut calls = Vec::new();
+        // The turn's blocks in wire order, for the thinking carrier.
+        let mut ordered: Vec<Value> = Vec::new();
         for block in self.content {
             match block {
-                Block::Text { text } if calls.is_empty() => chunks.push(text),
+                Block::Thinking { .. } | Block::RedactedThinking { .. } => {
+                    ordered.extend(thinking_block(&block));
+                }
+                Block::Text { text } if calls.is_empty() => {
+                    ordered.push(json!({"type": "text", "text": text}));
+                    chunks.push(text);
+                }
                 Block::Text { text } if text.trim().is_empty() => {}
                 Block::ToolUse { id, name, input }
                     if !id.trim().is_empty() && !name.trim().is_empty() && input.is_object() =>
                 {
+                    ordered
+                        .push(json!({"type": "tool_use", "id": id, "name": name, "input": input}));
                     calls.push(ToolCall {
                         id,
                         name,
@@ -528,6 +605,7 @@ impl Reply {
             }
         }
         let text = chunks.join("\n");
+        let reasoning = reasoning_replay::live_reasoning(&ordered);
         match self.stop_reason.as_str() {
             reason if is_truncation(reason) => Ok(Attempt::Truncated {
                 text,
@@ -540,14 +618,14 @@ impl Reply {
             "tool_use" if tools_enabled && !calls.is_empty() => {
                 let content = (!chunks.is_empty()).then_some(text);
                 Ok(Attempt::Reply(ModelReply::ToolCalls {
-                    reasoning: Vec::new(),
+                    reasoning,
                     calls,
                     content,
                 }))
             }
             "end_turn" | "stop_sequence" if calls.is_empty() && !chunks.is_empty() => {
                 Ok(Attempt::Reply(ModelReply::Text {
-                    reasoning: Vec::new(),
+                    reasoning,
                     chunks: vec![text],
                 }))
             }

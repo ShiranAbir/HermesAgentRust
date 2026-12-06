@@ -6,7 +6,8 @@ use hermes_runtime::{AdapterError, TextOutput};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use super::{Block, is_truncation, refusal_summary};
+use super::{Block, is_truncation, refusal_summary, thinking_block};
+use crate::model::reasoning_replay;
 use crate::model::repetition::RunawayStreamWatch;
 use crate::model::truncation::Attempt;
 use crate::model::{UsageMode, report_normalized_usage, response_events};
@@ -58,13 +59,19 @@ enum Delta {
     Text { text: String },
     #[serde(rename = "input_json_delta")]
     InputJson { partial_json: String },
+    #[serde(rename = "thinking_delta")]
+    Thinking { thinking: String },
+    #[serde(rename = "signature_delta")]
+    Signature { signature: String },
     #[serde(other)]
     Unsupported,
 }
 
 enum Pending {
-    Text,
+    Text { block: String },
     Tool { call: ToolCall, json: String },
+    Thinking { thinking: String, signature: String },
+    Redacted { data: String },
 }
 
 pub async fn complete(
@@ -84,6 +91,9 @@ pub async fn complete(
     let mut calls = Vec::new();
     let mut text_blocks = 0;
     let mut watch = RunawayStreamWatch::new();
+    let mut thinking_watch = RunawayStreamWatch::new();
+    // The turn's blocks in wire order, for the thinking carrier.
+    let mut ordered: Vec<Value> = Vec::new();
     while let Some(event) = events.next().await {
         let event = event?;
         if event.event == "error" {
@@ -108,9 +118,22 @@ pub async fn complete(
                         }
                         text_blocks += 1;
                         text.push_str(&first);
+                        let runaway = watch.feed(&first);
+                        let block = first.clone();
                         output.push(first).await?;
-                        Pending::Text
+                        if runaway {
+                            return Ok(Attempt::Runaway);
+                        }
+                        Pending::Text { block }
                     }
+                    Block::Thinking {
+                        thinking,
+                        signature,
+                    } => Pending::Thinking {
+                        thinking,
+                        signature: signature.unwrap_or_default(),
+                    },
+                    Block::RedactedThinking { data } => Pending::Redacted { data },
                     Block::ToolUse { id, name, input }
                         if tools_enabled
                             && !id.trim().is_empty()
@@ -136,7 +159,21 @@ pub async fn complete(
             }
             Event::ContentBlockDelta { index, delta } if index == next => {
                 match (pending.as_mut(), delta) {
-                    (Some(Pending::Text), Delta::Text { text: delta }) => {
+                    (
+                        Some(Pending::Thinking { thinking, .. }),
+                        Delta::Thinking { thinking: delta },
+                    ) => {
+                        thinking.push_str(&delta);
+                        if thinking_watch.feed(&delta) {
+                            return Ok(Attempt::Runaway);
+                        }
+                    }
+                    (
+                        Some(Pending::Thinking { signature, .. }),
+                        Delta::Signature { signature: delta },
+                    ) => signature.push_str(&delta),
+                    (Some(Pending::Text { block }), Delta::Text { text: delta }) => {
+                        block.push_str(&delta);
                         text.push_str(&delta);
                         let runaway = watch.feed(&delta);
                         output.push(delta).await?;
@@ -151,7 +188,25 @@ pub async fn complete(
                 }
             }
             Event::ContentBlockStop { index } if index == next && pending.is_some() => {
-                if let Some(Pending::Tool { mut call, json }) = pending.take() {
+                let mut tool = None;
+                match pending.take() {
+                    Some(Pending::Text { block }) => {
+                        ordered.push(serde_json::json!({"type": "text", "text": block}));
+                    }
+                    Some(Pending::Thinking {
+                        thinking,
+                        signature,
+                    }) => ordered.extend(thinking_block(&Block::Thinking {
+                        thinking,
+                        signature: Some(signature),
+                    })),
+                    Some(Pending::Redacted { data }) => {
+                        ordered.extend(thinking_block(&Block::RedactedThinking { data }));
+                    }
+                    Some(Pending::Tool { call, json }) => tool = Some((call, json)),
+                    None => {}
+                }
+                if let Some((mut call, json)) = tool {
                     if !json.is_empty() {
                         if call
                             .arguments
@@ -169,6 +224,10 @@ pub async fn complete(
                         }
                     }
                     if !broken_call {
+                        ordered.push(serde_json::json!({
+                            "type": "tool_use", "id": call.id, "name": call.name,
+                            "input": call.arguments,
+                        }));
                         calls.push(call);
                     }
                 }
@@ -184,6 +243,7 @@ pub async fn complete(
             }
             Event::MessageStop if started && pending.is_none() => {
                 let usage = (!usage.is_empty()).then_some(Value::Object(usage));
+                let reasoning = reasoning_replay::live_reasoning(&ordered);
                 let attempt = match finish.as_deref() {
                     Some(reason) if is_truncation(reason) => Attempt::Truncated {
                         text,
@@ -195,14 +255,14 @@ pub async fn complete(
                     Some("refusal") => Attempt::Refused(refusal_summary(&text, details.as_ref())),
                     Some("tool_use") if !calls.is_empty() => {
                         Attempt::Reply(ModelReply::ToolCalls {
-                            reasoning: Vec::new(),
+                            reasoning,
                             calls,
                             content: None,
                         })
                     }
                     Some("end_turn" | "stop_sequence") if calls.is_empty() && text_blocks > 0 => {
                         Attempt::Reply(ModelReply::Text {
-                            reasoning: Vec::new(),
+                            reasoning,
                             chunks: Vec::new(),
                         })
                     }

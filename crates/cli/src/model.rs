@@ -706,7 +706,10 @@ impl ChatModel {
                 model.reasoning_route = reasoning_replay::ChatRoute::resolve(&model.endpoint, name);
                 &mut model.model
             }
-            Self::Messages(model) => &mut model.model,
+            Self::Messages(model) => {
+                model.reasoning = config.reasoning_for_model(name);
+                &mut model.model
+            }
             Self::Responses(model) => {
                 model.reasoning = config.reasoning_for_model(name);
                 &mut model.model
