@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::ApiMode;
 use crate::model::{ChatModel, Completions, Messages, Responses};
 use crate::profiles;
-use crate::tools::{Tools, Toolset};
+use crate::tools::{Tools, Toolset, join_prompt};
 use crate::workspace::Workspace;
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
@@ -587,6 +587,9 @@ fn gateway_tools(profile_root: &Path, source: &str) -> Result<Tools> {
     if enabled("todo") {
         toolsets.push(Toolset::Todo);
     }
+    if enabled("memory") {
+        toolsets.push(Toolset::Memory);
+    }
     // File tools resolve against the gateway's working directory, as upstream's do. A
     // directory that overlaps the profile state cannot be a workspace, so only the
     // other toolsets stay available.
@@ -653,6 +656,9 @@ impl ToolDispatcher for GatewayTools {
         let Some(stream) = &self.approval else {
             return self.inner.approve_external(session, call).await;
         };
+        if self.inner.is_ungated_write(call) {
+            return ApprovalDecision::Approved;
+        }
         let Some(profile) = self.inner.profile_for_approval(call) else {
             return ApprovalDecision::Unavailable;
         };
@@ -700,19 +706,9 @@ async fn prepare_gateway_turn(
         .model
         .context("model.default is required for the gateway")?;
     let served_model = model_name.clone();
-    let system_prompt = layer_system_prompt(
-        profiles::read_soul(profile_root)?,
-        turn.system_prompt.as_deref(),
-    );
-    let tools = gateway_tools(profile_root, &profiles::read_config(profile_root)?)?;
+    let mut tools = gateway_tools(profile_root, &profiles::read_config(profile_root)?)?;
     let definitions = tools.definitions()?;
     let max_model_calls = config.max_turns.unwrap_or(usize::MAX);
-    let mut tools = GatewayTools {
-        inner: tools,
-        calls: CallLog::default(),
-        results: ResultLog::default(),
-        approval: None,
-    };
     let mode = ApiMode::resolve(None, config.api_mode.as_deref(), &base_url)?;
     let (session, is_resume, stored_rows) = match requested_session {
         RequestedSession::Explicit(id) => {
@@ -768,6 +764,31 @@ async fn prepare_gateway_turn(
                 }
             }
         }
+    };
+    // The session keeps the memory snapshot it started with; a new session reads fresh files.
+    if let Some(fresh) = tools.fresh_memory_snapshot() {
+        let pinned = hermes_sqlite::pin_memory_snapshot(
+            profile_root.to_path_buf(),
+            session.id().clone(),
+            fresh,
+        )
+        .await
+        .map_err(anyhow::Error::from_boxed)
+        .context("pin session memory snapshot")?;
+        tools.pin_memory_snapshot(pinned);
+    }
+    let system_prompt = join_prompt(
+        layer_system_prompt(
+            join_prompt(profiles::read_soul(profile_root)?, tools.memory_guidance()),
+            turn.system_prompt.as_deref(),
+        ),
+        tools.memory_blocks(),
+    );
+    let mut tools = GatewayTools {
+        inner: tools,
+        calls: CallLog::default(),
+        results: ResultLog::default(),
+        approval: None,
     };
     let model = match mode {
         ApiMode::ChatCompletions => ChatModel::Completions(Completions::with_system_prompt(
