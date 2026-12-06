@@ -540,8 +540,12 @@ impl Repl {
                     let name = self.model.name().unwrap_or("(scripted fixture)");
                     say(self.json, &format!("  Current model: {name}"));
                 } else {
-                    eprintln!("/model with arguments is not supported by this port yet.");
+                    self.switch_model(args);
                 }
+                Ok(Flow::Continue)
+            }
+            "status" => {
+                self.status().await?;
                 Ok(Flow::Continue)
             }
             "approvals" => {
@@ -1323,31 +1327,154 @@ impl Repl {
         Ok(())
     }
 
-    /// `/approvals`: the effective mode. Persisting a new mode is not ported.
+    /// `/model <name>`: switch the model for this session only (`_handle_model_switch`
+    /// without `--global`). The provider, `--once`, reset and the picker are not ported.
+    fn switch_model(&mut self, args: &str) {
+        let mut target = None;
+        for token in args.split_whitespace() {
+            match token {
+                "--session" => {}
+                flag if flag.starts_with("--") => {
+                    say(
+                        self.json,
+                        &format!("  \u{2717} /model {flag} is not supported by this port yet."),
+                    );
+                    return;
+                }
+                name if target.is_none() => target = Some(name),
+                _ => {
+                    say(self.json, "  \u{2717} Usage: /model <name> [--session]");
+                    return;
+                }
+            }
+        }
+        let Some(target) = target.filter(|name| *name != "reset") else {
+            say(
+                self.json,
+                "  \u{2717} /model reset is not supported by this port yet.",
+            );
+            return;
+        };
+        if !self.model.set_name(target) {
+            say(
+                self.json,
+                "  \u{2717} The scripted fixture model cannot be switched.",
+            );
+            return;
+        }
+        say(self.json, &format!("  \u{2713} Model switched: {target}"));
+        say(
+            self.json,
+            "    (session only \u{2014} add --global to persist)",
+        );
+    }
+
+    /// `_show_session_status`: the gateway-style session report.
+    async fn status(&self) -> Result<()> {
+        let id = self.session.id().to_string();
+        let title = self
+            .session
+            .title()
+            .await
+            .map_err(anyhow::Error::from_boxed)?
+            .or_else(|| self.pending_title.clone())
+            .unwrap_or_default();
+        let tokens = if self.agent_started {
+            let totals = self
+                .session
+                .usage_totals()
+                .await
+                .map_err(anyhow::Error::from_boxed)?;
+            totals.input_tokens
+                + totals.cache_read_tokens
+                + totals.cache_write_tokens
+                + totals.output_tokens
+        } else {
+            0
+        };
+        let created = chrono::Local::now() - chrono::Duration::from_std(self.started.elapsed())?;
+        let stamp = created.format("%Y-%m-%d %H:%M");
+        let path = self.root.display().to_string();
+        let path = match std::env::var("HOME") {
+            Ok(home) if !home.is_empty() && path.starts_with(&home) => {
+                format!("~{}", &path[home.len()..])
+            }
+            _ => path,
+        };
+        let model = self.model.name().filter(|name| !name.is_empty());
+        let policy = hermes_config::approval::ApprovalPolicy::parse(
+            &crate::profiles::read_config(&self.root)?,
+        )?;
+        let mut lines = vec![
+            "Hermes CLI Status".to_owned(),
+            String::new(),
+            format!("Session ID: {id}"),
+            format!("Path: {path}"),
+        ];
+        if !title.is_empty() {
+            lines.push(format!("Title: {title}"));
+        }
+        lines.push(format!("Model: {} (unknown)", model.unwrap_or("(unknown)")));
+        lines.push(format!("Approvals: {}", approval_mode_name(policy.mode)));
+        lines.push(format!("Created: {stamp}"));
+        lines.push(format!("Last Activity: {stamp}"));
+        lines.push(format!("Tokens: {}", crate::slash::thousands(tokens)));
+        lines.push("Agent Running: No".to_owned());
+        for line in lines {
+            say(self.json, &line);
+        }
+        Ok(())
+    }
+
+    /// `/approvals [mode]`: show or persist `approvals.mode` (`run_approval_mode_command`).
     fn approvals(&self, args: &str) -> Result<()> {
-        use hermes_config::approval::{ApprovalMode, ApprovalPolicy};
+        use hermes_config::approval::ApprovalPolicy;
         let requested = args.trim().to_lowercase();
         if !requested.is_empty() {
-            if matches!(requested.as_str(), "manual" | "smart" | "off") {
-                eprintln!(
-                    "Setting the approval mode is not supported by this port yet; use `hermes config set approvals.mode`."
-                );
-            } else {
+            if !matches!(requested.as_str(), "manual" | "smart" | "off") {
                 say(self.json, "  Usage: /approvals [manual|smart|off]");
+                return Ok(());
             }
+            if let Err(error) = crate::profiles::set_approval_mode(&self.root, &requested) {
+                say(
+                    self.json,
+                    &format!("  Failed to save approval mode: {error:#}"),
+                );
+                return Ok(());
+            }
+            let policy = ApprovalPolicy::parse(&crate::profiles::read_config(&self.root)?)?;
+            let effective = approval_mode_name(policy.mode);
+            if effective != requested {
+                say(
+                    self.json,
+                    &format!(
+                        "  Approval mode remains {effective}; the requested value did not become effective."
+                    ),
+                );
+                return Ok(());
+            }
+            say(
+                self.json,
+                &format!("  Approval mode: {effective} (persistent profile setting)."),
+            );
             return Ok(());
         }
         let policy = ApprovalPolicy::parse(&crate::profiles::read_config(&self.root)?)?;
-        let mode = match policy.mode {
-            ApprovalMode::Manual => "manual",
-            ApprovalMode::Smart => "smart",
-            ApprovalMode::Off => "off",
-        };
+        let mode = approval_mode_name(policy.mode);
         say(
             self.json,
             &format!("  Approval mode: {mode} (persistent profile setting)."),
         );
         Ok(())
+    }
+}
+
+fn approval_mode_name(mode: hermes_config::approval::ApprovalMode) -> &'static str {
+    use hermes_config::approval::ApprovalMode;
+    match mode {
+        ApprovalMode::Manual => "manual",
+        ApprovalMode::Smart => "smart",
+        ApprovalMode::Off => "off",
     }
 }
 

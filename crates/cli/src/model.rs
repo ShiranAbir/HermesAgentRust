@@ -622,6 +622,19 @@ fn swap_stored_prompt(current: &mut Option<String>, previous: &str, rebuilt: &st
 }
 
 impl ChatModel {
+    /// Switch the model name for the rest of the session. A scripted fixture has no
+    /// model to switch and reports `false`.
+    pub fn set_name(&mut self, name: &str) -> bool {
+        let slot = match self {
+            Self::Fixture(_) => return false,
+            Self::Completions(model) => &mut model.model,
+            Self::Messages(model) => &mut model.model,
+            Self::Responses(model) => &mut model.model,
+        };
+        name.clone_into(slot);
+        true
+    }
+
     /// Replace the session-pinned prompt when the interactive REPL switches sessions.
     pub fn set_system_prompt(&mut self, prompt: Option<String>) {
         let slot = match self {

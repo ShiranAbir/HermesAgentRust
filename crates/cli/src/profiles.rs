@@ -110,6 +110,104 @@ pub fn read_config(root: &Path) -> Result<String> {
     fs::read_to_string(&path).context("read profile config")
 }
 
+/// Persist `approvals.mode` in the profile's `config.yaml` (`set_config_value`).
+///
+/// Edits the text in place so comments survive; a shape it cannot edit safely
+/// (`approvals: {}`, a non-mapping value) fails closed without writing.
+pub fn set_approval_mode(root: &Path, mode: &str) -> Result<()> {
+    let text = read_config(root)?;
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let header = lines.iter().position(|line| {
+        line.strip_prefix("approvals:")
+            .is_some_and(|rest| rest.trim().is_empty() || rest.trim_start().starts_with('#'))
+    });
+    let flow = lines.iter().position(|line| {
+        line.strip_prefix("approvals:").is_some_and(|rest| {
+            let rest = rest.trim();
+            rest.starts_with('{') && rest.ends_with('}') && !rest.contains('#')
+        })
+    });
+    if let Some(index) = flow {
+        let inner = lines[index]["approvals:".len()..].trim();
+        let inner = &inner[1..inner.len() - 1];
+        ensure!(
+            !inner.contains(['{', '[', '"', '\'']),
+            "approvals is not a plain mapping in config.yaml"
+        );
+        let mut entries: Vec<String> = inner
+            .split(',')
+            .map(|entry| entry.trim().to_owned())
+            .filter(|entry| !entry.is_empty())
+            .collect();
+        match entries.iter().position(|entry| entry.starts_with("mode:")) {
+            Some(at) => entries[at] = format!("mode: {mode}"),
+            None => entries.push(format!("mode: {mode}")),
+        }
+        lines[index] = format!("approvals: {{{}}}", entries.join(", "));
+    } else {
+        edit_block(&mut lines, header, mode)?;
+    }
+    write_config(root, &lines)
+}
+
+fn edit_block(lines: &mut Vec<String>, header: Option<usize>, mode: &str) -> Result<()> {
+    let top_level_key = |line: &str| {
+        let trimmed = line.trim_start();
+        !trimmed.is_empty() && !trimmed.starts_with('#') && line.len() == trimmed.len()
+    };
+    match header {
+        None => {
+            ensure!(
+                !lines.iter().any(|line| line.starts_with("approvals:")),
+                "approvals is not a plain mapping in config.yaml"
+            );
+            lines.push("approvals:".to_owned());
+            lines.push(format!("  mode: {mode}"));
+        }
+        Some(start) => {
+            let end = lines[start + 1..]
+                .iter()
+                .position(|line| top_level_key(line))
+                .map_or(lines.len(), |offset| start + 1 + offset);
+            let child = lines[start + 1..end]
+                .iter()
+                .find(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'));
+            let indent = child.map_or_else(
+                || "  ".to_owned(),
+                |line| line[..line.len() - line.trim_start().len()].to_owned(),
+            );
+            let existing = (start + 1..end).find(|&index| {
+                lines[index].len() - lines[index].trim_start().len() == indent.len()
+                    && lines[index].trim_start().starts_with("mode:")
+            });
+            match existing {
+                Some(index) => lines[index] = format!("{indent}mode: {mode}"),
+                None => lines.insert(start + 1, format!("{indent}mode: {mode}")),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_config(root: &Path, lines: &[String]) -> Result<()> {
+    let mut updated = lines.join("\n");
+    updated.push('\n');
+    let path = root.join(CONFIG_MARKER);
+    if let Ok(metadata) = fs::symlink_metadata(&path) {
+        ensure!(
+            metadata.file_type().is_file(),
+            "profile config must be a regular file"
+        );
+    }
+    let mut staged = tempfile::NamedTempFile::new_in(root).context("stage profile config")?;
+    io::Write::write_all(&mut staged, updated.as_bytes()).context("write profile config")?;
+    staged
+        .persist(&path)
+        .map_err(|error| error.error)
+        .context("replace profile config")?;
+    Ok(())
+}
+
 pub struct Profiles {
     root: PathBuf,
     pinned: Option<String>,

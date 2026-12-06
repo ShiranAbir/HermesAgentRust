@@ -808,8 +808,8 @@ fn model_and_approvals_show_the_current_settings() {
         "{out}"
     );
     assert!(
-        stderr(&output).contains("Setting the approval mode is not supported"),
-        "setting a mode is a documented gap"
+        out.contains("  Approval mode: smart (persistent profile setting)."),
+        "{out}"
     );
 }
 
