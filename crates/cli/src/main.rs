@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod compaction;
+mod credentials;
 mod cron_list;
 mod cron_run;
 mod cron_tick;

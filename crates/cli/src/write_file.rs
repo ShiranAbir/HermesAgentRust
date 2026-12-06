@@ -178,7 +178,7 @@ pub fn validate_syntax(path: &Path, content: &str) -> io::Result<()> {
 /// The approval settings that approve without asking: `HERMES_YOLO_MODE` or
 /// `approvals.mode: off`, the first checks of upstream's `_run_approval_gate`.
 pub async fn bypasses_prompt(profile: PathBuf) -> bool {
-    let yolo = std::env::var("HERMES_YOLO_MODE").is_ok_and(|value| {
+    let yolo = crate::credentials::get("HERMES_YOLO_MODE").is_some_and(|value| {
         matches!(
             value.trim().to_lowercase().as_str(),
             "1" | "true" | "yes" | "on"
