@@ -71,6 +71,10 @@ pub struct SessionMetadata {
     pub model_config_json: Option<String>,
     /// The assembled system prompt Python persisted for the session.
     pub system_prompt: Option<String>,
+    /// Native Python session archive state, retained as imported profile metadata.
+    pub archived: bool,
+    /// Native Python session pin state, retained as imported profile metadata.
+    pub pinned: bool,
 }
 
 /// Metadata-only row returned by the profile-local session inventory.
@@ -376,7 +380,7 @@ type ImportedSession = (
 );
 
 /// Columns added to `session_metadata` after the lineage slice: (name, SQL type).
-const EXTRA_METADATA_COLUMNS: [(&str, &str); 33] = [
+const EXTRA_METADATA_COLUMNS: [(&str, &str); 35] = [
     ("source", "TEXT"),
     ("title", "TEXT"),
     ("model", "TEXT"),
@@ -410,6 +414,8 @@ const EXTRA_METADATA_COLUMNS: [(&str, &str); 33] = [
     ("memory_snapshot", "TEXT"),
     ("system_prompt", "TEXT"),
     ("model_config", "TEXT"),
+    ("archived", "INTEGER NOT NULL DEFAULT 0"),
+    ("pinned", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
 /// Read the pinned Python Hermes SQLite session format without opening it for writes.
@@ -590,10 +596,11 @@ enum SessionColumn {
     Real,
     Count,
     JsonObject,
+    Flag,
 }
 
 /// Python `sessions` columns read for import, in selection order.
-const PYTHON_SESSION_COLUMNS: [(&str, SessionColumn); 33] = [
+const PYTHON_SESSION_COLUMNS: [(&str, SessionColumn); 35] = [
     ("source", SessionColumn::Text),
     ("parent_session_id", SessionColumn::Text),
     ("started_at", SessionColumn::Real),
@@ -627,6 +634,8 @@ const PYTHON_SESSION_COLUMNS: [(&str, SessionColumn); 33] = [
     ("origin_json", SessionColumn::Text),
     ("system_prompt", SessionColumn::Text),
     ("model_config", SessionColumn::JsonObject),
+    ("archived", SessionColumn::Flag),
+    ("pinned", SessionColumn::Flag),
 ];
 
 fn python_session_metadata(
@@ -643,6 +652,7 @@ fn python_session_metadata(
     let mut text = std::collections::HashMap::new();
     let mut real = std::collections::HashMap::new();
     let mut count = std::collections::HashMap::new();
+    let mut flags = std::collections::HashMap::new();
     for ((name, kind), value) in PYTHON_SESSION_COLUMNS.iter().zip(raw) {
         match (kind, value) {
             (_, Value::Null) => {}
@@ -670,6 +680,10 @@ fn python_session_metadata(
                 count.insert(*name, value);
             }
             (SessionColumn::Count, _) => return Err(bad(name, "a non-negative integer")),
+            (SessionColumn::Flag, Value::Integer(value)) if value == 0 || value == 1 => {
+                flags.insert(*name, value != 0);
+            }
+            (SessionColumn::Flag, _) => return Err(bad(name, "0 or 1")),
         }
     }
     if let Some(origin) = text.get("origin_json")
@@ -718,6 +732,8 @@ fn python_session_metadata(
         origin_json: text.remove("origin_json"),
         system_prompt: text.remove("system_prompt"),
         model_config_json: text.remove("model_config"),
+        archived: flags.get("archived").copied().unwrap_or(false),
+        pinned: flags.get("pinned").copied().unwrap_or(false),
     })
 }
 
@@ -1061,9 +1077,9 @@ fn import_python_sessions_impl(
              cost_status, cost_source, pricing_version, billing_provider, billing_base_url, \
              billing_mode, api_call_count, cwd, git_branch, git_repo_root, user_id, session_key, \
              chat_id, chat_type, thread_id, display_name, origin_json, message_count, \
-             tool_call_count, system_prompt, model_config) \
+             tool_call_count, system_prompt, model_config, archived, pinned) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-             ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36)",
+             ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38)",
         )?;
         for (id, metadata, messages, _) in &sessions {
             let tool_calls: usize = messages
@@ -1110,6 +1126,8 @@ fn import_python_sessions_impl(
                 tool_calls as i64,
                 metadata.system_prompt.as_deref(),
                 metadata.model_config_json.as_deref(),
+                metadata.archived,
+                metadata.pinned,
             ])?;
         }
     }
