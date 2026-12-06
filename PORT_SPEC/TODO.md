@@ -196,6 +196,7 @@ Track the port against Nous Research Hermes Agent at
   - [x] Recognize three-letter month and weekday names in supported cron expressions.
   - [x] Verify the stored occurrence of a supported numeric cron job before an explicit prompt-only run.
   - [x] Add persistent, explicitly released per-job claim groundwork; scheduler integration and Python recovery parity remain open.
+  - [x] Add an explicit, opt-in `hermes cron tick` single pass: stale-claim recovery, grace and missed-run handling, durable claims, prompt-only execution, `jobs.json` outcome and advancement. No loop, daemon, delivery, or skills/scripts/toolsets; the Python ledger, quota/unreachable ladders and `cron.catch_up_missed` config remain open.
   - [x] Serve native gateway health routes and authenticated model listing.
   - [x] Serve authenticated, buffered chat completions for a plain-text user turn.
   - [x] Continue stored conversations through the authenticated session ID header.

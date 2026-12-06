@@ -3,6 +3,7 @@
 mod compaction;
 mod cron_list;
 mod cron_run;
+mod cron_tick;
 mod directory;
 mod fixture;
 mod gateway;
@@ -176,6 +177,25 @@ enum CronAction {
         /// Confirm the Python scheduler is stopped for this profile.
         #[arg(long, required = true)]
         confirm_python_scheduler_stopped: bool,
+    },
+    /// Run one scheduler pass: recover stale claims, run due prompt-only jobs, record outcomes.
+    /// Never started implicitly and never loops; there is no outbound delivery.
+    Tick {
+        /// Explicit opt-in: scheduling stays disabled until cutover.
+        #[arg(long, required = true)]
+        enable_scheduler_tick: bool,
+        /// Confirm the Python scheduler is stopped for this profile.
+        #[arg(long, required = true)]
+        confirm_python_scheduler_stopped: bool,
+        /// Use a scripted model fixture instead of the configured provider.
+        #[arg(long)]
+        fixture: Option<PathBuf>,
+        /// Override the clock with an RFC 3339 instant (testing).
+        #[arg(long)]
+        now: Option<String>,
+        /// Seconds after which an unfinished claim is considered stale.
+        #[arg(long, default_value_t = cron_tick::DEFAULT_CLAIM_TTL_SECONDS)]
+        claim_ttl_seconds: i64,
     },
     /// Inspect the Rust outcome for the current job occurrence.
     Status {
@@ -663,6 +683,24 @@ async fn main() -> Result<()> {
             } => {
                 let root = profiles.select(cli.profile.as_deref())?;
                 cron_run::run(root, &job, fixture).await?;
+            }
+            CronAction::Tick {
+                enable_scheduler_tick: _,
+                confirm_python_scheduler_stopped: _,
+                fixture,
+                now,
+                claim_ttl_seconds,
+            } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                let now = match now {
+                    Some(value) => chrono::DateTime::parse_from_rfc3339(&value)
+                        .context("--now must be RFC 3339 with an offset")?
+                        .with_timezone(&chrono::Utc),
+                    None => chrono::Utc::now(),
+                };
+                for line in cron_tick::tick(root, now, fixture, claim_ttl_seconds).await? {
+                    println!("{line}");
+                }
             }
             CronAction::Status { job, occurrence } => {
                 let root = profiles.select(cli.profile.as_deref())?;

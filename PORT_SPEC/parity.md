@@ -1451,6 +1451,47 @@ updates, or atomic coordination with the JSON job store. Rust tests cover concur
 claim attempts, reopen, explicit release, terminal outcomes and stale-token rejection; no Python
 differential test applies to this distinct storage contract.
 
+## Explicit cron scheduler tick
+
+`hermes cron tick --enable-scheduler-tick --confirm-python-scheduler-stopped` performs
+one scheduler pass over the profile's `cron/jobs.json` (upstream `cron/scheduler.py`
+tick and `cron/jobs.py::get_due_jobs`, `mark_job_run`, pinned `403e210`). Both flags
+are required; nothing starts it implicitly, it never loops, and it has no outbound
+delivery, so cron stays inactive until cutover. `--now` supplies a fake clock for tests.
+Supported jobs are those of `cron run` (prompt-only one-shot, interval, numeric cron)
+plus `catch_up`, `grace_minutes`, `repeat`, and the status fields the tick itself
+writes. Per job, a bad record is reported and skipped without stopping siblings.
+
+Semantics: missing `next_run_at` is recovered; a stored cron occurrence off the
+expression lattice is re-anchored without firing; an already finished occurrence is
+advanced past, never replayed; the pure planners decide due/missed. Within grace a job
+fires. Beyond it, recurring jobs with catch-up (job flag, else on unless
+`grace_minutes` is set) fire once with the next run fast-forwarded and
+`last_dispatch.kind = catch_up`; without catch-up they skip to the next slot. A
+one-shot more than 120 seconds late runs only with `catch_up: true`; otherwise it is
+retired as `completed` with `last_status = missed`. A recurring job's `next_run_at`
+is advanced and `last_dispatch` stamped before dispatch, then recomputed from the
+completion time with `last_run_at`, `last_status`, `last_error`, `failure_streak`,
+`last_failure` and `repeat.completed`; one-shots and exhausted repeat limits become
+`enabled: false, state: completed`.
+
+Claims: each fired occurrence is claimed durably (timestamped, SQLite `claimed_at`),
+the turn runs through the same path as `cron run`, and the exact claim is finished
+with its outcome. A claim older than `--claim-ttl-seconds` (default 1800, upstream's
+one-shot TTL) or dated in the future is stale: the tick finishes it as failed, which
+fences that occurrence from replay (at-most-once), and continues. Fresh claims, and
+claims with no timestamp (written before this column existed), block the job and
+need `cron resolve`. Liveness of the old owner is not checked, so keep the TTL above
+the longest run.
+
+Open: Python ledger rows (`missed xN`, executions, incidents), `cron.catch_up_missed`
+config, dispatch-hold and outage grace extension, timezone-migration repair,
+unreachable-model and quota retry ladders, `manual_run_at`/extra fires, claim
+heartbeats, completed one-shot retention sweep, cron cadence cache, scripts, skills,
+toolsets, delivery, and cross-process locking of `jobs.json` against Python.
+Tests: `crates/cli/tests/cron_tick.rs`, `crates/sqlite/tests/cron_claims.rs`; no
+Python differential test applies to this tick.
+
 ## Numeric cron expression calculation
 
 `hermes_runtime::cron_expression` computes the next occurrence without starting

@@ -3,6 +3,15 @@ use std::sync::Arc;
 use tokio::sync::Barrier;
 
 #[tokio::test]
+async fn claim_timestamp_is_recorded_and_absent_for_unknown_jobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteCronClaims::open(dir.path().into()).await.unwrap();
+    store.try_claim_at("job", "o", 1234).await.unwrap().unwrap();
+    assert_eq!(store.claimed_at("job").await.unwrap(), Some(1234));
+    assert_eq!(store.claimed_at("other").await.unwrap(), None);
+}
+
+#[tokio::test]
 async fn concurrent_claims_have_one_winner_and_survive_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let store = SqliteCronClaims::open(dir.path().into()).await.unwrap();
