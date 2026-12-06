@@ -787,9 +787,16 @@ mod tests {
         assert_eq!(again["status"], "already_exited");
         assert_eq!(registry.poll(process.id())["exit_code"], -15);
         tokio::time::sleep(Duration::from_millis(200)).await;
-        let alive =
-            rustix::process::test_kill_process(rustix::process::Pid::from_raw(child).unwrap());
-        assert!(alive.is_err(), "grandchild must be gone");
+        let status = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &child.to_string()])
+            .output()
+            .unwrap();
+        // Minimal container init processes can leave dead descendants unreaped.
+        let state = String::from_utf8_lossy(&status.stdout);
+        assert!(
+            state.trim().is_empty() || state.trim_start().starts_with('Z'),
+            "grandchild is still running: {state}"
+        );
     }
 
     #[tokio::test]
