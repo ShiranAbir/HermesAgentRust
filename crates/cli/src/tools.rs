@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::memory_tool::{self, MemoryStore, Target};
+use crate::skill_manage::{self, SkillManage};
 use crate::skills_tool::{self, SkillsTool};
 use crate::terminal::{self, Terminal, background::Registry, process};
 use crate::web::{self, Web};
@@ -47,6 +48,7 @@ enum Tool {
     WebExtract(Arc<Web>),
     SkillsList(Arc<SkillsTool>),
     SkillView(Arc<SkillsTool>),
+    SkillManage(Arc<SkillManage>),
 }
 
 impl Tool {
@@ -65,6 +67,7 @@ impl Tool {
             Self::WebExtract(_) => web::EXTRACT_TOOL,
             Self::SkillsList(_) => skills_tool::LIST_TOOL,
             Self::SkillView(_) => skills_tool::VIEW_TOOL,
+            Self::SkillManage(_) => skill_manage::TOOL,
         }
     }
 
@@ -76,6 +79,7 @@ impl Tool {
             Self::WebExtract(_) => web::extract_definition(),
             Self::SkillsList(_) => skills_tool::list_definition(),
             Self::SkillView(_) => skills_tool::view_definition(),
+            Self::SkillManage(manage) => manage.definition(),
             Self::FixtureEcho => json!({
                 "name": self.name(),
                 "description": "Return the supplied text unchanged.",
@@ -150,6 +154,10 @@ impl Tool {
     }
 }
 
+/// Upstream `SKILLS_GUIDANCE`, offered with `skill_manage`.
+const SKILLS_GUIDANCE: &str =
+    "When you work out a non-trivial workflow, record it with skill_manage for future reuse.";
+
 pub struct Tools {
     tools: Vec<Tool>,
     /// CLI-owned root. Session-scoped views prevent one REPL session from managing another's
@@ -194,6 +202,7 @@ impl Tools {
             let skills = Arc::new(SkillsTool::new(profile));
             tools.push(Tool::SkillsList(Arc::clone(&skills)));
             tools.push(Tool::SkillView(skills));
+            tools.push(Tool::SkillManage(Arc::new(SkillManage::new(profile))));
         }
         if toolsets.contains(&Toolset::Web) {
             let web = Arc::new(Web::new());
@@ -344,11 +353,18 @@ impl Tools {
         }
     }
 
-    /// Guidance text for the system prompt; only when the `memory` tool is offered.
+    /// Tool guidance for the system prompt: memory guidance when `memory` is offered, then
+    /// `SKILLS_GUIDANCE` when `skill_manage` is.
     pub fn memory_guidance(&self) -> Option<String> {
-        match self.selected("memory") {
-            Some(Tool::Memory(store)) => memory_tool::guidance(&lock(store).config()),
+        let skill_manage = self.selected(skill_manage::TOOL).is_some();
+        let memory = match self.selected("memory") {
+            Some(Tool::Memory(store)) => memory_tool::guidance(&lock(store).config(), skill_manage),
             _ => None,
+        };
+        let skills = skill_manage.then(|| SKILLS_GUIDANCE.to_owned());
+        match (memory, skills) {
+            (Some(a), Some(b)) => Some(format!("{a} {b}")),
+            (a, b) => a.or(b),
         }
     }
 
@@ -491,7 +507,9 @@ impl ToolDispatcher for Tools {
                     Err(error) => ToolPreparation::Blocked(error.to_string()),
                 });
             }
-            Tool::Memory(_) => return Ok(ToolPreparation::Ready(ToolEffect::External)),
+            Tool::Memory(_) | Tool::SkillManage(_) => {
+                return Ok(ToolPreparation::Ready(ToolEffect::External));
+            }
             Tool::Patch { .. } => {
                 return Ok(match patch::preflight(&call.arguments) {
                     Ok(_) => ToolPreparation::Ready(ToolEffect::External),
@@ -526,8 +544,9 @@ impl ToolDispatcher for Tools {
             Some(Tool::WriteFile { profile, .. } | Tool::Patch { profile, .. }) => {
                 write_file::approval(profile.clone(), self.context).await
             }
-            // Upstream's memory write gate is off by default.
-            Some(Tool::Memory(_)) => ApprovalDecision::Approved,
+            // Upstream's memory and skill write gates are off by default; an enabled skills
+            // gate stages the write inside the tool instead of prompting.
+            Some(Tool::Memory(_) | Tool::SkillManage(_)) => ApprovalDecision::Approved,
             _ => ApprovalDecision::Unavailable,
         }
     }
@@ -560,6 +579,13 @@ impl ToolDispatcher for Tools {
             Some(Tool::WebExtract(web)) => Ok(web.extract(&call.arguments).await),
             Some(Tool::SkillsList(skills)) => Ok(skills.list(&call.arguments)),
             Some(Tool::SkillView(skills)) => Ok(skills.view(&call.arguments)),
+            Some(Tool::SkillManage(manage)) => Ok(manage.invoke(
+                &call.arguments,
+                matches!(
+                    self.context,
+                    ApprovalContext::UnattendedPlatform | ApprovalContext::Cron
+                ),
+            )),
             None => Err(io::Error::other("cannot dispatch an unavailable tool").into()),
         }
     }

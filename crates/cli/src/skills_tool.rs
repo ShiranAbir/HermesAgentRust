@@ -3,7 +3,7 @@
 //! Mirrors upstream `tools/skills_tool.py` (progressive disclosure: metadata list, then the
 //! SKILL.md body, then linked files) and `agent.prompt_builder.build_skills_system_prompt`.
 //! The profile-local catalog comes from `skills_list`; every file open is no-follow and
-//! sandboxed to the skill directory. `skill_manage` is not ported.
+//! sandboxed to the skill directory. `skill_manage` lives in `skill_manage.rs`.
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::io::Read;
@@ -62,7 +62,7 @@ pub fn view_definition() -> Value {
 }
 
 /// Ordered JSON rendered like Python's `json.dumps(..., ensure_ascii=False)`.
-enum J {
+pub(crate) enum J {
     Null,
     S(String),
     B(bool),
@@ -88,7 +88,7 @@ impl J {
         }
     }
 
-    fn strings(items: &[String]) -> Self {
+    pub(crate) fn strings(items: &[String]) -> Self {
         Self::A(items.iter().cloned().map(Self::S).collect())
     }
 
@@ -132,7 +132,7 @@ fn render_pairs<'a>(pairs: impl Iterator<Item = (&'a str, &'a J)>, out: &mut Str
     out.push('}');
 }
 
-fn render(value: J) -> String {
+pub(crate) fn render(value: J) -> String {
     let mut out = String::new();
     value.render(&mut out);
     out
@@ -171,7 +171,7 @@ impl SkillsTool {
         }
     }
 
-    fn config(&self) -> Value {
+    pub(crate) fn config(&self) -> Value {
         crate::profiles::read_config(&self.profile)
             .ok()
             .and_then(|source| yaml_to_json(&source))
@@ -236,6 +236,26 @@ impl SkillsTool {
         Ok(String::from_utf8_lossy(&bytes)
             .trim_start_matches('\u{feff}')
             .to_owned())
+    }
+
+    /// Upstream `_find_skill`: a directory name, then a path under the skills root, then a
+    /// frontmatter name held by exactly one skill. Returns the skill's relative path.
+    pub(crate) fn find(&self, name: &str) -> Option<String> {
+        let entries = self.catalog().ok()?;
+        if let Some(entry) = entries
+            .iter()
+            .find(|e| dir_name(&e.meta.path) == name || e.meta.path == name)
+        {
+            return Some(entry.meta.path.clone());
+        }
+        let mut named = entries.iter().filter(|e| {
+            e.frontmatter
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| n.chars().take(64).collect::<String>() == name)
+        });
+        let first = named.next()?;
+        named.next().is_none().then(|| first.meta.path.clone())
     }
 
     /// `skills_list(category=None)`: name, description and category only.
@@ -503,7 +523,7 @@ impl SkillsTool {
     }
 
     /// `skills.index_desc_limit`, clamped to 60..=1024; 60 when unset or not an integer.
-    fn index_desc_limit(&self) -> usize {
+    pub(crate) fn index_desc_limit(&self) -> usize {
         let config = self.config();
         let raw = config.get("skills").and_then(|s| s.get("index_desc_limit"));
         let parsed = match raw {
@@ -862,7 +882,7 @@ fn available_files(directory: &Dir) -> J {
     J::M(groups)
 }
 
-fn truthy(value: &Value) -> bool {
+pub(crate) fn truthy(value: &Value) -> bool {
     match value {
         Value::Null => false,
         Value::Bool(flag) => *flag,
@@ -873,7 +893,7 @@ fn truthy(value: &Value) -> bool {
     }
 }
 
-fn value_text(value: &Value) -> String {
+pub(crate) fn value_text(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
         Value::Null => "None".to_owned(),
@@ -975,7 +995,7 @@ fn conditions_allow(
 }
 
 /// `clip_skill_description`: fit to `limit` chars at a word boundary.
-fn clip_description(description: &str, limit: usize) -> String {
+pub(crate) fn clip_description(description: &str, limit: usize) -> String {
     let chars: Vec<char> = description.chars().collect();
     if chars.len() <= limit {
         return description.to_owned();
@@ -1013,7 +1033,7 @@ fn split_frontmatter(content: &str) -> (Map<String, Value>, &str) {
     (map, &tail[body_start + 1..])
 }
 
-fn yaml_to_json(source: &str) -> Option<Value> {
+pub(crate) fn yaml_to_json(source: &str) -> Option<Value> {
     let mut loader = YamlLoader::<Yaml<'_>>::default();
     loader.early_parse(false);
     loader.alias_limit(1024);

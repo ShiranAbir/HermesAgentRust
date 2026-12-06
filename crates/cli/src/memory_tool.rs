@@ -1164,8 +1164,8 @@ pub fn schema(config: &MemoryConfig) -> Value {
     })
 }
 
-/// Upstream's `build_memory_guidance` with `skill_manage` unavailable.
-pub fn guidance(config: &MemoryConfig) -> Option<String> {
+/// Upstream's `build_memory_guidance`; `skill_manage_available` picks the skill routing.
+pub fn guidance(config: &MemoryConfig, skill_manage_available: bool) -> Option<String> {
     if !config.any_enabled() {
         return None;
     }
@@ -1174,8 +1174,13 @@ pub fn guidance(config: &MemoryConfig) -> Option<String> {
     } else {
         "You have a persistent user profile, carried across sessions and loaded into each new session's context; save durable facts about the user with the memory tool (target='user') — the built-in notes store is disabled, so never target='memory'. "
     };
+    let routing = if skill_manage_available {
+        "Skills come first: when you learn something while doing a task — a procedure, a pitfall, and the user's preferences and corrections for that kind of work — record it in the skill you used or built for the task (skill_manage), where it loads only when relevant. "
+    } else {
+        "Task-specific knowledge — procedures, pitfalls, and the user's preferences and corrections for that kind of work — belongs in skills, not in memory, even when skill writing is unavailable. "
+    };
     Some(format!(
-        "{frame}Task-specific knowledge — procedures, pitfalls, and the user's preferences and corrections for that kind of work — belongs in skills, not in memory, even when skill writing is unavailable. Memory is the narrow exception for facts that apply to EVERY session regardless of task (who the user is, environment facts, standing conventions with no task home); it has a hard character budget, so when it fills, replace or consolidate stale entries rather than skipping the save. Write entries as declarative facts, not instructions to yourself: 'User prefers concise responses' ✓ — 'Always respond concisely' ✗ (imperative phrasing gets re-read as a directive in later sessions and can override the user's current request). A fact stale within a week belongs in session history; procedures and workflows belong in skills."
+        "{frame}{routing}Memory is the narrow exception for facts that apply to EVERY session regardless of task (who the user is, environment facts, standing conventions with no task home); it has a hard character budget, so when it fills, replace or consolidate stale entries rather than skipping the save. Write entries as declarative facts, not instructions to yourself: 'User prefers concise responses' ✓ — 'Always respond concisely' ✗ (imperative phrasing gets re-read as a directive in later sessions and can override the user's current request). A fact stale within a week belongs in session history; procedures and workflows belong in skills."
     ))
 }
 
@@ -1550,11 +1555,14 @@ mod tests {
                 .contains("TARGET: only 'user'")
         );
         assert!(
-            guidance(&MemoryConfig {
-                memory_enabled: false,
-                user_profile_enabled: false,
-                ..MemoryConfig::default()
-            })
+            guidance(
+                &MemoryConfig {
+                    memory_enabled: false,
+                    user_profile_enabled: false,
+                    ..MemoryConfig::default()
+                },
+                false
+            )
             .is_none()
         );
     }

@@ -355,7 +355,7 @@ fn the_skills_index_joins_the_persisted_prompt_and_is_reused_after_skills_change
         .iter()
         .map(|tool| tool["function"]["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["skills_list", "skill_view"]);
+    assert_eq!(names, ["skills_list", "skill_view", "skill_manage"]);
     let id = only_session(home.path());
     assert_eq!(
         stored_prompt(home.path(), &id).as_deref(),
