@@ -226,12 +226,64 @@ impl Responses {
         nudges.extend([INCOMPLETE_NUDGE; 2]);
         let mut nudges = nudges.into_iter();
         let mut hint = None;
+        let mut partials: Vec<String> = Vec::new();
+        let mut continuations = 0;
         loop {
-            let (reply, thinking_only) = self.attempt(history, output, hint).await?;
-            match nudges.next() {
-                Some(next) if thinking_only => hint = Some(next),
-                _ => return Ok(reply),
+            let extra = continuation_items(&partials);
+            match self.attempt(history, output, hint, &extra).await? {
+                Attempt::Reply(reply, thinking_only) => match nudges.next() {
+                    Some(next) if thinking_only => hint = Some(next),
+                    _ => return Ok(self.stitch(reply, &partials)),
+                },
+                Attempt::Truncated(text) => {
+                    continuations += 1;
+                    if continuations > MAX_CONTINUATIONS {
+                        return Err(io::Error::other(format!(
+                            "Responses API response was truncated (incomplete: max_output_tokens) and remained incomplete after {MAX_CONTINUATIONS} continuation attempts"
+                        ))
+                        .into());
+                    }
+                    partials.push(text);
+                }
+                Attempt::Refused(summary) => {
+                    let copy = content_policy_reply(&summary);
+                    if self.stream {
+                        output.push(copy).await?;
+                        return Ok(ModelReply::Text {
+                            reasoning: Vec::new(),
+                            chunks: Vec::new(),
+                        });
+                    }
+                    return Ok(ModelReply::Text {
+                        reasoning: Vec::new(),
+                        chunks: vec![copy],
+                    });
+                }
             }
+        }
+    }
+
+    /// Prefix the buffered reply with the partials kept across continuations (streamed
+    /// partials already went to the output).
+    fn stitch(&self, reply: ModelReply, partials: &[String]) -> ModelReply {
+        if self.stream || partials.is_empty() {
+            return reply;
+        }
+        let head = partials.concat();
+        match reply {
+            ModelReply::Text { chunks, reasoning } => ModelReply::Text {
+                chunks: vec![head + &chunks.concat()],
+                reasoning,
+            },
+            ModelReply::ToolCalls {
+                calls,
+                content,
+                reasoning,
+            } => ModelReply::ToolCalls {
+                calls,
+                content: Some(head + &content.unwrap_or_default()),
+                reasoning,
+            },
         }
     }
 
@@ -240,12 +292,14 @@ impl Responses {
         history: &[Message],
         output: &mut TextOutput<'_>,
         hint: Option<&str>,
-    ) -> Result<(ModelReply, bool), AdapterError> {
+        extra: &[Value],
+    ) -> Result<Attempt, AdapterError> {
         let tools_enabled = !self.tools.is_empty();
         let mut input = responses_input(history, tools_enabled)?;
         if let Some(hint) = hint {
             append_hint(&mut input, hint);
         }
+        input.extend_from_slice(extra);
         let (reasoning_field, include) =
             reasoning::fields(&self.model, &self.base_url, self.reasoning.as_ref());
         let mut body = json!({"model": self.model, "input": input, "store": false});
@@ -283,12 +337,19 @@ impl Responses {
             .as_deref()
             .is_some_and(|status| status.eq_ignore_ascii_case("completed"))
         {
-            return Err(terminal_failure(
+            let text = message_text(&response.output);
+            let has_call = response
+                .output
+                .iter()
+                .any(|item| item.kind == "function_call");
+            return incomplete_outcome(
                 response.status.as_deref(),
                 response.incomplete_details.as_ref(),
                 response.error.as_ref(),
+                text,
+                has_call,
             )
-            .into());
+            .map_err(Into::into);
         }
         let usage = response.usage.clone();
         let mut text_parts = Vec::new();
@@ -348,7 +409,7 @@ impl Responses {
                 reasoning,
             };
             report_normalized_usage(output, usage.as_ref(), UsageMode::Responses).await?;
-            return Ok((reply, false));
+            return Ok(Attempt::Reply(reply, false));
         }
         if !calls.is_empty() {
             return Err(io::Error::other(
@@ -369,7 +430,7 @@ impl Responses {
             reasoning,
         };
         report_normalized_usage(output, usage.as_ref(), UsageMode::Responses).await?;
-        Ok((reply, thinking_only))
+        Ok(Attempt::Reply(reply, thinking_only))
     }
 
     async fn read_stream(
@@ -377,7 +438,7 @@ impl Responses {
         response: reqwest::Response,
         output: &mut TextOutput<'_>,
         tools_enabled: bool,
-    ) -> Result<(ModelReply, bool), AdapterError> {
+    ) -> Result<Attempt, AdapterError> {
         let mut events = Box::pin(response_events(response));
         let mut terminal = false;
         let mut text = String::new();
@@ -486,12 +547,19 @@ impl Responses {
                 "response.completed" => {
                     let status = frame.pointer("/response/status").and_then(Value::as_str);
                     if !status.is_some_and(|s| s.eq_ignore_ascii_case("completed")) {
-                        return Err(terminal_failure(
+                        let outcome = stream_incomplete(
                             status,
-                            frame.pointer("/response/incomplete_details"),
-                            frame.pointer("/response/error"),
-                        )
-                        .into());
+                            &frame,
+                            &text,
+                            &completed_items,
+                            !pending_calls.is_empty(),
+                        )?;
+                        if let Attempt::Truncated(partial) = &outcome
+                            && text.is_empty()
+                        {
+                            output.push(partial.clone()).await?;
+                        }
+                        return Ok(outcome);
                     }
                     terminal = true;
                     usage = frame.pointer("/response/usage").cloned();
@@ -520,12 +588,19 @@ impl Responses {
                         } else {
                             "incomplete"
                         }));
-                    return Err(terminal_failure(
+                    let outcome = stream_incomplete(
                         status,
-                        frame.pointer("/response/incomplete_details"),
-                        frame.pointer("/response/error"),
-                    )
-                    .into());
+                        &frame,
+                        &text,
+                        &completed_items,
+                        !pending_calls.is_empty(),
+                    )?;
+                    if let Attempt::Truncated(partial) = &outcome
+                        && text.is_empty()
+                    {
+                        output.push(partial.clone()).await?;
+                    }
+                    return Ok(outcome);
                 }
                 "error" => {
                     return Err(
@@ -607,7 +682,7 @@ impl Responses {
                 reasoning,
             };
             report_normalized_usage(output, usage.as_ref(), UsageMode::Responses).await?;
-            return Ok((reply, false));
+            return Ok(Attempt::Reply(reply, false));
         }
         let terminal_text_empty = terminal_text.trim().is_empty();
         if text.is_empty() && !terminal_text.is_empty() {
@@ -615,7 +690,7 @@ impl Responses {
         }
         report_normalized_usage(output, usage.as_ref(), UsageMode::Responses).await?;
         let thinking_only = saw_reasoning && text.trim().is_empty() && terminal_text_empty;
-        Ok((
+        Ok(Attempt::Reply(
             ModelReply::Text {
                 chunks: Vec::new(),
                 reasoning,
@@ -623,6 +698,120 @@ impl Responses {
             thinking_only,
         ))
     }
+}
+
+/// Continuations allowed after `max_output_tokens` truncation (`_codex_incomplete_retries` cap).
+const MAX_CONTINUATIONS: usize = 3;
+
+enum Attempt {
+    Reply(ModelReply, bool),
+    /// `incomplete` at the output cap with the visible partial text kept.
+    Truncated(String),
+    /// `incomplete` with `content_filter`, with whatever refusal text came back.
+    Refused(String),
+}
+
+/// `continue_codex_incomplete`: replay each partial as an assistant message; from the second
+/// continuation on a bare retry would be byte-identical, so add the user nudge.
+fn continuation_items(partials: &[String]) -> Vec<Value> {
+    let mut items: Vec<Value> = partials
+        .iter()
+        .map(|text| json!({"type":"message","role":"assistant","content":text}))
+        .collect();
+    if partials.len() >= 2 {
+        items.push(json!({"type":"message","role":"user","content":INCOMPLETE_NUDGE}));
+    }
+    items
+}
+
+/// `content_policy_copy` with the generic provider label.
+fn content_policy_reply(summary: &str) -> String {
+    let summary = if summary.trim().is_empty() {
+        "the model returned no explanation"
+    } else {
+        summary.trim()
+    };
+    format!(
+        "\u{26a0}\u{fe0f} The provider's safety filter refused this request, so the model didn't answer. That message has been left out of this conversation, so you're not stuck \u{2014} just ask something else and you can keep going. Rewording it, removing any sensitive attachments, or switching models with /model can also help. If a later message is refused too, start a new chat with /new (in a Bot Chat, Archive it from its tab menu).\n\nProvider said: {summary}"
+    )
+}
+
+fn message_text<'a>(items: impl IntoIterator<Item = &'a OutputItem>) -> String {
+    items
+        .into_iter()
+        .filter(|item| {
+            item.kind == "message" && item.role.as_deref().is_none_or(|r| r == "assistant")
+        })
+        .flat_map(|item| item.content.iter().flatten())
+        .filter_map(|p| match p.kind.as_str() {
+            "output_text" | "refusal" => p.text.clone().or_else(|| p.refusal.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Route a non-completed terminal: truncation with visible text and no function call is
+/// continued, a content_filter block becomes a reply, anything else is a typed error.
+fn incomplete_outcome(
+    status: Option<&str>,
+    details: Option<&Value>,
+    error: Option<&Value>,
+    text: String,
+    has_call: bool,
+) -> io::Result<Attempt> {
+    let incomplete = status.is_some_and(|s| s.trim().eq_ignore_ascii_case("incomplete"));
+    let reason = details
+        .and_then(|d| d.get("reason"))
+        .and_then(Value::as_str)
+        .map(|r| r.trim().to_ascii_lowercase());
+    match reason.as_deref() {
+        Some("content_filter") if incomplete => Ok(Attempt::Refused(text)),
+        Some("max_output_tokens" | "length")
+            if incomplete && !has_call && !text.trim().is_empty() =>
+        {
+            Ok(Attempt::Truncated(text))
+        }
+        _ => Err(terminal_failure(status, details, error)),
+    }
+}
+
+fn stream_incomplete(
+    status: Option<&str>,
+    frame: &Value,
+    streamed: &str,
+    completed: &BTreeMap<usize, OutputItem>,
+    pending_call: bool,
+) -> Result<Attempt, AdapterError> {
+    let frame_items: Vec<OutputItem> = frame
+        .pointer("/response/output")
+        .and_then(Value::as_array)
+        .map(|output| {
+            output
+                .iter()
+                .filter_map(|item| serde_json::from_value(item.clone()).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let items = || completed.values().chain(&frame_items);
+    let text = if streamed.trim().is_empty() {
+        let from_frame = message_text(&frame_items);
+        if from_frame.trim().is_empty() {
+            message_text(completed.values())
+        } else {
+            from_frame
+        }
+    } else {
+        streamed.to_owned()
+    };
+    let has_call = pending_call || items().any(|item| item.kind == "function_call");
+    incomplete_outcome(
+        status,
+        frame.pointer("/response/incomplete_details"),
+        frame.pointer("/response/error"),
+        text,
+        has_call,
+    )
+    .map_err(Into::into)
 }
 
 const INCOMPLETE_NUDGE: &str = "[System: Your previous response contained only internal reasoning and never produced a visible answer or tool call. Do not keep thinking. Produce your final answer as plain text now (or make the tool call you were planning).]";

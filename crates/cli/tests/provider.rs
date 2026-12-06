@@ -1727,11 +1727,6 @@ fn responses_classifies_incomplete_and_failed_terminals() {
                 "truncated (incomplete: max_output_tokens)",
             ),
             (
-                json!({"status":"incomplete","incomplete_details":{"reason":"content_filter"},"output":[]}),
-                "response.incomplete",
-                "blocked by the provider (content_filter)",
-            ),
-            (
                 json!({"status":"failed","error":{"code":"server_error","message":"boom upstream"},"output":[]}),
                 "response.failed",
                 "response failed",
@@ -1747,5 +1742,146 @@ fn responses_classifies_incomplete_and_failed_terminals() {
             assert!(stderr.contains(expected), "stream={stream}: {stderr}");
             assert!(!stderr.contains("boom upstream"), "{stderr}");
         }
+    }
+}
+
+/// Serve one full Responses terminal object per request; streamed replies emit the message
+/// text as deltas before the terminal event.
+fn serve_terminals(
+    replies: Vec<serde_json::Value>,
+    stream: bool,
+) -> (String, thread::JoinHandle<Vec<serde_json::Value>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let mut requests = Vec::new();
+        for response in replies {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            requests.push(read_request(&socket).1);
+            if stream {
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").unwrap();
+                for item in response["output"].as_array().unwrap() {
+                    for part in item["content"].as_array().into_iter().flatten() {
+                        let delta = serde_json::json!({"type":"response.output_text.delta","delta":part["text"]});
+                        write!(socket, "data: {delta}\n\n").unwrap();
+                    }
+                }
+                let event = if response["status"] == "completed" {
+                    "response.completed"
+                } else {
+                    "response.incomplete"
+                };
+                let frame = serde_json::json!({"type":event,"response":response});
+                write!(socket, "data: {frame}\n\n").unwrap();
+            } else {
+                let body = response.to_string();
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        }
+        requests
+    });
+    (base, server)
+}
+
+fn terminal(status: &str, reason: Option<&str>, text: &str) -> serde_json::Value {
+    let mut response = serde_json::json!({"status":status,"output":[
+        {"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]}
+    ]});
+    if let Some(reason) = reason {
+        response["incomplete_details"] = serde_json::json!({"reason":reason});
+    }
+    response
+}
+
+fn responses_continues_after_max_output_tokens(stream: bool) {
+    use serde_json::json;
+
+    let home = tempfile::tempdir().unwrap();
+    let cut = |text| terminal("incomplete", Some("max_output_tokens"), text);
+    let (base, server) = serve_terminals(
+        vec![
+            cut("Hello "),
+            cut("wor"),
+            terminal("completed", None, "ld."),
+        ],
+        stream,
+    );
+    let reply = responses_chat(home.path(), &base, "Hi", None, stream);
+    assert_eq!(reply["response"], "Hello world.");
+    let requests = server.join().unwrap();
+    let user = json!({"type":"message","role":"user","content":"Hi"});
+    let said = |text: &str| json!({"type":"message","role":"assistant","content":text});
+    assert_eq!(requests[0]["input"], json!([user]));
+    assert_eq!(requests[1]["input"], json!([user, said("Hello ")]));
+    assert_eq!(
+        requests[2]["input"],
+        json!([
+            user,
+            said("Hello "),
+            said("wor"),
+            {"type":"message","role":"user","content":THINKING_NUDGE},
+        ])
+    );
+}
+
+#[test]
+fn buffered_responses_continues_after_max_output_tokens() {
+    responses_continues_after_max_output_tokens(false);
+}
+
+#[test]
+fn streamed_responses_continues_after_max_output_tokens() {
+    responses_continues_after_max_output_tokens(true);
+}
+
+#[test]
+fn responses_stops_continuing_after_three_attempts() {
+    for stream in [false, true] {
+        let cut = terminal("incomplete", Some("max_output_tokens"), "more ");
+        let (base, server) = serve_terminals(vec![cut; 4], stream);
+        let home = tempfile::tempdir().unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_hermes"));
+        command
+            .env("HERMES_RESPONSES_API_KEY", "test-only-key")
+            .arg("--state-dir")
+            .arg(home.path())
+            .args(["chat", "-q", "Hi", "--model", "test", "--base-url", &base])
+            .args(["--api-mode", "codex_responses", "--json"]);
+        if stream {
+            command.arg("--stream");
+        }
+        let output = command.output().unwrap();
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("remained incomplete after 3 continuation attempts")
+        );
+        assert_eq!(server.join().unwrap().len(), 4);
+    }
+}
+
+#[test]
+fn responses_content_filter_returns_a_policy_reply() {
+    for stream in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let (base, server) = serve_terminals(
+            vec![terminal(
+                "incomplete",
+                Some("content_filter"),
+                "Cannot help",
+            )],
+            stream,
+        );
+        let reply = responses_chat(home.path(), &base, "Hi", None, stream);
+        let text = reply["response"].as_str().unwrap();
+        assert!(
+            text.contains("safety filter refused this request"),
+            "{text}"
+        );
+        assert!(text.ends_with("Provider said: Cannot help"), "{text}");
+        assert_eq!(server.join().unwrap().len(), 1);
     }
 }
