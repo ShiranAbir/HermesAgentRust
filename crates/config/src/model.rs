@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::io;
+use std::sync::OnceLock;
 
 use saphyr::{Scalar, Yaml};
 
@@ -63,6 +64,8 @@ pub struct ModelConfig {
     pub max_turns: Option<usize>,
     /// `None` keeps the transport default (enabled, medium).
     pub reasoning: Option<ReasoningConfig>,
+    /// `agent.reasoning_overrides`, kept in profile order for Python-compatible reverse matches.
+    reasoning_overrides: Vec<(String, Option<ReasoningConfig>)>,
     pub compression: CompressionConfig,
     /// `model.context_length`: the window used by the compaction trigger.
     pub context_length: Option<u64>,
@@ -143,6 +146,18 @@ impl ModelConfig {
         let reasoning = agent
             .and_then(|agent| field(agent, "reasoning_effort"))
             .and_then(parse_reasoning_effort);
+        let reasoning_overrides = agent
+            .and_then(|agent| field(agent, "reasoning_overrides"))
+            .and_then(Yaml::as_mapping)
+            .map(|mapping| {
+                mapping
+                    .iter()
+                    .filter_map(|(key, value)| {
+                        Some((string_key(key)?, parse_reasoning_effort(value)))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let model_setting = |key| model.and_then(|model| field(model, key)).and_then(text);
         let model_name = model.and_then(|model| {
             text(model).or_else(|| {
@@ -174,6 +189,7 @@ impl ModelConfig {
                 }),
             max_turns,
             reasoning,
+            reasoning_overrides,
             compression: parse_compression(&root),
             context_length: model
                 .and_then(|model| field(model, "context_length"))
@@ -182,6 +198,144 @@ impl ModelConfig {
                 .and_then(|model| field(model, "max_tokens"))
                 .and_then(positive),
         })
+    }
+
+    /// Resolve the per-model override before the profile-wide effort, matching
+    /// `hermes_constants.resolve_reasoning_config` from the pinned Python tree.
+    pub fn reasoning_for_model(&self, model: &str) -> Option<ReasoningConfig> {
+        resolve_model_override(model, &self.reasoning_overrides).or_else(|| self.reasoning.clone())
+    }
+}
+
+fn resolve_model_override(
+    model: &str,
+    overrides: &[(String, Option<ReasoningConfig>)],
+) -> Option<ReasoningConfig> {
+    if model.is_empty() || overrides.is_empty() {
+        return None;
+    }
+    let variants = canonical_model_variants(model);
+    for variant in &variants {
+        if let Some((_, Some(config))) = overrides.iter().find(|(key, _)| key == variant) {
+            return Some(config.clone());
+        }
+    }
+    // Python preserves YAML mapping order here; custom provider keys can match a bare
+    // model after fallback routing strips the provider prefix.
+    for (key, config) in overrides {
+        if config.is_none() || !key.contains('/') {
+            continue;
+        }
+        let mut key_forms = canonical_model_variants(key.rsplit('/').next().unwrap_or(""));
+        if key.matches('/').count() >= 2 {
+            let stripped = key.split_once('/').map(|(_, tail)| tail).unwrap_or("");
+            key_forms.extend(canonical_model_variants(stripped));
+        }
+        if key_forms.iter().any(|form| variants.contains(form)) {
+            return config.clone();
+        }
+    }
+    None
+}
+
+fn canonical_model_variants(model: &str) -> Vec<String> {
+    fn add(seen: &mut Vec<String>, values: impl IntoIterator<Item = String>) {
+        for value in values {
+            if !value.is_empty() && !seen.contains(&value) {
+                seen.push(value);
+            }
+        }
+    }
+    fn derivatives(model: &str) -> Vec<String> {
+        let dashed = model.replace('.', "-");
+        let dotted = model.replace('-', ".");
+        let dash_to_dot = replace_numeric_dash_with_dot(model);
+        let dot_to_dash = replace_numeric_dot_with_dash(model);
+        let dash_to_dot_dashed = replace_numeric_dash_with_dot(&dashed);
+        let dot_to_dash_dotted = replace_numeric_dot_with_dash(&dotted);
+        vec![
+            model.to_owned(),
+            dashed,
+            dotted,
+            dash_to_dot,
+            dot_to_dash,
+            dash_to_dot_dashed,
+            dot_to_dash_dotted,
+        ]
+    }
+    let mut variants = Vec::new();
+    add(&mut variants, derivatives(model));
+    let parts: Vec<_> = model.split('/').collect();
+    if parts.len() >= 2 {
+        add(&mut variants, derivatives(parts[parts.len() - 1]));
+    }
+    if parts.len() >= 3 {
+        add(&mut variants, derivatives(&parts[1..].join("/")));
+    }
+    const PROVIDERS: [&str; 12] = [
+        "anthropic",
+        "openai",
+        "google",
+        "openrouter",
+        "groq",
+        "mistral",
+        "xai",
+        "cohere",
+        "perplexity",
+        "together",
+        "fireworks",
+        "deepseek",
+    ];
+    let bare: Vec<_> = variants
+        .iter()
+        .filter(|v| !v.contains('/'))
+        .cloned()
+        .collect();
+    for value in bare {
+        add(
+            &mut variants,
+            PROVIDERS
+                .iter()
+                .map(|provider| format!("{provider}/{value}")),
+        );
+    }
+    const AGGREGATORS: [&str; 5] = ["openrouter", "opencode", "fireworks", "groq", "together"];
+    let provider_forms: Vec<_> = variants
+        .iter()
+        .filter(|v| v.matches('/').count() == 1)
+        .cloned()
+        .collect();
+    for value in provider_forms {
+        add(
+            &mut variants,
+            AGGREGATORS
+                .iter()
+                .map(|aggregator| format!("{aggregator}/{value}")),
+        );
+    }
+    variants
+}
+
+fn replace_numeric_dash_with_dot(value: &str) -> String {
+    static DASH_TO_DOT: OnceLock<regex::Regex> = OnceLock::new();
+    DASH_TO_DOT
+        .get_or_init(|| regex::Regex::new(r"(\d)-(\d)").expect("valid digit replacement regex"))
+        .replace_all(value, "$1.$2")
+        .into_owned()
+}
+
+fn replace_numeric_dot_with_dash(value: &str) -> String {
+    static DOT_TO_DASH: OnceLock<regex::Regex> = OnceLock::new();
+    DOT_TO_DASH
+        .get_or_init(|| regex::Regex::new(r"(\d)\.(\d)").expect("valid digit replacement regex"))
+        .replace_all(value, "$1-$2")
+        .into_owned()
+}
+
+fn string_key(node: &Yaml<'_>) -> Option<String> {
+    match scalar(node)? {
+        Scalar::String(value) => Some(value.into_owned()),
+        _ => None,
     }
 }
 
@@ -487,5 +641,69 @@ mod tests {
             Some(Disabled)
         );
         assert_eq!(parse("agent: {reasoning_effort: {enabled: true}}"), None);
+    }
+
+    #[test]
+    fn resolves_profile_model_reasoning_overrides_with_python_precedence() {
+        use super::ReasoningConfig::{Disabled, Effort};
+        let config = ModelConfig::parse(
+            "agent:\n  reasoning_effort: medium\n  reasoning_overrides:\n    openai/gpt-5.6-sol: high\n    gpt-5.6-sol: low\n",
+        )
+        .unwrap();
+        assert_eq!(
+            config.reasoning_for_model("openai/gpt-5.6-sol"),
+            Some(Effort("high".into()))
+        );
+        assert_eq!(
+            config.reasoning_for_model("gpt-5.6.sol"),
+            Some(Effort("low".into()))
+        );
+        assert_eq!(
+            config.reasoning_for_model("unknown"),
+            Some(Effort("medium".into()))
+        );
+
+        let non_overlapping =
+            ModelConfig::parse("agent:\n  reasoning_overrides:\n    model4.5-6: high\n").unwrap();
+        assert_eq!(
+            non_overlapping.reasoning_for_model("model4-5-6"),
+            Some(Effort("high".into()))
+        );
+
+        let fallback = ModelConfig::parse(
+            "agent:\n  reasoning_effort: medium\n  reasoning_overrides:\n    'local/qwen3.6:27b': high\n",
+        )
+        .unwrap();
+        assert_eq!(
+            fallback.reasoning_for_model("qwen3.6:27b"),
+            Some(Effort("high".into()))
+        );
+
+        let disabled = ModelConfig::parse(
+            "agent:\n  reasoning_effort: high\n  reasoning_overrides:\n    model-x: false\n",
+        )
+        .unwrap();
+        assert_eq!(disabled.reasoning_for_model("model-x"), Some(Disabled));
+    }
+
+    #[test]
+    fn invalid_model_override_falls_through_to_other_matches_and_global() {
+        use super::ReasoningConfig::Effort;
+        let config = ModelConfig::parse(
+            "agent:\n  reasoning_effort: high\n  reasoning_overrides:\n    openrouter/provider/model-x: typo\n    model-x: low\n",
+        )
+        .unwrap();
+        assert_eq!(
+            config.reasoning_for_model("openrouter/provider/model-x"),
+            Some(Effort("low".into()))
+        );
+        let config = ModelConfig::parse(
+            "agent:\n  reasoning_effort: high\n  reasoning_overrides:\n    model-x: typo\n",
+        )
+        .unwrap();
+        assert_eq!(
+            config.reasoning_for_model("model-x"),
+            Some(Effort("high".into()))
+        );
     }
 }

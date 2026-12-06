@@ -755,9 +755,11 @@ async fn prepare_gateway_turn(
     let compaction = crate::compaction::policy(&config);
     let base_url = config
         .base_url
+        .clone()
         .context("model.base_url is required for the gateway")?;
     let model_name = config
         .model
+        .clone()
         .context("model.default is required for the gateway")?;
     let served_model = model_name.clone();
     let tools = gateway_tools(profile_root, &profiles::read_config(profile_root)?)?;
@@ -836,6 +838,7 @@ async fn prepare_gateway_turn(
         results: ResultLog::default(),
         approval: None,
     };
+    let reasoning = config.reasoning_for_model(&model_name);
     let model = match mode {
         ApiMode::ChatCompletions => ChatModel::Completions(Completions::with_system_prompt(
             &base_url,
@@ -862,7 +865,7 @@ async fn prepare_gateway_turn(
                 definitions,
                 system_prompt,
             )?
-            .with_reasoning(config.reasoning),
+            .with_reasoning(reasoning),
         ),
     }
     .with_summary_model(config.compression.summary_model.clone());

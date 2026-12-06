@@ -1558,6 +1558,11 @@ fn responses_reasoning_fields_follow_profile_effort() {
             encrypted.clone(),
         ),
         (
+            "agent:\n  reasoning_effort: low\n  reasoning_overrides:\n    test: high\n",
+            enabled("high"),
+            encrypted.clone(),
+        ),
+        (
             "agent:\n  reasoning_effort: ultra\n",
             enabled("xhigh"),
             encrypted.clone(),

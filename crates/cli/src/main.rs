@@ -454,10 +454,14 @@ async fn main() -> Result<()> {
                 })
                 .or(profile_config.max_turns)
                 .unwrap_or(32);
-            let reasoning = profile_config.reasoning.clone();
             let cache_ttl = profile_config.cache_ttl;
             let route_ttl_ceilings = profile_config.route_ttl_ceilings.clone();
             let compaction = Some(compaction::policy(&profile_config));
+            let reasoning_model = model
+                .as_deref()
+                .or(profile_config.model.as_deref())
+                .unwrap_or("");
+            let reasoning = profile_config.reasoning_for_model(reasoning_model);
             let mut model = match fixture {
                 Some(path) => ChatModel::Fixture(FixtureModel::open(&path)?),
                 None => {
@@ -467,10 +471,10 @@ async fn main() -> Result<()> {
                         profile_config
                     };
                     let base_url = base_url
-                        .or(config.base_url)
+                        .or(config.base_url.clone())
                         .context("set --base-url or model.base_url in the selected profile")?;
                     let model = model
-                        .or(config.model)
+                        .or(config.model.clone())
                         .context("set --model or model.default in the selected profile")?;
                     let api_mode =
                         ApiMode::resolve(api_mode, config.api_mode.as_deref(), &base_url)?;
