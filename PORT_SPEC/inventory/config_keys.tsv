@@ -1,6 +1,6 @@
 id	kind	upstream_source	status	port_ref	notes
 config:_config_version	config_key	cli-config.yaml.example	none		default=56
-config:agent	config_key	cli-config.yaml.example	partial	crates/config/src	leaf key name-matched in config readers; verify
+config:agent	config_key	cli-config.yaml.example	partial	crates/config/src/model.rs	section; only max_turns and reasoning_effort read (config/src/model.rs)
 config:agent.api_max_retries	config_key_commented	cli-config.yaml.example	none		default=3
 config:agent.auto_recovery_cycles	config_key_commented	cli-config.yaml.example	none		default=5
 config:agent.build_wait_timeout	config_key_commented	cli-config.yaml.example	none		default=600
@@ -14,10 +14,10 @@ config:agent.gateway_timeout	config_key_commented	cli-config.yaml.example	none		
 config:agent.gateway_timeout_warning	config_key_commented	cli-config.yaml.example	none		default=900
 config:agent.gateway_turn_lease_timeout	config_key_commented	cli-config.yaml.example	none		default=5
 config:agent.interrupt	config_key_commented	cli-config.yaml.example	none		default=the user is told the gateway is restarting and the session
-config:agent.max_turns	config_key	cli-config.yaml.example	partial	crates/config/src	default=500 leaf key name-matched in config readers; verify
+config:agent.max_turns	config_key	cli-config.yaml.example	partial	crates/config/src/model.rs	default=500; read in config/src/model.rs with root max_turns fallback, unit-tested; gateway/cron/chat use it; no per-platform override
 config:agent.max_verify_nudges	config_key_commented	cli-config.yaml.example	none		default=3
 config:agent.personalities	config_key	cli-config.yaml.example	none		default={}
-config:agent.reasoning_effort	config_key	cli-config.yaml.example	partial	crates/config/src	default="medium" leaf key name-matched in config readers; verify
+config:agent.reasoning_effort	config_key	cli-config.yaml.example	partial	crates/config/src/model.rs	default="medium"; parsed (config/src/model.rs) and sent on Anthropic/Responses; tests cli/tests/anthropic_thinking.rs; no chat-completions mapping
 config:agent.reasoning_overrides	config_key_commented	cli-config.yaml.example	none		
 config:agent.restart_after_turn_timeout	config_key_commented	cli-config.yaml.example	none		default=1800
 config:agent.restart_drain_timeout	config_key_commented	cli-config.yaml.example	none		default=0
@@ -32,7 +32,7 @@ config:auth	config_key	cli-config.yaml.example	none
 config:auth.adopt_external_logins	config_key	cli-config.yaml.example	none		default=true
 config:auth.codex_login_flow	config_key	cli-config.yaml.example	none		default=device_code
 config:auxiliary	config_key_commented	cli-config.yaml.example	none		
-config:browser	config_key	cli-config.yaml.example	partial	crates/config/src	leaf key name-matched in config readers; verify
+config:browser	config_key	cli-config.yaml.example	none		no browser tool/config reader in Rust; was name-matched only
 config:browser.auto_local_for_private_urls	config_key_commented	cli-config.yaml.example	none		default=true
 config:browser.chromium_args	config_key_commented	cli-config.yaml.example	none		default=["--lang=de"]
 config:browser.executable_path	config_key_commented	cli-config.yaml.example	none		default=""
@@ -42,14 +42,14 @@ config:code_execution	config_key	cli-config.yaml.example	none
 config:code_execution.kernel_idle_timeout	config_key_commented	cli-config.yaml.example	none		default=1800
 config:code_execution.max_session_kernels	config_key_commented	cli-config.yaml.example	none		default=4
 config:code_execution.max_tool_calls	config_key	cli-config.yaml.example	none		default=50
-config:code_execution.timeout	config_key	cli-config.yaml.example	partial	crates/config/src	default=300 leaf key name-matched in config readers; verify
-config:compression	config_key	cli-config.yaml.example	partial	crates/config/src	leaf key name-matched in config readers; verify
+config:code_execution.timeout	config_key	cli-config.yaml.example	none		no execute_code tool; was name-matched only
+config:compression	config_key	cli-config.yaml.example	partial	crates/config/src/model.rs	section; enabled/threshold/protect_*/threshold_tokens read; other keys (target_ratio etc.) not verified
 config:compression.checkpoint_required	config_key	cli-config.yaml.example	none		default=false
 config:compression.codex_app_server_auto	config_key	cli-config.yaml.example	none		default=native
 config:compression.codex_gpt55_autoraise	config_key	cli-config.yaml.example	none		default=true
 config:compression.codex_responses_compact_threshold	config_key	cli-config.yaml.example	none		default=null
 config:compression.codex_responses_native	config_key	cli-config.yaml.example	none		default=false
-config:compression.enabled	config_key	cli-config.yaml.example	partial	crates/config/src	default=true leaf key name-matched in config readers; verify
+config:compression.enabled	config_key	cli-config.yaml.example	partial	crates/config/src/model.rs	default=true; read in config/src/model.rs; used by runtime compaction
 config:compression.hygiene_max_turn_hold_seconds	config_key	cli-config.yaml.example	none		default=10
 config:compression.idle_compact_after_seconds	config_key	cli-config.yaml.example	none		default=0
 config:compression.max_attempts	config_key	cli-config.yaml.example	none		default=3
@@ -59,17 +59,17 @@ config:compression.proactive_prune_min_reclaim_tokens	config_key	cli-config.yaml
 config:compression.proactive_prune_min_result_chars	config_key	cli-config.yaml.example	none		default=8000
 config:compression.proactive_prune_tokens	config_key	cli-config.yaml.example	none		default=0
 config:compression.progress_notices	config_key	cli-config.yaml.example	none		default=false
-config:compression.protect_first_n	config_key	cli-config.yaml.example	partial	crates/config/src	default=3 leaf key name-matched in config readers; verify
-config:compression.protect_last_n	config_key	cli-config.yaml.example	partial	crates/config/src	default=20 leaf key name-matched in config readers; verify
+config:compression.protect_first_n	config_key	cli-config.yaml.example	partial	crates/config/src/model.rs	default=3; read in config/src/model.rs; runtime/src/compaction.rs; tests cli/tests/compaction.rs
+config:compression.protect_last_n	config_key	cli-config.yaml.example	partial	crates/config/src/model.rs	default=20; read in config/src/model.rs; runtime/src/compaction.rs; tests cli/tests/compaction.rs
 config:compression.target_ratio	config_key	cli-config.yaml.example	none		default=0.20
-config:compression.threshold	config_key	cli-config.yaml.example	partial	crates/config/src	default=0.50 leaf key name-matched in config readers; verify
+config:compression.threshold	config_key	cli-config.yaml.example	partial	crates/config/src/model.rs	default=0.50; read in config/src/model.rs; runtime/src/compaction.rs
 config:compression.threshold_tokens	config_key_commented	cli-config.yaml.example	none		default=200000
 config:container_cpu	config_key	cli-config.yaml.example	none		default=1
 config:container_disk	config_key	cli-config.yaml.example	none		default=51200
 config:container_memory	config_key	cli-config.yaml.example	none		default=5120
 config:container_persistent	config_key	cli-config.yaml.example	none		default=true
-config:cron	config_key	cli-config.yaml.example	partial	crates/config/src	leaf key name-matched in config readers; verify
-config:cron.catch_up_missed	config_key	cli-config.yaml.example	partial	crates/config/src	default=true leaf key name-matched in config readers; verify
+config:cron	config_key	cli-config.yaml.example	partial	crates/config/src/model.rs	section; only catch_up_missed read
+config:cron.catch_up_missed	config_key	cli-config.yaml.example	partial	crates/config/src/model.rs	default=true; read in config/src/model.rs; test cli/tests/cron_tick.rs; parity.md lists ledger/missed rows still open
 config:dashboard	config_key_commented	cli-config.yaml.example	none		
 config:database	config_key	cli-config.yaml.example	none		
 config:database.journal_mode	config_key	cli-config.yaml.example	none		default="wal"
@@ -114,30 +114,30 @@ config:kanban.review_dispatch	config_key	cli-config.yaml.example	none		default=t
 config:lsp	config_key_commented	cli-config.yaml.example	none		
 config:max_concurrent_sessions	config_key	cli-config.yaml.example	none		default=null
 config:mcp_servers	config_key_commented	cli-config.yaml.example	none		
-config:memory	config_key	cli-config.yaml.example	partial	crates/config/src	leaf key name-matched in config readers; verify
-config:memory.memory_char_limit	config_key	cli-config.yaml.example	partial	crates/config/src	default=2200 leaf key name-matched in config readers; verify
-config:memory.memory_enabled	config_key	cli-config.yaml.example	partial	crates/config/src	default=true leaf key name-matched in config readers; verify
-config:memory.nudge_interval	config_key	cli-config.yaml.example	partial	crates/config/src	default=10 leaf key name-matched in config readers; verify
+config:memory	config_key	cli-config.yaml.example	partial	crates/config/src/memory.rs	section; limits/enabled/nudge keys read (config/src/memory.rs, review.rs)
+config:memory.memory_char_limit	config_key	cli-config.yaml.example	partial	crates/config/src/memory.rs	default=2200; config/src/memory.rs test flags_and_limits_are_read; enforced in memory_tool.rs
+config:memory.memory_enabled	config_key	cli-config.yaml.example	partial	crates/config/src/memory.rs	default=true; config/src/memory.rs; narrows tool schema; tests cli/tests/memory.rs
+config:memory.nudge_interval	config_key	cli-config.yaml.example	partial	crates/config/src/review.rs	default=10; config/src/review.rs; background review trigger; tests cli/tests/background_review.rs
 config:memory.prefetch_spill_enabled	config_key	cli-config.yaml.example	none		default=false
-config:memory.user_char_limit	config_key	cli-config.yaml.example	partial	crates/config/src	default=1375 leaf key name-matched in config readers; verify
-config:memory.user_profile_enabled	config_key	cli-config.yaml.example	partial	crates/config/src	default=true leaf key name-matched in config readers; verify
-config:model	config_key	cli-config.yaml.example	partial	crates/config/src	leaf key name-matched in config readers; verify
+config:memory.user_char_limit	config_key	cli-config.yaml.example	partial	crates/config/src/memory.rs	default=1375; config/src/memory.rs test flags_and_limits_are_read; enforced in memory_tool.rs
+config:memory.user_profile_enabled	config_key	cli-config.yaml.example	partial	crates/config/src/memory.rs	default=true; config/src/memory.rs; tests cli/tests/memory.rs
+config:model	config_key	cli-config.yaml.example	partial	crates/config/src/model.rs	section; default/provider/base_url read; context_length and other subkeys not verified
 config:model.api_key	config_key_commented	cli-config.yaml.example	none		default="your-key-here"
-config:model.base_url	config_key	cli-config.yaml.example	partial	crates/config/src	default="https://openrouter.ai/api/v1" leaf key name-matched in config readers; verify
+config:model.base_url	config_key	cli-config.yaml.example	partial	crates/config/src/model.rs	default="https://openrouter.ai/api/v1"; config/src/model.rs with legacy root fallbacks; unit-tested
 config:model.context_length	config_key_commented	cli-config.yaml.example	none		default=TOTAL context window (input + output tokens combined).
-config:model.default	config_key	cli-config.yaml.example	partial	crates/config/src	default="anthropic/claude-opus-4.6" leaf key name-matched in config readers; verify
+config:model.default	config_key	cli-config.yaml.example	partial	crates/config/src/model.rs	default="anthropic/claude-opus-4.6"; config/src/model.rs (default/model/legacy name); unit-tested; no catalog validation
 config:model.default_headers	config_key_commented	cli-config.yaml.example	none		default=extra HTTP headers sent on every request to an
 config:model.entra	config_key_commented	cli-config.yaml.example	none		
 config:model.extra_headers	config_key_commented	cli-config.yaml.example	none		default=accepted as an alias of default_headers (merged, with
 config:model.ollama_num_ctx	config_key_commented	cli-config.yaml.example	none		default=Ollama only — the num_ctx sent on every chat request.
-config:model.provider	config_key	cli-config.yaml.example	partial	crates/config/src	default="auto" leaf key name-matched in config readers; verify
+config:model.provider	config_key	cli-config.yaml.example	partial	crates/config/src/model.rs	default="auto"; config/src/model.rs + providers.rs custom providers; no provider registry so built-in provider names unresolved
 config:model.providers	config_key_commented	cli-config.yaml.example	none		
 config:model.session_affinity_header	config_key_commented	cli-config.yaml.example	none		default=NAME of a header that carries Hermes' conversation
 config:model.streaming	config_key_commented	cli-config.yaml.example	none		default=true
 config:model_aliases	config_key_commented	cli-config.yaml.example	none		
 config:openrouter	config_key_commented	cli-config.yaml.example	none		
-config:platform_toolsets	config_key	cli-config.yaml.example	partial	crates/config/src	leaf key name-matched in config readers; verify
-config:platform_toolsets.cli	config_key	cli-config.yaml.example	partial	crates/config/src	default=[hermes-cli] leaf key name-matched in config readers; verify
+config:platform_toolsets	config_key	cli-config.yaml.example	partial	crates/config/src/toolsets.rs	section; only the cli/api-server entries are read (config/src/toolsets.rs)
+config:platform_toolsets.cli	config_key	cli-config.yaml.example	partial	crates/config/src/toolsets.rs	default=[hermes-cli]; config/src/toolsets.rs; hard-coded Toolset enum, most upstream toolset names unresolved
 config:platform_toolsets.discord	config_key	cli-config.yaml.example	none		default=[hermes-discord]
 config:platform_toolsets.signal	config_key	cli-config.yaml.example	none		default=[hermes-signal]
 config:platform_toolsets.slack	config_key	cli-config.yaml.example	none		default=[hermes-slack]
@@ -156,49 +156,49 @@ config:runtime.nofile_soft_limit	config_key	cli-config.yaml.example	none		defaul
 config:secrets	config_key_commented	cli-config.yaml.example	none		
 config:security	config_key_commented	cli-config.yaml.example	none		
 config:sessions	config_key_commented	cli-config.yaml.example	none		
-config:skills	config_key	cli-config.yaml.example	partial	crates/config/src	leaf key name-matched in config readers; verify
-config:skills.creation_nudge_interval	config_key	cli-config.yaml.example	partial	crates/config/src	default=15 leaf key name-matched in config readers; verify
+config:skills	config_key	cli-config.yaml.example	partial	crates/config/src/model.rs	section; only creation_nudge_interval read in config; other skills.* handled ad hoc in skills_list.rs
+config:skills.creation_nudge_interval	config_key	cli-config.yaml.example	partial	crates/config/src/review.rs	default=15; config/src/review.rs; tests cli/tests/background_review.rs
 config:skills.external_dirs	config_key_commented	cli-config.yaml.example	none		
 config:streaming	config_key	cli-config.yaml.example	none		
 config:streaming.buffer_threshold	config_key_commented	cli-config.yaml.example	none		default=40
 config:streaming.cursor	config_key_commented	cli-config.yaml.example	none		default=" ▉"
 config:streaming.edit_interval	config_key_commented	cli-config.yaml.example	none		default=0.3
-config:streaming.enabled	config_key	cli-config.yaml.example	partial	crates/config/src	default=false leaf key name-matched in config readers; verify
+config:streaming.enabled	config_key	cli-config.yaml.example	none		no config reader; provider adapters stream internally without this key; was name-matched only
 config:streaming.transport	config_key_commented	cli-config.yaml.example	none		default=edit
 config:stt	config_key	cli-config.yaml.example	none		
 config:stt.cloud_trim_silence	config_key_commented	cli-config.yaml.example	none		default=true
 config:stt.cloud_trim_threshold_db	config_key_commented	cli-config.yaml.example	none		default=-40
 config:stt.deepinfra	config_key_commented	cli-config.yaml.example	none		
-config:stt.enabled	config_key	cli-config.yaml.example	partial	crates/config/src	default=true leaf key name-matched in config readers; verify
+config:stt.enabled	config_key	cli-config.yaml.example	none		no STT/transcription; was name-matched only
 config:stt.groq	config_key_commented	cli-config.yaml.example	none		
 config:stt.language	config_key	cli-config.yaml.example	none		default="en"
 config:stt.local	config_key	cli-config.yaml.example	none		
-config:stt.local.model	config_key	cli-config.yaml.example	partial	crates/config/src	default="base" leaf key name-matched in config readers; verify
+config:stt.local.model	config_key	cli-config.yaml.example	none		no STT/transcription; was name-matched only
 config:stt.local.no_speech_prob_threshold	config_key_commented	cli-config.yaml.example	none		default=0.6
 config:stt.mistral	config_key_commented	cli-config.yaml.example	none		
-config:stt.openai	config_key	cli-config.yaml.example	partial	crates/config/src	leaf key name-matched in config readers; verify
+config:stt.openai	config_key	cli-config.yaml.example	none		no STT/transcription; was name-matched only
 config:stt.openai.language	config_key	cli-config.yaml.example	none		default=""
 config:stt.openai.max_retries	config_key	cli-config.yaml.example	none		default=1
-config:stt.openai.model	config_key	cli-config.yaml.example	partial	crates/config/src	default="whisper-1" leaf key name-matched in config readers; verify
-config:stt.openai.timeout	config_key	cli-config.yaml.example	partial	crates/config/src	default=60 leaf key name-matched in config readers; verify
+config:stt.openai.model	config_key	cli-config.yaml.example	none		no STT/transcription; was name-matched only
+config:stt.openai.timeout	config_key	cli-config.yaml.example	none		no STT/transcription; was name-matched only
 config:stt.prompt	config_key_commented	cli-config.yaml.example	none		default="Hermes, Teknium, Nous Research, kanban"
 config:stt.provider	config_key_commented	cli-config.yaml.example	none		default="local"
 config:stt.providers	config_key_commented	cli-config.yaml.example	none		
 config:stt.xai	config_key_commented	cli-config.yaml.example	none		
 config:telemetry	config_key	cli-config.yaml.example	none		
 config:telemetry.shared_metrics	config_key	cli-config.yaml.example	none		
-config:telemetry.shared_metrics.enabled	config_key	cli-config.yaml.example	partial	crates/config/src	default=false leaf key name-matched in config readers; verify
+config:telemetry.shared_metrics.enabled	config_key	cli-config.yaml.example	none		no telemetry code; was name-matched only
 config:telemetry.shared_metrics.endpoint	config_key_commented	cli-config.yaml.example	none		default=https://telemetry.nousresearch.com/v1/telemetry
 config:telemetry.shared_metrics.send	config_key	cli-config.yaml.example	none		default=false
-config:terminal	config_key	cli-config.yaml.example	partial	crates/config/src	leaf key name-matched in config readers; verify
-config:terminal.backend	config_key	cli-config.yaml.example	partial	crates/config/src	default="local" leaf key name-matched in config readers; verify
+config:terminal	config_key	cli-config.yaml.example	none		no config reader; terminal tool is local-only and ignores terminal.*; was name-matched only
+config:terminal.backend	config_key	cli-config.yaml.example	none		only the local backend exists (needs exec crate); was name-matched only
 config:terminal.client_env_passthrough	config_key	cli-config.yaml.example	none		default=[]
 config:terminal.cwd	config_key	cli-config.yaml.example	none		default="."
 config:terminal.docker_mount_cwd_to_workspace	config_key	cli-config.yaml.example	none		default=false
 config:terminal.home_mode	config_key	cli-config.yaml.example	none		default="auto"
 config:terminal.lifetime_seconds	config_key	cli-config.yaml.example	none		default=300
 config:terminal.process_wait_auto_notify	config_key	cli-config.yaml.example	none		default=true
-config:terminal.timeout	config_key	cli-config.yaml.example	partial	crates/config/src	default=180 leaf key name-matched in config readers; verify
+config:terminal.timeout	config_key	cli-config.yaml.example	none		only env TERMINAL_TIMEOUT read (terminal/background.rs); config key not read; was name-matched only
 config:timeouts	config_key_commented	cli-config.yaml.example	none		
 config:tool_budget	config_key_commented	cli-config.yaml.example	none		
 config:tool_loop_guardrails	config_key	cli-config.yaml.example	none		

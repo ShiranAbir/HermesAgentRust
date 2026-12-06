@@ -1,107 +1,107 @@
 id	kind	upstream_source	status	port_ref	notes
-slash-alias:bp	slash_alias	hermes_cli/commands.py	none		alias of blueprint
-slash-alias:compact	slash_alias	hermes_cli/commands.py	none		alias of compress
-slash-alias:compose	slash_alias	hermes_cli/commands.py	none		alias of prompt
+slash-alias:bp	slash_alias	hermes_cli/commands.py	none		alias of blueprint; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); alias; follows its target command row
+slash-alias:compact	slash_alias	hermes_cli/commands.py	none		alias of compress; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); alias; follows its target command row
+slash-alias:compose	slash_alias	hermes_cli/commands.py	none		alias of prompt; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); alias; follows its target command row
 slash-alias:ctx	slash_alias	hermes_cli/commands.py	partial	crates/cli/src/slash.rs	alias of context
-slash-alias:exit	slash_alias	hermes_cli/commands.py	none		alias of quit
-slash-alias:fork	slash_alias	hermes_cli/commands.py	none		alias of branch
-slash-alias:learning	slash_alias	hermes_cli/commands.py	none		alias of journey
-slash-alias:memory-graph	slash_alias	hermes_cli/commands.py	none		alias of journey
-slash-alias:q	slash_alias	hermes_cli/commands.py	none		alias of queue
-slash-alias:reset	slash_alias	hermes_cli/commands.py	none		alias of new
-slash-alias:s	slash_alias	hermes_cli/commands.py	none		alias of steer
-slash-alias:sb	slash_alias	hermes_cli/commands.py	none		alias of statusbar
-slash-alias:suggest	slash_alias	hermes_cli/commands.py	none		alias of suggestions
-slash-alias:tasks	slash_alias	hermes_cli/commands.py	none		alias of agents
-slash-alias:ts	slash_alias	hermes_cli/commands.py	none		alias of timestamps
-slash-alias:v	slash_alias	hermes_cli/commands.py	none		alias of version
-slash:agents	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session registry entry only; command not run
+slash-alias:exit	slash_alias	hermes_cli/commands.py	none		alias of quit; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); alias; follows its target command row
+slash-alias:fork	slash_alias	hermes_cli/commands.py	none		alias of branch; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); alias; follows its target command row
+slash-alias:learning	slash_alias	hermes_cli/commands.py	none		alias of journey; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); alias; follows its target command row
+slash-alias:memory-graph	slash_alias	hermes_cli/commands.py	none		alias of journey; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); alias; follows its target command row
+slash-alias:q	slash_alias	hermes_cli/commands.py	none		alias of queue; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); alias; follows its target command row
+slash-alias:reset	slash_alias	hermes_cli/commands.py	none		alias of new; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); alias; follows its target command row
+slash-alias:s	slash_alias	hermes_cli/commands.py	none		alias of steer; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); alias; follows its target command row
+slash-alias:sb	slash_alias	hermes_cli/commands.py	none		alias of statusbar; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); alias; follows its target command row
+slash-alias:suggest	slash_alias	hermes_cli/commands.py	none		alias of suggestions; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); alias; follows its target command row
+slash-alias:tasks	slash_alias	hermes_cli/commands.py	none		alias of agents; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); alias; follows its target command row
+slash-alias:ts	slash_alias	hermes_cli/commands.py	none		alias of timestamps; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); alias; follows its target command row
+slash-alias:v	slash_alias	hermes_cli/commands.py	none		alias of version; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); alias; follows its target command row
+slash:agents	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs gateway router / agent busy-queue (runtime) and Platform trait
 slash:approvals	slash_command	hermes_cli/commands.py	partial	crates/cli/src/slash.rs	category=Configuration
-slash:approve	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session;gateway_only registry entry only; command not run
-slash:autoprune	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Configuration registry entry only; command not run
-slash:backup	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session;cli_only registry entry only; command not run
-slash:bg	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session registry entry only; command not run
-slash:billing	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Info registry entry only; command not run
-slash:blueprint	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Tools & Skills registry entry only; command not run
-slash:branch	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session registry entry only; command not run
-slash:browser	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Tools & Skills;cli_only registry entry only; command not run
-slash:btw	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session registry entry only; command not run
-slash:bundles	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Tools & Skills registry entry only; command not run
-slash:busy	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Configuration registry entry only; command not run
+slash:approve	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session;gateway_only registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs gateway router / agent busy-queue (runtime) and Platform trait
+slash:autoprune	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Configuration registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs agent checkpoints / session lineage (runtime + sqlite)
+slash:backup	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session;cli_only registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs config crate writer and the matching CLI subcommand/feature row
+slash:bg	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs gateway router / agent busy-queue (runtime) and Platform trait
+slash:billing	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Info registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs config crate writer and the matching CLI subcommand/feature row
+slash:blueprint	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Tools & Skills registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs config crate writer and the matching CLI subcommand/feature row
+slash:branch	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs agent checkpoints / session lineage (runtime + sqlite)
+slash:browser	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Tools & Skills;cli_only registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs config crate writer and the matching CLI subcommand/feature row
+slash:btw	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs gateway router / agent busy-queue (runtime) and Platform trait
+slash:bundles	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Tools & Skills registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs config crate writer and the matching CLI subcommand/feature row
+slash:busy	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Configuration registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs gateway router / agent busy-queue (runtime) and Platform trait
 slash:clear	slash_command	hermes_cli/commands.py	partial	crates/cli/src/slash.rs	category=Session;cli_only
 slash:compress	slash_command	hermes_cli/commands.py	partial	crates/cli/src/slash.rs	category=Session
-slash:config	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Configuration;cli_only registry entry only; command not run
+slash:config	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Configuration;cli_only registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs config crate writer and the matching CLI subcommand/feature row
 slash:context	slash_command	hermes_cli/commands.py	partial	crates/cli/src/slash.rs	category=Session
-slash:copy	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Info;cli_only registry entry only; command not run
-slash:cron	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Tools & Skills;cli_only registry entry only; command not run
-slash:curator	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Tools & Skills registry entry only; command not run
-slash:debug	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Info registry entry only; command not run
-slash:deny	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session;gateway_only registry entry only; command not run
-slash:diff	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Info registry entry only; command not run
-slash:discard	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session registry entry only; command not run
-slash:fast	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Configuration registry entry only; command not run
-slash:footer	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Configuration registry entry only; command not run
-slash:goal	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session registry entry only; command not run
-slash:handoff	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session;cli_only registry entry only; command not run
+slash:copy	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Info;cli_only registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs classic CLI/TUI rendering layer
+slash:cron	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Tools & Skills;cli_only registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs gateway router / agent busy-queue (runtime) and Platform trait
+slash:curator	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Tools & Skills registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs config crate writer and the matching CLI subcommand/feature row
+slash:debug	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Info registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs config crate writer and the matching CLI subcommand/feature row
+slash:deny	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session;gateway_only registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs gateway router / agent busy-queue (runtime) and Platform trait
+slash:diff	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Info registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs classic CLI/TUI rendering layer
+slash:discard	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs agent checkpoints / session lineage (runtime + sqlite)
+slash:fast	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Configuration registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs config crate writer and the matching CLI subcommand/feature row
+slash:footer	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Configuration registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs classic CLI/TUI rendering layer
+slash:goal	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs gateway router / agent busy-queue (runtime) and Platform trait
+slash:handoff	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session;cli_only registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs gateway router / agent busy-queue (runtime) and Platform trait
 slash:help	slash_command	hermes_cli/commands.py	partial	crates/cli/src/slash.rs	category=Info
 slash:history	slash_command	hermes_cli/commands.py	partial	crates/cli/src/slash.rs	category=Session;cli_only
-slash:image	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Info;cli_only registry entry only; command not run
-slash:init	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Tools & Skills registry entry only; command not run
-slash:insights	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Info registry entry only; command not run
-slash:journey	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session;cli_only registry entry only; command not run
-slash:kanban	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Tools & Skills registry entry only; command not run
-slash:learn	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Tools & Skills registry entry only; command not run
-slash:login	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Info registry entry only; command not run
-slash:loop	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session registry entry only; command not run
+slash:image	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Info;cli_only registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs classic CLI/TUI rendering layer
+slash:init	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Tools & Skills registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs config crate writer and the matching CLI subcommand/feature row
+slash:insights	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Info registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs config crate writer and the matching CLI subcommand/feature row
+slash:journey	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session;cli_only registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs config crate writer and the matching CLI subcommand/feature row
+slash:kanban	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Tools & Skills registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs gateway router / agent busy-queue (runtime) and Platform trait
+slash:learn	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Tools & Skills registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs config crate writer and the matching CLI subcommand/feature row
+slash:login	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Info registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs config crate writer and the matching CLI subcommand/feature row
+slash:loop	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs gateway router / agent busy-queue (runtime) and Platform trait
 slash:memory	slash_command	hermes_cli/commands.py	partial	crates/cli/src/slash.rs	category=Tools & Skills
-slash:moa	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session registry entry only; command not run
+slash:moa	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs config crate writer and the matching CLI subcommand/feature row
 slash:model	slash_command	hermes_cli/commands.py	partial	crates/cli/src/slash.rs	category=Configuration
-slash:mute	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session;gateway_only registry entry only; command not run
+slash:mute	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session;gateway_only registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs classic CLI/TUI rendering layer
 slash:new	slash_command	hermes_cli/commands.py	partial	crates/cli/src/slash.rs	category=Session
-slash:palette	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Info;cli_only registry entry only; command not run
-slash:paste	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Info;cli_only registry entry only; command not run
-slash:pause	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session registry entry only; command not run
-slash:personality	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Configuration registry entry only; command not run
-slash:pet	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Tools & Skills;cli_only registry entry only; command not run
-slash:plan	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session registry entry only; command not run
-slash:platforms	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Info registry entry only; command not run
-slash:plugins	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Tools & Skills;cli_only registry entry only; command not run
-slash:profile	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Info registry entry only; command not run
-slash:prompt	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session;cli_only registry entry only; command not run
-slash:queue	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session registry entry only; command not run
+slash:palette	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Info;cli_only registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs classic CLI/TUI rendering layer
+slash:paste	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Info;cli_only registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs classic CLI/TUI rendering layer
+slash:pause	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs gateway router / agent busy-queue (runtime) and Platform trait
+slash:personality	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Configuration registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs config crate writer and the matching CLI subcommand/feature row
+slash:pet	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Tools & Skills;cli_only registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs config crate writer and the matching CLI subcommand/feature row
+slash:plan	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs config crate writer and the matching CLI subcommand/feature row
+slash:platforms	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Info registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs gateway router / agent busy-queue (runtime) and Platform trait
+slash:plugins	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Tools & Skills;cli_only registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs config crate writer and the matching CLI subcommand/feature row
+slash:profile	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Info registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs config crate writer and the matching CLI subcommand/feature row
+slash:prompt	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session;cli_only registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs config crate writer and the matching CLI subcommand/feature row
+slash:queue	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs gateway router / agent busy-queue (runtime) and Platform trait
 slash:quit	slash_command	hermes_cli/commands.py	partial	crates/cli/src/slash.rs	category=Exit;cli_only
-slash:reasoning	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Configuration registry entry only; command not run
-slash:redraw	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session;cli_only registry entry only; command not run
-slash:refine	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session registry entry only; command not run
-slash:reload	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Tools & Skills registry entry only; command not run
-slash:restart	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session;gateway_only registry entry only; command not run
+slash:reasoning	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Configuration registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs config crate writer and the matching CLI subcommand/feature row
+slash:redraw	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session;cli_only registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs classic CLI/TUI rendering layer
+slash:refine	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs config crate writer and the matching CLI subcommand/feature row
+slash:reload	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Tools & Skills registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs config crate writer and the matching CLI subcommand/feature row
+slash:restart	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session;gateway_only registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs gateway router / agent busy-queue (runtime) and Platform trait
 slash:resume	slash_command	hermes_cli/commands.py	partial	crates/cli/src/slash.rs	category=Session
 slash:retry	slash_command	hermes_cli/commands.py	partial	crates/cli/src/slash.rs	category=Session
-slash:review	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session registry entry only; command not run
-slash:rewind	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session;cli_only registry entry only; command not run
-slash:rollback	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session registry entry only; command not run
+slash:review	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs config crate writer and the matching CLI subcommand/feature row
+slash:rewind	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session;cli_only registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs agent checkpoints / session lineage (runtime + sqlite)
+slash:rollback	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs agent checkpoints / session lineage (runtime + sqlite)
 slash:save	slash_command	hermes_cli/commands.py	partial	crates/cli/src/slash.rs	category=Session
-slash:sethome	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session;gateway_only registry entry only; command not run
+slash:sethome	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session;gateway_only registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs gateway router / agent busy-queue (runtime) and Platform trait
 slash:skills	slash_command	hermes_cli/commands.py	partial	crates/cli/src/slash.rs	category=Tools & Skills;cli_only
-slash:skin	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Configuration;cli_only registry entry only; command not run
-slash:start	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session;gateway_only registry entry only; command not run
+slash:skin	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Configuration;cli_only registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs classic CLI/TUI rendering layer
+slash:start	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session;gateway_only registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs gateway router / agent busy-queue (runtime) and Platform trait
 slash:status	slash_command	hermes_cli/commands.py	partial	crates/cli/src/slash.rs	category=Session
-slash:statusbar	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Configuration;cli_only registry entry only; command not run
-slash:steer	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session registry entry only; command not run
-slash:stop	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session registry entry only; command not run
-slash:suggestions	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Tools & Skills registry entry only; command not run
-slash:timestamps	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Configuration;cli_only registry entry only; command not run
+slash:statusbar	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Configuration;cli_only registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs classic CLI/TUI rendering layer
+slash:steer	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs gateway router / agent busy-queue (runtime) and Platform trait
+slash:stop	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs gateway router / agent busy-queue (runtime) and Platform trait
+slash:suggestions	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Tools & Skills registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs config crate writer and the matching CLI subcommand/feature row
+slash:timestamps	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Configuration;cli_only registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs classic CLI/TUI rendering layer
 slash:title	slash_command	hermes_cli/commands.py	partial	crates/cli/src/slash.rs	category=Session
-slash:tools	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Tools & Skills;cli_only registry entry only; command not run
-slash:toolsets	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Tools & Skills;cli_only registry entry only; command not run
-slash:topic	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session;gateway_only registry entry only; command not run
+slash:tools	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Tools & Skills;cli_only registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs config crate writer and the matching CLI subcommand/feature row
+slash:toolsets	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Tools & Skills;cli_only registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs config crate writer and the matching CLI subcommand/feature row
+slash:topic	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session;gateway_only registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs gateway router / agent busy-queue (runtime) and Platform trait
 slash:undo	slash_command	hermes_cli/commands.py	partial	crates/cli/src/slash.rs	category=Session
-slash:update	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Info registry entry only; command not run
+slash:update	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Info registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs config crate writer and the matching CLI subcommand/feature row
 slash:usage	slash_command	hermes_cli/commands.py	partial	crates/cli/src/slash.rs	category=Info
-slash:verbose	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Configuration;cli_only registry entry only; command not run
+slash:verbose	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Configuration;cli_only registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs classic CLI/TUI rendering layer
 slash:version	slash_command	hermes_cli/commands.py	partial	crates/cli/src/slash.rs	category=Info
-slash:voice	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Configuration registry entry only; command not run
-slash:wake	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Configuration;cli_only registry entry only; command not run
-slash:whoami	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Info registry entry only; command not run
-slash:worktree	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session;cli_only registry entry only; command not run
+slash:voice	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Configuration registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs classic CLI/TUI rendering layer
+slash:wake	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Configuration;cli_only registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs gateway router / agent busy-queue (runtime) and Platform trait
+slash:whoami	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Info registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs config crate writer and the matching CLI subcommand/feature row
+slash:worktree	slash_command	hermes_cli/commands.py	none	crates/cli/src/slash_registry.rs	category=Session;cli_only registry entry only; command not run; upstream hermes_cli/commands.py (handler cli.py/gateway/run.py); needs config crate writer and the matching CLI subcommand/feature row
 slash:yolo	slash_command	hermes_cli/commands.py	partial	crates/cli/src/slash.rs	category=Configuration

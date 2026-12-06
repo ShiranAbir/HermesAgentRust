@@ -1,323 +1,323 @@
 id	kind	upstream_source	status	port_ref	notes
-cli-alias:connectors ls	cli_alias	hermes_cli/subcommands/connectors.py	none		alias of connectors list
-cli-alias:cron add	cli_alias	hermes_cli/subcommands/cron.py	none		alias of cron create
-cli-alias:cron delete	cli_alias	hermes_cli/subcommands/cron.py	none		alias of cron remove
-cli-alias:cron history	cli_alias	hermes_cli/subcommands/cron.py	none		alias of cron runs
-cli-alias:cron rm	cli_alias	hermes_cli/subcommands/cron.py	none		alias of cron remove
-cli-alias:fallback ls	cli_alias	hermes_cli/subcommands/fallback.py	none		alias of fallback list
-cli-alias:fallback rm	cli_alias	hermes_cli/subcommands/fallback.py	none		alias of fallback remove
-cli-alias:gui	cli_alias	hermes_cli/subcommands/gui.py	none		alias of desktop
-cli-alias:hooks ls	cli_alias	hermes_cli/subcommands/hooks.py	none		alias of hooks list
-cli-alias:hooks remove	cli_alias	hermes_cli/subcommands/hooks.py	none		alias of hooks revoke
-cli-alias:hooks rm	cli_alias	hermes_cli/subcommands/hooks.py	none		alias of hooks revoke
-cli-alias:learning	cli_alias	hermes_cli/subcommands/journey.py	none		alias of journey
-cli-alias:mcp config	cli_alias	hermes_cli/subcommands/mcp.py	none		alias of mcp configure
-cli-alias:mcp ls	cli_alias	hermes_cli/subcommands/mcp.py	none		alias of mcp list
-cli-alias:mcp rm	cli_alias	hermes_cli/subcommands/mcp.py	none		alias of mcp remove
-cli-alias:memory-graph	cli_alias	hermes_cli/subcommands/journey.py	none		alias of journey
-cli-alias:moa config	cli_alias	hermes_cli/subcommands/moa.py	none		alias of moa configure
-cli-alias:moa ls	cli_alias	hermes_cli/subcommands/moa.py	none		alias of moa list
-cli-alias:moa rm	cli_alias	hermes_cli/subcommands/moa.py	none		alias of moa delete
-cli-alias:peer ls	cli_alias	hermes_cli/subcommands/peer.py	none		alias of peer list
-cli-alias:peer rm	cli_alias	hermes_cli/subcommands/peer.py	none		alias of peer remove
-cli-alias:peer set	cli_alias	hermes_cli/subcommands/peer.py	none		alias of peer add
-cli-alias:plugins autoupdate	cli_alias	hermes_cli/subcommands/plugins.py	none		alias of plugins auto-update
-cli-alias:plugins check	cli_alias	hermes_cli/subcommands/plugins.py	none		alias of plugins check-updates
-cli-alias:plugins configure	cli_alias	hermes_cli/subcommands/plugins.py	none		alias of plugins config
-cli-alias:plugins info	cli_alias	hermes_cli/subcommands/plugins.py	none		alias of plugins show
-cli-alias:plugins ls	cli_alias	hermes_cli/subcommands/plugins.py	none		alias of plugins list
-cli-alias:plugins rm	cli_alias	hermes_cli/subcommands/plugins.py	none		alias of plugins remove
-cli-alias:plugins settings	cli_alias	hermes_cli/subcommands/plugins.py	none		alias of plugins config
-cli-alias:plugins uninstall	cli_alias	hermes_cli/subcommands/plugins.py	none		alias of plugins remove
-cli-alias:secrets 1password	cli_alias	hermes_cli/subcommands/secrets.py	none		alias of secrets onepassword
-cli-alias:secrets bw	cli_alias	hermes_cli/subcommands/secrets.py	none		alias of secrets bitwarden
-cli-alias:secrets op	cli_alias	hermes_cli/subcommands/secrets.py	none		alias of secrets onepassword
-cli-alias:webhook add	cli_alias	hermes_cli/subcommands/webhook.py	none		alias of webhook subscribe
-cli-alias:webhook ls	cli_alias	hermes_cli/subcommands/webhook.py	none		alias of webhook list
-cli-alias:webhook rm	cli_alias	hermes_cli/subcommands/webhook.py	none		alias of webhook remove
-cli-alias:worktree audit	cli_alias	hermes_cli/subcommands/worktree.py	none		alias of worktree list
-cli-alias:worktree ls	cli_alias	hermes_cli/subcommands/worktree.py	none		alias of worktree list
-cli:acp	cli_subcommand	hermes_cli/subcommands/acp.py	none		
+cli-alias:connectors ls	cli_alias	hermes_cli/subcommands/connectors.py	none		alias of connectors list; upstream hermes_cli/subcommands/connectors.py; needs agent runtime/CLI infra
+cli-alias:cron add	cli_alias	hermes_cli/subcommands/cron.py	none		alias of cron create; upstream hermes_cli/subcommands/cron.py; needs scheduler crate
+cli-alias:cron delete	cli_alias	hermes_cli/subcommands/cron.py	none		alias of cron remove; upstream hermes_cli/subcommands/cron.py; needs scheduler crate
+cli-alias:cron history	cli_alias	hermes_cli/subcommands/cron.py	none		alias of cron runs; upstream hermes_cli/subcommands/cron.py; needs scheduler crate
+cli-alias:cron rm	cli_alias	hermes_cli/subcommands/cron.py	none		alias of cron remove; upstream hermes_cli/subcommands/cron.py; needs scheduler crate
+cli-alias:fallback ls	cli_alias	hermes_cli/subcommands/fallback.py	none		alias of fallback list; upstream hermes_cli/subcommands/fallback.py; needs providers fallback chains
+cli-alias:fallback rm	cli_alias	hermes_cli/subcommands/fallback.py	none		alias of fallback remove; upstream hermes_cli/subcommands/fallback.py; needs providers fallback chains
+cli-alias:gui	cli_alias	hermes_cli/subcommands/gui.py	none		alias of desktop; upstream hermes_cli/subcommands/gui.py; needs desktop client
+cli-alias:hooks ls	cli_alias	hermes_cli/subcommands/hooks.py	none		alias of hooks list; upstream hermes_cli/subcommands/hooks.py; needs agent runtime/CLI infra
+cli-alias:hooks remove	cli_alias	hermes_cli/subcommands/hooks.py	none		alias of hooks revoke; upstream hermes_cli/subcommands/hooks.py; needs agent runtime/CLI infra
+cli-alias:hooks rm	cli_alias	hermes_cli/subcommands/hooks.py	none		alias of hooks revoke; upstream hermes_cli/subcommands/hooks.py; needs agent runtime/CLI infra
+cli-alias:learning	cli_alias	hermes_cli/subcommands/journey.py	none		alias of journey; upstream hermes_cli/subcommands/journey.py; needs agent runtime/CLI infra
+cli-alias:mcp config	cli_alias	hermes_cli/subcommands/mcp.py	none		alias of mcp configure; upstream hermes_cli/subcommands/mcp.py; needs MCP client in tools crate
+cli-alias:mcp ls	cli_alias	hermes_cli/subcommands/mcp.py	none		alias of mcp list; upstream hermes_cli/subcommands/mcp.py; needs MCP client in tools crate
+cli-alias:mcp rm	cli_alias	hermes_cli/subcommands/mcp.py	none		alias of mcp remove; upstream hermes_cli/subcommands/mcp.py; needs MCP client in tools crate
+cli-alias:memory-graph	cli_alias	hermes_cli/subcommands/journey.py	none		alias of journey; upstream hermes_cli/subcommands/journey.py; needs agent runtime/CLI infra
+cli-alias:moa config	cli_alias	hermes_cli/subcommands/moa.py	none		alias of moa configure; upstream hermes_cli/subcommands/moa.py; needs agent runtime/CLI infra
+cli-alias:moa ls	cli_alias	hermes_cli/subcommands/moa.py	none		alias of moa list; upstream hermes_cli/subcommands/moa.py; needs agent runtime/CLI infra
+cli-alias:moa rm	cli_alias	hermes_cli/subcommands/moa.py	none		alias of moa delete; upstream hermes_cli/subcommands/moa.py; needs agent runtime/CLI infra
+cli-alias:peer ls	cli_alias	hermes_cli/subcommands/peer.py	none		alias of peer list; upstream hermes_cli/subcommands/peer.py; needs gateway
+cli-alias:peer rm	cli_alias	hermes_cli/subcommands/peer.py	none		alias of peer remove; upstream hermes_cli/subcommands/peer.py; needs gateway
+cli-alias:peer set	cli_alias	hermes_cli/subcommands/peer.py	none		alias of peer add; upstream hermes_cli/subcommands/peer.py; needs gateway
+cli-alias:plugins autoupdate	cli_alias	hermes_cli/subcommands/plugins.py	none		alias of plugins auto-update; upstream hermes_cli/subcommands/plugins.py; needs plugins crate
+cli-alias:plugins check	cli_alias	hermes_cli/subcommands/plugins.py	none		alias of plugins check-updates; upstream hermes_cli/subcommands/plugins.py; needs plugins crate
+cli-alias:plugins configure	cli_alias	hermes_cli/subcommands/plugins.py	none		alias of plugins config; upstream hermes_cli/subcommands/plugins.py; needs plugins crate
+cli-alias:plugins info	cli_alias	hermes_cli/subcommands/plugins.py	none		alias of plugins show; upstream hermes_cli/subcommands/plugins.py; needs plugins crate
+cli-alias:plugins ls	cli_alias	hermes_cli/subcommands/plugins.py	none		alias of plugins list; upstream hermes_cli/subcommands/plugins.py; needs plugins crate
+cli-alias:plugins rm	cli_alias	hermes_cli/subcommands/plugins.py	none		alias of plugins remove; upstream hermes_cli/subcommands/plugins.py; needs plugins crate
+cli-alias:plugins settings	cli_alias	hermes_cli/subcommands/plugins.py	none		alias of plugins config; upstream hermes_cli/subcommands/plugins.py; needs plugins crate
+cli-alias:plugins uninstall	cli_alias	hermes_cli/subcommands/plugins.py	none		alias of plugins remove; upstream hermes_cli/subcommands/plugins.py; needs plugins crate
+cli-alias:secrets 1password	cli_alias	hermes_cli/subcommands/secrets.py	none		alias of secrets onepassword; upstream hermes_cli/subcommands/secrets.py; needs secret sources
+cli-alias:secrets bw	cli_alias	hermes_cli/subcommands/secrets.py	none		alias of secrets bitwarden; upstream hermes_cli/subcommands/secrets.py; needs secret sources
+cli-alias:secrets op	cli_alias	hermes_cli/subcommands/secrets.py	none		alias of secrets onepassword; upstream hermes_cli/subcommands/secrets.py; needs secret sources
+cli-alias:webhook add	cli_alias	hermes_cli/subcommands/webhook.py	none		alias of webhook subscribe; upstream hermes_cli/subcommands/webhook.py; needs gateway webhooks
+cli-alias:webhook ls	cli_alias	hermes_cli/subcommands/webhook.py	none		alias of webhook list; upstream hermes_cli/subcommands/webhook.py; needs gateway webhooks
+cli-alias:webhook rm	cli_alias	hermes_cli/subcommands/webhook.py	none		alias of webhook remove; upstream hermes_cli/subcommands/webhook.py; needs gateway webhooks
+cli-alias:worktree audit	cli_alias	hermes_cli/subcommands/worktree.py	none		alias of worktree list; upstream hermes_cli/subcommands/worktree.py; needs exec/worktree support
+cli-alias:worktree ls	cli_alias	hermes_cli/subcommands/worktree.py	none		alias of worktree list; upstream hermes_cli/subcommands/worktree.py; needs exec/worktree support
+cli:acp	cli_subcommand	hermes_cli/subcommands/acp.py	none		upstream hermes_cli/subcommands/acp.py; needs rpc crate (ACP)
 cli:approvals	cli_subcommand	hermes_cli/subcommands/approvals.py	partial	crates/cli/src/main.rs	
-cli:approvals suggest	cli_subcommand	hermes_cli/subcommands/approvals.py	none		
-cli:approvals test	cli_subcommand	hermes_cli/subcommands/approvals.py	none		
-cli:auth	cli_subcommand	hermes_cli/subcommands/auth.py	none		
-cli:auth add	cli_subcommand	hermes_cli/subcommands/auth.py	none		
-cli:auth disconnect	cli_subcommand	hermes_cli/subcommands/auth.py	none		
-cli:auth list	cli_subcommand	hermes_cli/subcommands/auth.py	none		
-cli:auth logout	cli_subcommand	hermes_cli/subcommands/auth.py	none		
-cli:auth priority	cli_subcommand	hermes_cli/subcommands/auth.py	none		
-cli:auth refresh	cli_subcommand	hermes_cli/subcommands/auth.py	none		
-cli:auth remove	cli_subcommand	hermes_cli/subcommands/auth.py	none		
-cli:auth reset	cli_subcommand	hermes_cli/subcommands/auth.py	none		
-cli:auth status	cli_subcommand	hermes_cli/subcommands/auth.py	none		
-cli:auth upgrade	cli_subcommand	hermes_cli/subcommands/auth.py	none		
-cli:backup	cli_subcommand	hermes_cli/subcommands/backup.py	none		
-cli:browse	cli_subcommand	hermes_cli/subcommands/sessions.py	none		
-cli:browser	cli_subcommand	hermes_cli/subcommands/browser.py	none		
-cli:browser close-profile	cli_subcommand	hermes_cli/subcommands/browser.py	none		
-cli:browser export-signins	cli_subcommand	hermes_cli/subcommands/browser.py	none		
-cli:bundles	cli_subcommand	hermes_cli/subcommands/bundles.py	none		
+cli:approvals suggest	cli_subcommand	hermes_cli/subcommands/approvals.py	none		upstream hermes_cli/subcommands/approvals.py; needs approval store (partly ported)
+cli:approvals test	cli_subcommand	hermes_cli/subcommands/approvals.py	none		upstream hermes_cli/subcommands/approvals.py; needs approval store (partly ported)
+cli:auth	cli_subcommand	hermes_cli/subcommands/auth.py	none		upstream hermes_cli/subcommands/auth.py; needs providers auth flows
+cli:auth add	cli_subcommand	hermes_cli/subcommands/auth.py	none		upstream hermes_cli/subcommands/auth.py; needs providers auth flows
+cli:auth disconnect	cli_subcommand	hermes_cli/subcommands/auth.py	none		upstream hermes_cli/subcommands/auth.py; needs providers auth flows
+cli:auth list	cli_subcommand	hermes_cli/subcommands/auth.py	none		upstream hermes_cli/subcommands/auth.py; needs providers auth flows
+cli:auth logout	cli_subcommand	hermes_cli/subcommands/auth.py	none		upstream hermes_cli/subcommands/auth.py; needs providers auth flows
+cli:auth priority	cli_subcommand	hermes_cli/subcommands/auth.py	none		upstream hermes_cli/subcommands/auth.py; needs providers auth flows
+cli:auth refresh	cli_subcommand	hermes_cli/subcommands/auth.py	none		upstream hermes_cli/subcommands/auth.py; needs providers auth flows
+cli:auth remove	cli_subcommand	hermes_cli/subcommands/auth.py	none		upstream hermes_cli/subcommands/auth.py; needs providers auth flows
+cli:auth reset	cli_subcommand	hermes_cli/subcommands/auth.py	none		upstream hermes_cli/subcommands/auth.py; needs providers auth flows
+cli:auth status	cli_subcommand	hermes_cli/subcommands/auth.py	none		upstream hermes_cli/subcommands/auth.py; needs providers auth flows
+cli:auth upgrade	cli_subcommand	hermes_cli/subcommands/auth.py	none		upstream hermes_cli/subcommands/auth.py; needs providers auth flows
+cli:backup	cli_subcommand	hermes_cli/subcommands/backup.py	none		upstream hermes_cli/subcommands/backup.py; needs sqlite/config backup
+cli:browse	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
+cli:browser	cli_subcommand	hermes_cli/subcommands/browser.py	none		upstream hermes_cli/subcommands/browser.py; needs browser stack
+cli:browser close-profile	cli_subcommand	hermes_cli/subcommands/browser.py	none		upstream hermes_cli/subcommands/browser.py; needs browser stack
+cli:browser export-signins	cli_subcommand	hermes_cli/subcommands/browser.py	none		upstream hermes_cli/subcommands/browser.py; needs browser stack
+cli:bundles	cli_subcommand	hermes_cli/subcommands/bundles.py	none		upstream hermes_cli/subcommands/bundles.py; needs agent runtime/CLI infra
 cli:chat	cli_subcommand	hermes_cli/_parser.py	partial	crates/cli/src/main.rs	
-cli:checkpoints	cli_subcommand	hermes_cli/subcommands/checkpoints.py	none		
-cli:clipboard	cli_subcommand	hermes_cli/subcommands/clipboard.py	none		
-cli:clipboard image	cli_subcommand	hermes_cli/subcommands/clipboard.py	none		
-cli:codex-runtime	cli_subcommand	hermes_cli/subcommands/codex_runtime.py	none		
-cli:codex-runtime migrate	cli_subcommand	hermes_cli/subcommands/codex_runtime.py	none		
-cli:completion	cli_subcommand	hermes_cli/subcommands/completion.py	none		
-cli:computer-use	cli_subcommand	hermes_cli/subcommands/computer_use.py	none		
-cli:computer-use doctor	cli_subcommand	hermes_cli/subcommands/computer_use.py	none		
-cli:computer-use install	cli_subcommand	hermes_cli/subcommands/computer_use.py	none		
-cli:computer-use permissions	cli_subcommand	hermes_cli/subcommands/computer_use.py	none		
-cli:computer-use permissions grant	cli_subcommand	hermes_cli/subcommands/computer_use.py	none		
-cli:computer-use permissions status	cli_subcommand	hermes_cli/subcommands/computer_use.py	none		
-cli:computer-use status	cli_subcommand	hermes_cli/subcommands/computer_use.py	none		
-cli:config	cli_subcommand	hermes_cli/subcommands/config.py	none		
-cli:config check	cli_subcommand	hermes_cli/subcommands/config.py	none		
-cli:config edit	cli_subcommand	hermes_cli/subcommands/config.py	none		
-cli:config env-path	cli_subcommand	hermes_cli/subcommands/config.py	none		
-cli:config get	cli_subcommand	hermes_cli/subcommands/config.py	none		
-cli:config migrate	cli_subcommand	hermes_cli/subcommands/config.py	none		
-cli:config path	cli_subcommand	hermes_cli/subcommands/config.py	none		
-cli:config set	cli_subcommand	hermes_cli/subcommands/config.py	none		
-cli:config show	cli_subcommand	hermes_cli/subcommands/config.py	none		
-cli:config unset	cli_subcommand	hermes_cli/subcommands/config.py	none		
-cli:connectors	cli_subcommand	hermes_cli/subcommands/connectors.py	none		
-cli:connectors accounts	cli_subcommand	hermes_cli/subcommands/connectors.py	none		
-cli:connectors connect	cli_subcommand	hermes_cli/subcommands/connectors.py	none		
-cli:connectors disconnect	cli_subcommand	hermes_cli/subcommands/connectors.py	none		
-cli:connectors list	cli_subcommand	hermes_cli/subcommands/connectors.py	none		
-cli:connectors rename	cli_subcommand	hermes_cli/subcommands/connectors.py	none		
-cli:console	cli_subcommand	hermes_cli/subcommands/console.py	none		
+cli:checkpoints	cli_subcommand	hermes_cli/subcommands/checkpoints.py	none		upstream hermes_cli/subcommands/checkpoints.py; needs agent checkpoints
+cli:clipboard	cli_subcommand	hermes_cli/subcommands/clipboard.py	none		upstream hermes_cli/subcommands/clipboard.py; needs agent runtime/CLI infra
+cli:clipboard image	cli_subcommand	hermes_cli/subcommands/clipboard.py	none		upstream hermes_cli/subcommands/clipboard.py; needs agent runtime/CLI infra
+cli:codex-runtime	cli_subcommand	hermes_cli/subcommands/codex_runtime.py	none		upstream hermes_cli/subcommands/codex_runtime.py; needs providers codex runtime
+cli:codex-runtime migrate	cli_subcommand	hermes_cli/subcommands/codex_runtime.py	none		upstream hermes_cli/subcommands/codex_runtime.py; needs providers codex runtime
+cli:completion	cli_subcommand	hermes_cli/subcommands/completion.py	none		upstream hermes_cli/subcommands/completion.py; needs agent runtime/CLI infra
+cli:computer-use	cli_subcommand	hermes_cli/subcommands/computer_use.py	none		upstream hermes_cli/subcommands/computer_use.py; needs computer-use backend
+cli:computer-use doctor	cli_subcommand	hermes_cli/subcommands/computer_use.py	none		upstream hermes_cli/subcommands/computer_use.py; needs computer-use backend
+cli:computer-use install	cli_subcommand	hermes_cli/subcommands/computer_use.py	none		upstream hermes_cli/subcommands/computer_use.py; needs computer-use backend
+cli:computer-use permissions	cli_subcommand	hermes_cli/subcommands/computer_use.py	none		upstream hermes_cli/subcommands/computer_use.py; needs computer-use backend
+cli:computer-use permissions grant	cli_subcommand	hermes_cli/subcommands/computer_use.py	none		upstream hermes_cli/subcommands/computer_use.py; needs computer-use backend
+cli:computer-use permissions status	cli_subcommand	hermes_cli/subcommands/computer_use.py	none		upstream hermes_cli/subcommands/computer_use.py; needs computer-use backend
+cli:computer-use status	cli_subcommand	hermes_cli/subcommands/computer_use.py	none		upstream hermes_cli/subcommands/computer_use.py; needs computer-use backend
+cli:config	cli_subcommand	hermes_cli/subcommands/config.py	none		upstream hermes_cli/subcommands/config.py; needs config crate
+cli:config check	cli_subcommand	hermes_cli/subcommands/config.py	none		upstream hermes_cli/subcommands/config.py; needs config crate
+cli:config edit	cli_subcommand	hermes_cli/subcommands/config.py	none		upstream hermes_cli/subcommands/config.py; needs config crate
+cli:config env-path	cli_subcommand	hermes_cli/subcommands/config.py	none		upstream hermes_cli/subcommands/config.py; needs config crate
+cli:config get	cli_subcommand	hermes_cli/subcommands/config.py	none		upstream hermes_cli/subcommands/config.py; needs config crate
+cli:config migrate	cli_subcommand	hermes_cli/subcommands/config.py	none		upstream hermes_cli/subcommands/config.py; needs config crate
+cli:config path	cli_subcommand	hermes_cli/subcommands/config.py	none		upstream hermes_cli/subcommands/config.py; needs config crate
+cli:config set	cli_subcommand	hermes_cli/subcommands/config.py	none		upstream hermes_cli/subcommands/config.py; needs config crate
+cli:config show	cli_subcommand	hermes_cli/subcommands/config.py	none		upstream hermes_cli/subcommands/config.py; needs config crate
+cli:config unset	cli_subcommand	hermes_cli/subcommands/config.py	none		upstream hermes_cli/subcommands/config.py; needs config crate
+cli:connectors	cli_subcommand	hermes_cli/subcommands/connectors.py	none		upstream hermes_cli/subcommands/connectors.py; needs agent runtime/CLI infra
+cli:connectors accounts	cli_subcommand	hermes_cli/subcommands/connectors.py	none		upstream hermes_cli/subcommands/connectors.py; needs agent runtime/CLI infra
+cli:connectors connect	cli_subcommand	hermes_cli/subcommands/connectors.py	none		upstream hermes_cli/subcommands/connectors.py; needs agent runtime/CLI infra
+cli:connectors disconnect	cli_subcommand	hermes_cli/subcommands/connectors.py	none		upstream hermes_cli/subcommands/connectors.py; needs agent runtime/CLI infra
+cli:connectors list	cli_subcommand	hermes_cli/subcommands/connectors.py	none		upstream hermes_cli/subcommands/connectors.py; needs agent runtime/CLI infra
+cli:connectors rename	cli_subcommand	hermes_cli/subcommands/connectors.py	none		upstream hermes_cli/subcommands/connectors.py; needs agent runtime/CLI infra
+cli:console	cli_subcommand	hermes_cli/subcommands/console.py	none		upstream hermes_cli/subcommands/console.py; needs tui/rpc
 cli:cron	cli_subcommand	hermes_cli/subcommands/cron.py	partial	crates/cli/src/main.rs	
-cli:cron cancel	cli_subcommand	hermes_cli/subcommands/cron.py	none		
-cli:cron create	cli_subcommand	hermes_cli/subcommands/cron.py	none		
-cli:cron doctor	cli_subcommand	hermes_cli/subcommands/cron.py	none		
-cli:cron edit	cli_subcommand	hermes_cli/subcommands/cron.py	none		
-cli:cron incidents	cli_subcommand	hermes_cli/subcommands/cron.py	none		
+cli:cron cancel	cli_subcommand	hermes_cli/subcommands/cron.py	none		upstream hermes_cli/subcommands/cron.py; needs scheduler crate
+cli:cron create	cli_subcommand	hermes_cli/subcommands/cron.py	none		upstream hermes_cli/subcommands/cron.py; needs scheduler crate
+cli:cron doctor	cli_subcommand	hermes_cli/subcommands/cron.py	none		upstream hermes_cli/subcommands/cron.py; needs scheduler crate
+cli:cron edit	cli_subcommand	hermes_cli/subcommands/cron.py	none		upstream hermes_cli/subcommands/cron.py; needs scheduler crate
+cli:cron incidents	cli_subcommand	hermes_cli/subcommands/cron.py	none		upstream hermes_cli/subcommands/cron.py; needs scheduler crate
 cli:cron list	cli_subcommand	hermes_cli/subcommands/cron.py	partial	crates/cli/src/main.rs	
-cli:cron notepad	cli_subcommand	hermes_cli/subcommands/cron.py	none		
-cli:cron pause	cli_subcommand	hermes_cli/subcommands/cron.py	none		
-cli:cron remove	cli_subcommand	hermes_cli/subcommands/cron.py	none		
-cli:cron resume	cli_subcommand	hermes_cli/subcommands/cron.py	none		
+cli:cron notepad	cli_subcommand	hermes_cli/subcommands/cron.py	none		upstream hermes_cli/subcommands/cron.py; needs scheduler crate
+cli:cron pause	cli_subcommand	hermes_cli/subcommands/cron.py	none		upstream hermes_cli/subcommands/cron.py; needs scheduler crate
+cli:cron remove	cli_subcommand	hermes_cli/subcommands/cron.py	none		upstream hermes_cli/subcommands/cron.py; needs scheduler crate
+cli:cron resume	cli_subcommand	hermes_cli/subcommands/cron.py	none		upstream hermes_cli/subcommands/cron.py; needs scheduler crate
 cli:cron run	cli_subcommand	hermes_cli/subcommands/cron.py	partial	crates/cli/src/main.rs	
-cli:cron runs	cli_subcommand	hermes_cli/subcommands/cron.py	none		
-cli:cron status	cli_subcommand	hermes_cli/subcommands/cron.py	none		
+cli:cron runs	cli_subcommand	hermes_cli/subcommands/cron.py	none		upstream hermes_cli/subcommands/cron.py; needs scheduler crate
+cli:cron status	cli_subcommand	hermes_cli/subcommands/cron.py	none		upstream hermes_cli/subcommands/cron.py; needs scheduler crate
 cli:cron tick	cli_subcommand	hermes_cli/subcommands/cron.py	partial	crates/cli/src/main.rs	
-cli:curator	cli_subcommand	hermes_cli/subcommands/curator.py	none		
-cli:dashboard	cli_subcommand	hermes_cli/subcommands/dashboard.py	none		
-cli:dashboard password	cli_subcommand	hermes_cli/subcommands/dashboard.py	none		
-cli:dashboard register	cli_subcommand	hermes_cli/subcommands/dashboard.py	none		
-cli:debug	cli_subcommand	hermes_cli/subcommands/debug.py	none		
-cli:debug delete	cli_subcommand	hermes_cli/subcommands/debug.py	none		
-cli:debug share	cli_subcommand	hermes_cli/subcommands/debug.py	none		
-cli:desktop	cli_subcommand	hermes_cli/subcommands/gui.py	none		
-cli:doctor	cli_subcommand	hermes_cli/subcommands/doctor.py	none		
-cli:dump	cli_subcommand	hermes_cli/subcommands/dump.py	none		
-cli:egress	cli_subcommand	hermes_cli/subcommands/egress.py	none		
-cli:fallback	cli_subcommand	hermes_cli/subcommands/fallback.py	none		
-cli:fallback add	cli_subcommand	hermes_cli/subcommands/fallback.py	none		
-cli:fallback check	cli_subcommand	hermes_cli/subcommands/fallback.py	none		
-cli:fallback clear	cli_subcommand	hermes_cli/subcommands/fallback.py	none		
-cli:fallback list	cli_subcommand	hermes_cli/subcommands/fallback.py	none		
-cli:fallback remove	cli_subcommand	hermes_cli/subcommands/fallback.py	none		
+cli:curator	cli_subcommand	hermes_cli/subcommands/curator.py	none		upstream hermes_cli/subcommands/curator.py; needs agent runtime/CLI infra
+cli:dashboard	cli_subcommand	hermes_cli/subcommands/dashboard.py	none		upstream hermes_cli/subcommands/dashboard.py; needs web client + gateway
+cli:dashboard password	cli_subcommand	hermes_cli/subcommands/dashboard.py	none		upstream hermes_cli/subcommands/dashboard.py; needs web client + gateway
+cli:dashboard register	cli_subcommand	hermes_cli/subcommands/dashboard.py	none		upstream hermes_cli/subcommands/dashboard.py; needs web client + gateway
+cli:debug	cli_subcommand	hermes_cli/subcommands/debug.py	none		upstream hermes_cli/subcommands/debug.py; needs agent runtime/CLI infra
+cli:debug delete	cli_subcommand	hermes_cli/subcommands/debug.py	none		upstream hermes_cli/subcommands/debug.py; needs agent runtime/CLI infra
+cli:debug share	cli_subcommand	hermes_cli/subcommands/debug.py	none		upstream hermes_cli/subcommands/debug.py; needs agent runtime/CLI infra
+cli:desktop	cli_subcommand	hermes_cli/subcommands/gui.py	none		upstream hermes_cli/subcommands/gui.py; needs desktop client
+cli:doctor	cli_subcommand	hermes_cli/subcommands/doctor.py	none		upstream hermes_cli/subcommands/doctor.py; needs config+providers diagnostics
+cli:dump	cli_subcommand	hermes_cli/subcommands/dump.py	none		upstream hermes_cli/subcommands/dump.py; needs agent runtime/CLI infra
+cli:egress	cli_subcommand	hermes_cli/subcommands/egress.py	none		upstream hermes_cli/subcommands/egress.py; needs exec crate egress policy
+cli:fallback	cli_subcommand	hermes_cli/subcommands/fallback.py	none		upstream hermes_cli/subcommands/fallback.py; needs providers fallback chains
+cli:fallback add	cli_subcommand	hermes_cli/subcommands/fallback.py	none		upstream hermes_cli/subcommands/fallback.py; needs providers fallback chains
+cli:fallback check	cli_subcommand	hermes_cli/subcommands/fallback.py	none		upstream hermes_cli/subcommands/fallback.py; needs providers fallback chains
+cli:fallback clear	cli_subcommand	hermes_cli/subcommands/fallback.py	none		upstream hermes_cli/subcommands/fallback.py; needs providers fallback chains
+cli:fallback list	cli_subcommand	hermes_cli/subcommands/fallback.py	none		upstream hermes_cli/subcommands/fallback.py; needs providers fallback chains
+cli:fallback remove	cli_subcommand	hermes_cli/subcommands/fallback.py	none		upstream hermes_cli/subcommands/fallback.py; needs providers fallback chains
 cli:gateway	cli_subcommand	hermes_cli/subcommands/gateway.py	partial	crates/cli/src/main.rs	
-cli:gateway attach	cli_subcommand	hermes_cli/subcommands/gateway.py	none		
-cli:gateway enroll	cli_subcommand	hermes_cli/subcommands/gateway.py	none		
-cli:gateway ensure	cli_subcommand	hermes_cli/subcommands/gateway.py	none		
-cli:gateway install	cli_subcommand	hermes_cli/subcommands/gateway.py	none		
-cli:gateway list	cli_subcommand	hermes_cli/subcommands/gateway.py	none		
-cli:gateway migrate	cli_subcommand	hermes_cli/subcommands/gateway.py	none		
-cli:gateway migrate-legacy	cli_subcommand	hermes_cli/subcommands/gateway.py	none		
-cli:gateway restart	cli_subcommand	hermes_cli/subcommands/gateway.py	none		
-cli:gateway run	cli_subcommand	hermes_cli/subcommands/gateway.py	none		
-cli:gateway setup	cli_subcommand	hermes_cli/subcommands/gateway.py	none		
-cli:gateway start	cli_subcommand	hermes_cli/subcommands/gateway.py	none		
-cli:gateway status	cli_subcommand	hermes_cli/subcommands/gateway.py	none		
-cli:gateway stop	cli_subcommand	hermes_cli/subcommands/gateway.py	none		
-cli:gateway tickets	cli_subcommand	hermes_cli/subcommands/gateway.py	none		
-cli:gateway uninstall	cli_subcommand	hermes_cli/subcommands/gateway.py	none		
-cli:hooks	cli_subcommand	hermes_cli/subcommands/hooks.py	none		
-cli:hooks doctor	cli_subcommand	hermes_cli/subcommands/hooks.py	none		
-cli:hooks list	cli_subcommand	hermes_cli/subcommands/hooks.py	none		
-cli:hooks revoke	cli_subcommand	hermes_cli/subcommands/hooks.py	none		
-cli:hooks test	cli_subcommand	hermes_cli/subcommands/hooks.py	none		
+cli:gateway attach	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
+cli:gateway enroll	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
+cli:gateway ensure	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
+cli:gateway install	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
+cli:gateway list	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
+cli:gateway migrate	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
+cli:gateway migrate-legacy	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
+cli:gateway restart	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
+cli:gateway run	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
+cli:gateway setup	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
+cli:gateway start	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
+cli:gateway status	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
+cli:gateway stop	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
+cli:gateway tickets	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
+cli:gateway uninstall	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
+cli:hooks	cli_subcommand	hermes_cli/subcommands/hooks.py	none		upstream hermes_cli/subcommands/hooks.py; needs agent runtime/CLI infra
+cli:hooks doctor	cli_subcommand	hermes_cli/subcommands/hooks.py	none		upstream hermes_cli/subcommands/hooks.py; needs agent runtime/CLI infra
+cli:hooks list	cli_subcommand	hermes_cli/subcommands/hooks.py	none		upstream hermes_cli/subcommands/hooks.py; needs agent runtime/CLI infra
+cli:hooks revoke	cli_subcommand	hermes_cli/subcommands/hooks.py	none		upstream hermes_cli/subcommands/hooks.py; needs agent runtime/CLI infra
+cli:hooks test	cli_subcommand	hermes_cli/subcommands/hooks.py	none		upstream hermes_cli/subcommands/hooks.py; needs agent runtime/CLI infra
 cli:import	cli_subcommand	hermes_cli/subcommands/import_cmd.py	partial	crates/cli/src/main.rs	
-cli:insights	cli_subcommand	hermes_cli/subcommands/insights.py	none		
-cli:journey	cli_subcommand	hermes_cli/subcommands/journey.py	none		
-cli:login	cli_subcommand	hermes_cli/subcommands/login.py	none		
-cli:logout	cli_subcommand	hermes_cli/subcommands/logout.py	none		
-cli:logs	cli_subcommand	hermes_cli/subcommands/logs.py	none		
+cli:insights	cli_subcommand	hermes_cli/subcommands/insights.py	none		upstream hermes_cli/subcommands/insights.py; needs agent runtime/CLI infra
+cli:journey	cli_subcommand	hermes_cli/subcommands/journey.py	none		upstream hermes_cli/subcommands/journey.py; needs agent runtime/CLI infra
+cli:login	cli_subcommand	hermes_cli/subcommands/login.py	none		upstream hermes_cli/subcommands/login.py; needs providers auth flows
+cli:logout	cli_subcommand	hermes_cli/subcommands/logout.py	none		upstream hermes_cli/subcommands/logout.py; needs providers auth flows
+cli:logs	cli_subcommand	hermes_cli/subcommands/logs.py	none		upstream hermes_cli/subcommands/logs.py; needs agent runtime/CLI infra
 cli:mcp	cli_subcommand	hermes_cli/subcommands/mcp.py	partial	crates/cli/src/main.rs	
-cli:mcp add	cli_subcommand	hermes_cli/subcommands/mcp.py	none		
-cli:mcp catalog	cli_subcommand	hermes_cli/subcommands/mcp.py	none		
-cli:mcp configure	cli_subcommand	hermes_cli/subcommands/mcp.py	none		
-cli:mcp install	cli_subcommand	hermes_cli/subcommands/mcp.py	none		
+cli:mcp add	cli_subcommand	hermes_cli/subcommands/mcp.py	none		upstream hermes_cli/subcommands/mcp.py; needs MCP client in tools crate
+cli:mcp catalog	cli_subcommand	hermes_cli/subcommands/mcp.py	none		upstream hermes_cli/subcommands/mcp.py; needs MCP client in tools crate
+cli:mcp configure	cli_subcommand	hermes_cli/subcommands/mcp.py	none		upstream hermes_cli/subcommands/mcp.py; needs MCP client in tools crate
+cli:mcp install	cli_subcommand	hermes_cli/subcommands/mcp.py	none		upstream hermes_cli/subcommands/mcp.py; needs MCP client in tools crate
 cli:mcp list	cli_subcommand	hermes_cli/subcommands/mcp.py	partial	crates/cli/src/main.rs	
-cli:mcp login	cli_subcommand	hermes_cli/subcommands/mcp.py	none		
-cli:mcp picker	cli_subcommand	hermes_cli/subcommands/mcp.py	none		
-cli:mcp reauth	cli_subcommand	hermes_cli/subcommands/mcp.py	none		
-cli:mcp remove	cli_subcommand	hermes_cli/subcommands/mcp.py	none		
-cli:mcp test	cli_subcommand	hermes_cli/subcommands/mcp.py	none		
-cli:memory	cli_subcommand	hermes_cli/subcommands/memory.py	none		
-cli:memory off	cli_subcommand	hermes_cli/subcommands/memory.py	none		
-cli:memory reset	cli_subcommand	hermes_cli/subcommands/memory.py	none		
-cli:memory setup	cli_subcommand	hermes_cli/subcommands/memory.py	none		
-cli:memory status	cli_subcommand	hermes_cli/subcommands/memory.py	none		
-cli:migrate	cli_subcommand	hermes_cli/subcommands/migrate.py	none		
-cli:migrate relay	cli_subcommand	hermes_cli/subcommands/migrate.py	none		
-cli:migrate xai	cli_subcommand	hermes_cli/subcommands/migrate.py	none		
-cli:moa	cli_subcommand	hermes_cli/subcommands/moa.py	none		
-cli:moa configure	cli_subcommand	hermes_cli/subcommands/moa.py	none		
-cli:moa delete	cli_subcommand	hermes_cli/subcommands/moa.py	none		
-cli:moa list	cli_subcommand	hermes_cli/subcommands/moa.py	none		
-cli:model	cli_subcommand	hermes_cli/subcommands/model.py	none		
-cli:monitoring	cli_subcommand	hermes_cli/subcommands/monitoring.py	none		
-cli:monitoring status	cli_subcommand	hermes_cli/subcommands/monitoring.py	none		
-cli:pairing	cli_subcommand	hermes_cli/subcommands/pairing.py	none		
-cli:pairing approve	cli_subcommand	hermes_cli/subcommands/pairing.py	none		
-cli:pairing clear-pending	cli_subcommand	hermes_cli/subcommands/pairing.py	none		
-cli:pairing list	cli_subcommand	hermes_cli/subcommands/pairing.py	none		
-cli:pairing revoke	cli_subcommand	hermes_cli/subcommands/pairing.py	none		
-cli:pause	cli_subcommand	hermes_cli/subcommands/pause.py	none		
-cli:peer	cli_subcommand	hermes_cli/subcommands/peer.py	none		
-cli:peer add	cli_subcommand	hermes_cli/subcommands/peer.py	none		
-cli:peer list	cli_subcommand	hermes_cli/subcommands/peer.py	none		
-cli:peer remove	cli_subcommand	hermes_cli/subcommands/peer.py	none		
-cli:pets	cli_subcommand	hermes_cli/subcommands/pets.py	none		
-cli:plugins	cli_subcommand	hermes_cli/subcommands/plugins.py	none		
-cli:plugins adopt	cli_subcommand	hermes_cli/subcommands/plugins.py	none		
-cli:plugins auto-update	cli_subcommand	hermes_cli/subcommands/plugins.py	none		
-cli:plugins browse	cli_subcommand	hermes_cli/subcommands/plugins.py	none		
-cli:plugins capabilities	cli_subcommand	hermes_cli/subcommands/plugins.py	none		
-cli:plugins check-updates	cli_subcommand	hermes_cli/subcommands/plugins.py	none		
-cli:plugins config	cli_subcommand	hermes_cli/subcommands/plugins.py	none		
-cli:plugins disable	cli_subcommand	hermes_cli/subcommands/plugins.py	none		
-cli:plugins doctor	cli_subcommand	hermes_cli/subcommands/plugins.py	none		
-cli:plugins enable	cli_subcommand	hermes_cli/subcommands/plugins.py	none		
-cli:plugins idle-tasks	cli_subcommand	hermes_cli/subcommands/plugins.py	none		
-cli:plugins install	cli_subcommand	hermes_cli/subcommands/plugins.py	none		
-cli:plugins list	cli_subcommand	hermes_cli/subcommands/plugins.py	none		
-cli:plugins pack	cli_subcommand	hermes_cli/subcommands/plugins.py	none		
-cli:plugins pack export	cli_subcommand	hermes_cli/subcommands/plugins.py	none		
-cli:plugins pack install	cli_subcommand	hermes_cli/subcommands/plugins.py	none		
-cli:plugins pack show	cli_subcommand	hermes_cli/subcommands/plugins.py	none		
-cli:plugins remove	cli_subcommand	hermes_cli/subcommands/plugins.py	none		
-cli:plugins search	cli_subcommand	hermes_cli/subcommands/plugins.py	none		
-cli:plugins show	cli_subcommand	hermes_cli/subcommands/plugins.py	none		
-cli:plugins trust-update-url	cli_subcommand	hermes_cli/subcommands/plugins.py	none		
-cli:plugins update	cli_subcommand	hermes_cli/subcommands/plugins.py	none		
-cli:plugins validate	cli_subcommand	hermes_cli/subcommands/plugins.py	none		
+cli:mcp login	cli_subcommand	hermes_cli/subcommands/mcp.py	none		upstream hermes_cli/subcommands/mcp.py; needs MCP client in tools crate
+cli:mcp picker	cli_subcommand	hermes_cli/subcommands/mcp.py	none		upstream hermes_cli/subcommands/mcp.py; needs MCP client in tools crate
+cli:mcp reauth	cli_subcommand	hermes_cli/subcommands/mcp.py	none		upstream hermes_cli/subcommands/mcp.py; needs MCP client in tools crate
+cli:mcp remove	cli_subcommand	hermes_cli/subcommands/mcp.py	none		upstream hermes_cli/subcommands/mcp.py; needs MCP client in tools crate
+cli:mcp test	cli_subcommand	hermes_cli/subcommands/mcp.py	none		upstream hermes_cli/subcommands/mcp.py; needs MCP client in tools crate
+cli:memory	cli_subcommand	hermes_cli/subcommands/memory.py	none		upstream hermes_cli/subcommands/memory.py; needs memory provider plugins
+cli:memory off	cli_subcommand	hermes_cli/subcommands/memory.py	none		upstream hermes_cli/subcommands/memory.py; needs memory provider plugins
+cli:memory reset	cli_subcommand	hermes_cli/subcommands/memory.py	none		upstream hermes_cli/subcommands/memory.py; needs memory provider plugins
+cli:memory setup	cli_subcommand	hermes_cli/subcommands/memory.py	none		upstream hermes_cli/subcommands/memory.py; needs memory provider plugins
+cli:memory status	cli_subcommand	hermes_cli/subcommands/memory.py	none		upstream hermes_cli/subcommands/memory.py; needs memory provider plugins
+cli:migrate	cli_subcommand	hermes_cli/subcommands/migrate.py	none		upstream hermes_cli/subcommands/migrate.py; needs agent runtime/CLI infra
+cli:migrate relay	cli_subcommand	hermes_cli/subcommands/migrate.py	none		upstream hermes_cli/subcommands/migrate.py; needs agent runtime/CLI infra
+cli:migrate xai	cli_subcommand	hermes_cli/subcommands/migrate.py	none		upstream hermes_cli/subcommands/migrate.py; needs agent runtime/CLI infra
+cli:moa	cli_subcommand	hermes_cli/subcommands/moa.py	none		upstream hermes_cli/subcommands/moa.py; needs agent runtime/CLI infra
+cli:moa configure	cli_subcommand	hermes_cli/subcommands/moa.py	none		upstream hermes_cli/subcommands/moa.py; needs agent runtime/CLI infra
+cli:moa delete	cli_subcommand	hermes_cli/subcommands/moa.py	none		upstream hermes_cli/subcommands/moa.py; needs agent runtime/CLI infra
+cli:moa list	cli_subcommand	hermes_cli/subcommands/moa.py	none		upstream hermes_cli/subcommands/moa.py; needs agent runtime/CLI infra
+cli:model	cli_subcommand	hermes_cli/subcommands/model.py	none		upstream hermes_cli/subcommands/model.py; needs providers registry/catalog
+cli:monitoring	cli_subcommand	hermes_cli/subcommands/monitoring.py	none		upstream hermes_cli/subcommands/monitoring.py; needs agent runtime/CLI infra
+cli:monitoring status	cli_subcommand	hermes_cli/subcommands/monitoring.py	none		upstream hermes_cli/subcommands/monitoring.py; needs agent runtime/CLI infra
+cli:pairing	cli_subcommand	hermes_cli/subcommands/pairing.py	none		upstream hermes_cli/subcommands/pairing.py; needs gateway authz
+cli:pairing approve	cli_subcommand	hermes_cli/subcommands/pairing.py	none		upstream hermes_cli/subcommands/pairing.py; needs gateway authz
+cli:pairing clear-pending	cli_subcommand	hermes_cli/subcommands/pairing.py	none		upstream hermes_cli/subcommands/pairing.py; needs gateway authz
+cli:pairing list	cli_subcommand	hermes_cli/subcommands/pairing.py	none		upstream hermes_cli/subcommands/pairing.py; needs gateway authz
+cli:pairing revoke	cli_subcommand	hermes_cli/subcommands/pairing.py	none		upstream hermes_cli/subcommands/pairing.py; needs gateway authz
+cli:pause	cli_subcommand	hermes_cli/subcommands/pause.py	none		upstream hermes_cli/subcommands/pause.py; needs agent runtime/CLI infra
+cli:peer	cli_subcommand	hermes_cli/subcommands/peer.py	none		upstream hermes_cli/subcommands/peer.py; needs gateway
+cli:peer add	cli_subcommand	hermes_cli/subcommands/peer.py	none		upstream hermes_cli/subcommands/peer.py; needs gateway
+cli:peer list	cli_subcommand	hermes_cli/subcommands/peer.py	none		upstream hermes_cli/subcommands/peer.py; needs gateway
+cli:peer remove	cli_subcommand	hermes_cli/subcommands/peer.py	none		upstream hermes_cli/subcommands/peer.py; needs gateway
+cli:pets	cli_subcommand	hermes_cli/subcommands/pets.py	none		upstream hermes_cli/subcommands/pets.py; needs agent runtime/CLI infra
+cli:plugins	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate
+cli:plugins adopt	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate
+cli:plugins auto-update	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate
+cli:plugins browse	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate
+cli:plugins capabilities	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate
+cli:plugins check-updates	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate
+cli:plugins config	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate
+cli:plugins disable	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate
+cli:plugins doctor	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate
+cli:plugins enable	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate
+cli:plugins idle-tasks	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate
+cli:plugins install	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate
+cli:plugins list	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate
+cli:plugins pack	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate
+cli:plugins pack export	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate
+cli:plugins pack install	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate
+cli:plugins pack show	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate
+cli:plugins remove	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate
+cli:plugins search	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate
+cli:plugins show	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate
+cli:plugins trust-update-url	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate
+cli:plugins update	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate
+cli:plugins validate	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate
 cli:profile	cli_subcommand	hermes_cli/subcommands/profile.py	partial	crates/cli/src/main.rs	
-cli:profile alias	cli_subcommand	hermes_cli/subcommands/profile.py	none		
+cli:profile alias	cli_subcommand	hermes_cli/subcommands/profile.py	none		upstream hermes_cli/subcommands/profile.py; needs config crate profiles
 cli:profile create	cli_subcommand	hermes_cli/subcommands/profile.py	partial	crates/cli/src/main.rs	
-cli:profile delete	cli_subcommand	hermes_cli/subcommands/profile.py	none		
-cli:profile describe	cli_subcommand	hermes_cli/subcommands/profile.py	none		
-cli:profile export	cli_subcommand	hermes_cli/subcommands/profile.py	none		
-cli:profile import	cli_subcommand	hermes_cli/subcommands/profile.py	none		
-cli:profile info	cli_subcommand	hermes_cli/subcommands/profile.py	none		
-cli:profile install	cli_subcommand	hermes_cli/subcommands/profile.py	none		
+cli:profile delete	cli_subcommand	hermes_cli/subcommands/profile.py	none		upstream hermes_cli/subcommands/profile.py; needs config crate profiles
+cli:profile describe	cli_subcommand	hermes_cli/subcommands/profile.py	none		upstream hermes_cli/subcommands/profile.py; needs config crate profiles
+cli:profile export	cli_subcommand	hermes_cli/subcommands/profile.py	none		upstream hermes_cli/subcommands/profile.py; needs config crate profiles
+cli:profile import	cli_subcommand	hermes_cli/subcommands/profile.py	none		upstream hermes_cli/subcommands/profile.py; needs config crate profiles
+cli:profile info	cli_subcommand	hermes_cli/subcommands/profile.py	none		upstream hermes_cli/subcommands/profile.py; needs config crate profiles
+cli:profile install	cli_subcommand	hermes_cli/subcommands/profile.py	none		upstream hermes_cli/subcommands/profile.py; needs config crate profiles
 cli:profile list	cli_subcommand	hermes_cli/subcommands/profile.py	partial	crates/cli/src/main.rs	
-cli:profile migrate-identity	cli_subcommand	hermes_cli/subcommands/profile.py	none		
-cli:profile purge-identity	cli_subcommand	hermes_cli/subcommands/profile.py	none		
-cli:profile rename	cli_subcommand	hermes_cli/subcommands/profile.py	none		
+cli:profile migrate-identity	cli_subcommand	hermes_cli/subcommands/profile.py	none		upstream hermes_cli/subcommands/profile.py; needs config crate profiles
+cli:profile purge-identity	cli_subcommand	hermes_cli/subcommands/profile.py	none		upstream hermes_cli/subcommands/profile.py; needs config crate profiles
+cli:profile rename	cli_subcommand	hermes_cli/subcommands/profile.py	none		upstream hermes_cli/subcommands/profile.py; needs config crate profiles
 cli:profile show	cli_subcommand	hermes_cli/subcommands/profile.py	partial	crates/cli/src/main.rs	
-cli:profile update	cli_subcommand	hermes_cli/subcommands/profile.py	none		
+cli:profile update	cli_subcommand	hermes_cli/subcommands/profile.py	none		upstream hermes_cli/subcommands/profile.py; needs config crate profiles
 cli:profile use	cli_subcommand	hermes_cli/subcommands/profile.py	partial	crates/cli/src/main.rs	
-cli:prompt-size	cli_subcommand	hermes_cli/subcommands/prompt_size.py	none		
-cli:proxy	cli_subcommand	hermes_cli/subcommands/gateway.py	none		
-cli:proxy providers	cli_subcommand	hermes_cli/subcommands/gateway.py	none		
-cli:proxy start	cli_subcommand	hermes_cli/subcommands/gateway.py	none		
-cli:proxy status	cli_subcommand	hermes_cli/subcommands/gateway.py	none		
-cli:refresh-prompts	cli_subcommand	hermes_cli/subcommands/sessions.py	none		
-cli:rename	cli_subcommand	hermes_cli/subcommands/sessions.py	none		
-cli:resume	cli_subcommand	hermes_cli/subcommands/pause.py	none		
-cli:screen	cli_subcommand	hermes_cli/subcommands/computer_use_screen.py	none		
-cli:screen install	cli_subcommand	hermes_cli/subcommands/computer_use_screen.py	none		
-cli:screen start	cli_subcommand	hermes_cli/subcommands/computer_use_screen.py	none		
-cli:screen status	cli_subcommand	hermes_cli/subcommands/computer_use_screen.py	none		
-cli:screen stop	cli_subcommand	hermes_cli/subcommands/computer_use_screen.py	none		
-cli:secrets	cli_subcommand	hermes_cli/subcommands/secrets.py	none		
-cli:secrets bitwarden	cli_subcommand	hermes_cli/subcommands/secrets.py	none		
-cli:secrets onepassword	cli_subcommand	hermes_cli/subcommands/secrets.py	none		
-cli:security	cli_subcommand	hermes_cli/subcommands/security.py	none		
-cli:security audit	cli_subcommand	hermes_cli/subcommands/security.py	none		
-cli:serve	cli_subcommand	hermes_cli/subcommands/dashboard.py	none		
+cli:prompt-size	cli_subcommand	hermes_cli/subcommands/prompt_size.py	none		upstream hermes_cli/subcommands/prompt_size.py; needs agent runtime/CLI infra
+cli:proxy	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
+cli:proxy providers	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
+cli:proxy start	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
+cli:proxy status	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
+cli:refresh-prompts	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
+cli:rename	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
+cli:resume	cli_subcommand	hermes_cli/subcommands/pause.py	none		upstream hermes_cli/subcommands/pause.py; needs agent runtime/CLI infra
+cli:screen	cli_subcommand	hermes_cli/subcommands/computer_use_screen.py	none		upstream hermes_cli/subcommands/computer_use_screen.py; needs computer-use backend
+cli:screen install	cli_subcommand	hermes_cli/subcommands/computer_use_screen.py	none		upstream hermes_cli/subcommands/computer_use_screen.py; needs computer-use backend
+cli:screen start	cli_subcommand	hermes_cli/subcommands/computer_use_screen.py	none		upstream hermes_cli/subcommands/computer_use_screen.py; needs computer-use backend
+cli:screen status	cli_subcommand	hermes_cli/subcommands/computer_use_screen.py	none		upstream hermes_cli/subcommands/computer_use_screen.py; needs computer-use backend
+cli:screen stop	cli_subcommand	hermes_cli/subcommands/computer_use_screen.py	none		upstream hermes_cli/subcommands/computer_use_screen.py; needs computer-use backend
+cli:secrets	cli_subcommand	hermes_cli/subcommands/secrets.py	none		upstream hermes_cli/subcommands/secrets.py; needs secret sources
+cli:secrets bitwarden	cli_subcommand	hermes_cli/subcommands/secrets.py	none		upstream hermes_cli/subcommands/secrets.py; needs secret sources
+cli:secrets onepassword	cli_subcommand	hermes_cli/subcommands/secrets.py	none		upstream hermes_cli/subcommands/secrets.py; needs secret sources
+cli:security	cli_subcommand	hermes_cli/subcommands/security.py	none		upstream hermes_cli/subcommands/security.py; needs security/redaction
+cli:security audit	cli_subcommand	hermes_cli/subcommands/security.py	none		upstream hermes_cli/subcommands/security.py; needs security/redaction
+cli:serve	cli_subcommand	hermes_cli/subcommands/dashboard.py	none		upstream hermes_cli/subcommands/dashboard.py; needs web client + gateway
 cli:sessions	cli_subcommand	hermes_cli/subcommands/sessions.py	partial	crates/cli/src/main.rs	
-cli:sessions archive	cli_subcommand	hermes_cli/subcommands/sessions.py	none		
-cli:sessions clean-markers	cli_subcommand	hermes_cli/subcommands/sessions.py	none		
-cli:sessions delete	cli_subcommand	hermes_cli/subcommands/sessions.py	none		
-cli:sessions export	cli_subcommand	hermes_cli/subcommands/sessions.py	none		
-cli:sessions import	cli_subcommand	hermes_cli/subcommands/sessions.py	none		
+cli:sessions archive	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
+cli:sessions clean-markers	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
+cli:sessions delete	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
+cli:sessions export	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
+cli:sessions import	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
 cli:sessions list	cli_subcommand	hermes_cli/subcommands/sessions.py	partial	crates/cli/src/main.rs	
-cli:sessions optimize	cli_subcommand	hermes_cli/subcommands/sessions.py	none		
-cli:sessions optimize-storage	cli_subcommand	hermes_cli/subcommands/sessions.py	none		
-cli:sessions pin	cli_subcommand	hermes_cli/subcommands/sessions.py	none		
-cli:sessions pinned	cli_subcommand	hermes_cli/subcommands/sessions.py	none		
-cli:sessions prune	cli_subcommand	hermes_cli/subcommands/sessions.py	none		
-cli:sessions recover	cli_subcommand	hermes_cli/subcommands/sessions.py	none		
-cli:sessions repair	cli_subcommand	hermes_cli/subcommands/sessions.py	none		
-cli:sessions repair-profiles	cli_subcommand	hermes_cli/subcommands/sessions.py	none		
-cli:sessions repair-prompts	cli_subcommand	hermes_cli/subcommands/sessions.py	none		
-cli:sessions repair-routing	cli_subcommand	hermes_cli/subcommands/sessions.py	none		
-cli:sessions retitle-skills	cli_subcommand	hermes_cli/subcommands/sessions.py	none		
-cli:sessions set-journal-mode	cli_subcommand	hermes_cli/subcommands/sessions.py	none		
-cli:sessions stats	cli_subcommand	hermes_cli/subcommands/sessions.py	none		
-cli:sessions unpin	cli_subcommand	hermes_cli/subcommands/sessions.py	none		
-cli:setup	cli_subcommand	hermes_cli/subcommands/setup.py	none		
+cli:sessions optimize	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
+cli:sessions optimize-storage	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
+cli:sessions pin	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
+cli:sessions pinned	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
+cli:sessions prune	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
+cli:sessions recover	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
+cli:sessions repair	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
+cli:sessions repair-profiles	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
+cli:sessions repair-prompts	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
+cli:sessions repair-routing	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
+cli:sessions retitle-skills	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
+cli:sessions set-journal-mode	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
+cli:sessions stats	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
+cli:sessions unpin	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
+cli:setup	cli_subcommand	hermes_cli/subcommands/setup.py	none		upstream hermes_cli/subcommands/setup.py; needs config crate + providers auth
 cli:skills	cli_subcommand	hermes_cli/subcommands/skills.py	partial	crates/cli/src/main.rs	
-cli:skills audit	cli_subcommand	hermes_cli/subcommands/skills.py	none		
-cli:skills browse	cli_subcommand	hermes_cli/subcommands/skills.py	none		
-cli:skills check	cli_subcommand	hermes_cli/subcommands/skills.py	none		
-cli:skills config	cli_subcommand	hermes_cli/subcommands/skills.py	none		
-cli:skills diff	cli_subcommand	hermes_cli/subcommands/skills.py	none		
+cli:skills audit	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
+cli:skills browse	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
+cli:skills check	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
+cli:skills config	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
+cli:skills diff	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
 cli:skills inspect	cli_subcommand	hermes_cli/subcommands/skills.py	partial	crates/cli/src/main.rs	
-cli:skills install	cli_subcommand	hermes_cli/subcommands/skills.py	none		
+cli:skills install	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
 cli:skills list	cli_subcommand	hermes_cli/subcommands/skills.py	partial	crates/cli/src/main.rs	
-cli:skills list-modified	cli_subcommand	hermes_cli/subcommands/skills.py	none		
-cli:skills opt-in	cli_subcommand	hermes_cli/subcommands/skills.py	none		
-cli:skills opt-out	cli_subcommand	hermes_cli/subcommands/skills.py	none		
-cli:skills publish	cli_subcommand	hermes_cli/subcommands/skills.py	none		
-cli:skills repair-official	cli_subcommand	hermes_cli/subcommands/skills.py	none		
-cli:skills reset	cli_subcommand	hermes_cli/subcommands/skills.py	none		
-cli:skills search	cli_subcommand	hermes_cli/subcommands/skills.py	none		
-cli:skills snapshot	cli_subcommand	hermes_cli/subcommands/skills.py	none		
-cli:skills snapshot export	cli_subcommand	hermes_cli/subcommands/skills.py	none		
-cli:skills snapshot import	cli_subcommand	hermes_cli/subcommands/skills.py	none		
-cli:skills tap	cli_subcommand	hermes_cli/subcommands/skills.py	none		
-cli:skills tap add	cli_subcommand	hermes_cli/subcommands/skills.py	none		
-cli:skills tap list	cli_subcommand	hermes_cli/subcommands/skills.py	none		
-cli:skills tap remove	cli_subcommand	hermes_cli/subcommands/skills.py	none		
-cli:skills trust	cli_subcommand	hermes_cli/subcommands/skills.py	none		
-cli:skills uninstall	cli_subcommand	hermes_cli/subcommands/skills.py	none		
-cli:skills untrust	cli_subcommand	hermes_cli/subcommands/skills.py	none		
-cli:skills update	cli_subcommand	hermes_cli/subcommands/skills.py	none		
-cli:skin	cli_subcommand	hermes_cli/subcommands/skin.py	none		
-cli:skin list	cli_subcommand	hermes_cli/subcommands/skin.py	none		
-cli:skin set	cli_subcommand	hermes_cli/subcommands/skin.py	none		
-cli:skin use	cli_subcommand	hermes_cli/subcommands/skin.py	none		
-cli:slack	cli_subcommand	hermes_cli/subcommands/slack.py	none		
-cli:slack manifest	cli_subcommand	hermes_cli/subcommands/slack.py	none		
-cli:status	cli_subcommand	hermes_cli/subcommands/status.py	none		
-cli:tools	cli_subcommand	hermes_cli/subcommands/tools.py	none		
-cli:tools disable	cli_subcommand	hermes_cli/subcommands/tools.py	none		
-cli:tools enable	cli_subcommand	hermes_cli/subcommands/tools.py	none		
-cli:tools list	cli_subcommand	hermes_cli/subcommands/tools.py	none		
-cli:tools post-setup	cli_subcommand	hermes_cli/subcommands/tools.py	none		
-cli:uninstall	cli_subcommand	hermes_cli/subcommands/uninstall.py	none		
-cli:update	cli_subcommand	hermes_cli/subcommands/update.py	none		
-cli:usage	cli_subcommand	hermes_cli/subcommands/usage.py	none		
-cli:vault	cli_subcommand	hermes_cli/subcommands/vault.py	none		
-cli:verify	cli_subcommand	hermes_cli/subcommands/verify.py	none		
-cli:webapp	cli_subcommand	hermes_cli/subcommands/webapp.py	none		
-cli:webhook	cli_subcommand	hermes_cli/subcommands/webhook.py	none		
-cli:webhook list	cli_subcommand	hermes_cli/subcommands/webhook.py	none		
-cli:webhook remove	cli_subcommand	hermes_cli/subcommands/webhook.py	none		
-cli:webhook subscribe	cli_subcommand	hermes_cli/subcommands/webhook.py	none		
-cli:webhook test	cli_subcommand	hermes_cli/subcommands/webhook.py	none		
-cli:whatsapp	cli_subcommand	hermes_cli/subcommands/whatsapp.py	none		
-cli:whatsapp-cloud	cli_subcommand	hermes_cli/subcommands/whatsapp.py	none		
-cli:worktree	cli_subcommand	hermes_cli/subcommands/worktree.py	none		
-cli:worktree list	cli_subcommand	hermes_cli/subcommands/worktree.py	none		
-cli:worktree prune	cli_subcommand	hermes_cli/subcommands/worktree.py	none		
-cli:worktree restore	cli_subcommand	hermes_cli/subcommands/worktree.py	none		
+cli:skills list-modified	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
+cli:skills opt-in	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
+cli:skills opt-out	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
+cli:skills publish	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
+cli:skills repair-official	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
+cli:skills reset	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
+cli:skills search	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
+cli:skills snapshot	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
+cli:skills snapshot export	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
+cli:skills snapshot import	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
+cli:skills tap	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
+cli:skills tap add	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
+cli:skills tap list	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
+cli:skills tap remove	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
+cli:skills trust	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
+cli:skills uninstall	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
+cli:skills untrust	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
+cli:skills update	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
+cli:skin	cli_subcommand	hermes_cli/subcommands/skin.py	none		upstream hermes_cli/subcommands/skin.py; needs agent runtime/CLI infra
+cli:skin list	cli_subcommand	hermes_cli/subcommands/skin.py	none		upstream hermes_cli/subcommands/skin.py; needs agent runtime/CLI infra
+cli:skin set	cli_subcommand	hermes_cli/subcommands/skin.py	none		upstream hermes_cli/subcommands/skin.py; needs agent runtime/CLI infra
+cli:skin use	cli_subcommand	hermes_cli/subcommands/skin.py	none		upstream hermes_cli/subcommands/skin.py; needs agent runtime/CLI infra
+cli:slack	cli_subcommand	hermes_cli/subcommands/slack.py	none		upstream hermes_cli/subcommands/slack.py; needs platforms crate
+cli:slack manifest	cli_subcommand	hermes_cli/subcommands/slack.py	none		upstream hermes_cli/subcommands/slack.py; needs platforms crate
+cli:status	cli_subcommand	hermes_cli/subcommands/status.py	none		upstream hermes_cli/subcommands/status.py; needs agent runtime/CLI infra
+cli:tools	cli_subcommand	hermes_cli/subcommands/tools.py	none		upstream hermes_cli/subcommands/tools.py; needs Tool registry
+cli:tools disable	cli_subcommand	hermes_cli/subcommands/tools.py	none		upstream hermes_cli/subcommands/tools.py; needs Tool registry
+cli:tools enable	cli_subcommand	hermes_cli/subcommands/tools.py	none		upstream hermes_cli/subcommands/tools.py; needs Tool registry
+cli:tools list	cli_subcommand	hermes_cli/subcommands/tools.py	none		upstream hermes_cli/subcommands/tools.py; needs Tool registry
+cli:tools post-setup	cli_subcommand	hermes_cli/subcommands/tools.py	none		upstream hermes_cli/subcommands/tools.py; needs Tool registry
+cli:uninstall	cli_subcommand	hermes_cli/subcommands/uninstall.py	none		upstream hermes_cli/subcommands/uninstall.py; needs installer/ops
+cli:update	cli_subcommand	hermes_cli/subcommands/update.py	none		upstream hermes_cli/subcommands/update.py; needs installer/ops
+cli:usage	cli_subcommand	hermes_cli/subcommands/usage.py	none		upstream hermes_cli/subcommands/usage.py; needs agent runtime/CLI infra
+cli:vault	cli_subcommand	hermes_cli/subcommands/vault.py	none		upstream hermes_cli/subcommands/vault.py; needs vault backends
+cli:verify	cli_subcommand	hermes_cli/subcommands/verify.py	none		upstream hermes_cli/subcommands/verify.py; needs agent runtime/CLI infra
+cli:webapp	cli_subcommand	hermes_cli/subcommands/webapp.py	none		upstream hermes_cli/subcommands/webapp.py; needs web client
+cli:webhook	cli_subcommand	hermes_cli/subcommands/webhook.py	none		upstream hermes_cli/subcommands/webhook.py; needs gateway webhooks
+cli:webhook list	cli_subcommand	hermes_cli/subcommands/webhook.py	none		upstream hermes_cli/subcommands/webhook.py; needs gateway webhooks
+cli:webhook remove	cli_subcommand	hermes_cli/subcommands/webhook.py	none		upstream hermes_cli/subcommands/webhook.py; needs gateway webhooks
+cli:webhook subscribe	cli_subcommand	hermes_cli/subcommands/webhook.py	none		upstream hermes_cli/subcommands/webhook.py; needs gateway webhooks
+cli:webhook test	cli_subcommand	hermes_cli/subcommands/webhook.py	none		upstream hermes_cli/subcommands/webhook.py; needs gateway webhooks
+cli:whatsapp	cli_subcommand	hermes_cli/subcommands/whatsapp.py	none		upstream hermes_cli/subcommands/whatsapp.py; needs platforms crate
+cli:whatsapp-cloud	cli_subcommand	hermes_cli/subcommands/whatsapp.py	none		upstream hermes_cli/subcommands/whatsapp.py; needs platforms crate
+cli:worktree	cli_subcommand	hermes_cli/subcommands/worktree.py	none		upstream hermes_cli/subcommands/worktree.py; needs exec/worktree support
+cli:worktree list	cli_subcommand	hermes_cli/subcommands/worktree.py	none		upstream hermes_cli/subcommands/worktree.py; needs exec/worktree support
+cli:worktree prune	cli_subcommand	hermes_cli/subcommands/worktree.py	none		upstream hermes_cli/subcommands/worktree.py; needs exec/worktree support
+cli:worktree restore	cli_subcommand	hermes_cli/subcommands/worktree.py	none		upstream hermes_cli/subcommands/worktree.py; needs exec/worktree support
