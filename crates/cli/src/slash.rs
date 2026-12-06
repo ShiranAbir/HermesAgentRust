@@ -52,6 +52,7 @@ const PORTED: &[&str] = &[
     "save",
     "retry",
     "undo",
+    "skills",
 ];
 
 pub fn is_ported(def: &CommandDef) -> bool {

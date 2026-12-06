@@ -10,8 +10,9 @@
 //! skill. Writes land through a temporary file and a rename. Not ported: the curator and
 //! background-review guards, the usage and audit ledgers, `skills.create_dir` and external
 //! skill roots, the advisory skill linter, upstream's `skills_guard` scanner (the opt-in
-//! `skills.guard_agent_created` scan reuses the memory threat patterns instead) and the
-//! `/skills pending` review commands for staged writes.
+//! `skills.guard_agent_created` scan reuses the memory threat patterns instead). The
+//! `/skills pending|approve|reject|diff` review of staged writes lives in `skill_review`
+//! and replays through [`SkillManage::apply_pending`].
 
 use std::ffi::OsStr;
 use std::io::{Read, Write};
@@ -785,6 +786,33 @@ fn gist(op: &Op) -> String {
     }
 }
 
+type Staged = std::collections::HashMap<String, std::collections::HashMap<String, String>>;
+
+/// Python `repr` of a string, for the diff note on a patch with nothing to patch.
+fn py_repr(text: &str) -> String {
+    let quote = if text.contains('\'') && !text.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
+    let mut out = String::from(quote);
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c == quote => {
+                out.push('\\');
+                out.push(c);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push(quote);
+    out
+}
+
 fn config_truthy(value: Option<&Value>, strings: &[&str]) -> bool {
     match value {
         Some(Value::Bool(flag)) => *flag,
@@ -798,6 +826,8 @@ fn config_truthy(value: Option<&Value>, strings: &[&str]) -> bool {
 pub struct SkillManage {
     profile: PathBuf,
     skills: SkillsTool,
+    /// Set while replaying an approved staged write so the gate does not stage it again.
+    bypass: bool,
 }
 
 impl SkillManage {
@@ -805,11 +835,195 @@ impl SkillManage {
         Self {
             profile: profile.to_owned(),
             skills: SkillsTool::new(profile),
+            bypass: false,
+        }
+    }
+
+    /// Replay a staged payload through the normal validated write path with the gate bypassed
+    /// (upstream `apply_skill_pending`). Returns the tool's JSON result.
+    pub fn apply_pending(profile: &Path, payload: &Value) -> String {
+        let mut manage = Self::new(profile);
+        manage.bypass = true;
+        manage.invoke(payload, false)
+    }
+
+    /// Upstream `skill_pending_diff`: the full content of a create, or a unified diff against
+    /// the file an edit, patch or write_file would change.
+    pub fn pending_diff(&self, record: &Value) -> String {
+        let payload = record.get("payload").unwrap_or(&Value::Null);
+        self.diff_op(payload, &mut std::collections::HashMap::new())
+    }
+
+    fn diff_op(&self, payload: &Value, staged: &mut Staged) -> String {
+        let get = |key: &str| payload.get(key).and_then(Value::as_str).unwrap_or("");
+        let (action, name) = (get("action"), get("name"));
+        if action == "batch" {
+            return self.batch_diff(payload);
+        }
+        if action == "create" {
+            return get("content").to_owned();
+        }
+        if !matches!(action, "edit" | "patch" | "write_file") {
+            return match action {
+                "remove_file" => {
+                    format!("remove file: {} from skill '{name}'", get("file_path"))
+                }
+                "delete" => format!("delete skill '{name}'"),
+                other => format!("({other} on '{name}')"),
+            };
+        }
+        let label = if action == "edit" {
+            "SKILL.md".to_owned()
+        } else {
+            Some(get("file_path"))
+                .filter(|p| !p.is_empty())
+                .unwrap_or("SKILL.md")
+                .to_owned()
+        };
+        let current = self.staged_base(name, &label, staged);
+        let new = if action == "patch" {
+            let (old, new) = (get("old_string"), get("new_string"));
+            if current.is_empty() {
+                format!("(patch {} \u{2192} {})", py_repr(old), py_repr(new))
+            } else {
+                let all = payload.get("replace_all").is_some_and(truthy);
+                match crate::patch::patch_text(&current, old, new, all) {
+                    Ok(patched) => patched.text,
+                    Err(error) => return format!("(patch would fail: {error})"),
+                }
+            }
+        } else {
+            get(if action == "edit" {
+                "content"
+            } else {
+                "file_content"
+            })
+            .to_owned()
+        };
+        let text_diff = similar::TextDiff::from_lines(current.as_str(), new.as_str());
+        let mut out = String::new();
+        for hunk in text_diff.unified_diff().iter_hunks() {
+            if out.is_empty() {
+                out.push_str(&format!("--- a/{label}\n+++ b/{label}\n"));
+            }
+            out.push_str(&format!("{}\n", hunk.header()));
+            for change in hunk.iter_changes() {
+                out.push(match change.tag() {
+                    similar::ChangeTag::Equal => ' ',
+                    similar::ChangeTag::Delete => '-',
+                    similar::ChangeTag::Insert => '+',
+                });
+                out.push_str(change.value());
+            }
+        }
+        if out.is_empty() {
+            "(no textual change)".to_owned()
+        } else {
+            out
+        }
+    }
+
+    /// What an op diffs against: content earlier ops of the batch left, else the file on disk.
+    fn staged_base(&self, name: &str, label: &str, staged: &Staged) -> String {
+        if let Some(content) = staged.get(name).and_then(|files| files.get(label)) {
+            return content.clone();
+        }
+        let parts = Self::rel_parts(label);
+        if parts.iter().any(|p| p == "..") || parts.is_empty() {
+            return String::new();
+        }
+        let read = || -> Option<String> {
+            let rel = self.skills.find(name)?;
+            let skill = self.open_skill(&rel).ok()?;
+            let parent = walk(&skill, &parts[..parts.len() - 1], false).ok()?;
+            read_text(&parent, &parts[parts.len() - 1]).ok()?
+        };
+        read().unwrap_or_default()
+    }
+
+    fn fold_staged(&self, staged: &mut Staged, op: &Value) {
+        let get = |key: &str| op.get(key).and_then(Value::as_str).unwrap_or("");
+        let (action, name) = (get("action"), get("name"));
+        if name.is_empty() {
+            return;
+        }
+        let label = if action == "edit" {
+            "SKILL.md"
+        } else {
+            Some(get("file_path"))
+                .filter(|p| !p.is_empty())
+                .unwrap_or("SKILL.md")
+        };
+        match action {
+            "delete" => {
+                staged.remove(name);
+            }
+            "create" | "edit" => {
+                staged
+                    .entry(name.to_owned())
+                    .or_default()
+                    .insert("SKILL.md".to_owned(), get("content").to_owned());
+            }
+            "write_file" => {
+                staged
+                    .entry(name.to_owned())
+                    .or_default()
+                    .insert(label.to_owned(), get("file_content").to_owned());
+            }
+            "patch" => {
+                let base = self.staged_base(name, label, staged);
+                let all = op.get("replace_all").is_some_and(truthy);
+                if let Ok(patched) =
+                    crate::patch::patch_text(&base, get("old_string"), get("new_string"), all)
+                {
+                    staged
+                        .entry(name.to_owned())
+                        .or_default()
+                        .insert(label.to_owned(), patched.text);
+                }
+            }
+            "remove_file" => {
+                if let Some(files) = staged.get_mut(name) {
+                    files.remove(label);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn batch_diff(&self, payload: &Value) -> String {
+        let ops: Vec<&Value> = payload
+            .get("operations")
+            .and_then(Value::as_array)
+            .map(|list| list.iter().filter(|op| op.is_object()).collect())
+            .unwrap_or_default();
+        let mut staged = Staged::new();
+        let mut parts = Vec::new();
+        for (index, op) in ops.iter().enumerate() {
+            let parsed = Op::from_value(op, None);
+            let diff = self.diff_op(op, &mut staged);
+            parts.push(format!(
+                "## op {}/{}: {}\n\n{diff}",
+                index + 1,
+                ops.len(),
+                gist(&parsed)
+            ));
+            self.fold_staged(&mut staged, op);
+        }
+        if parts.is_empty() {
+            "(empty batch)".to_owned()
+        } else {
+            parts.join("\n\n")
         }
     }
 
     pub fn definition(&self) -> Value {
         definition(self.skills.index_desc_limit())
+    }
+
+    /// Whether `skills.write_approval` currently gates writes.
+    pub fn write_approval_enabled(&self) -> bool {
+        config_truthy(self.setting("write_approval").as_ref(), &TRUTHY_STRINGS)
     }
 
     fn setting(&self, key: &str) -> Option<Value> {
@@ -902,7 +1116,7 @@ impl SkillManage {
         {
             return None;
         }
-        if !config_truthy(self.setting("write_approval").as_ref(), &TRUTHY_STRINGS) {
+        if self.bypass || !config_truthy(self.setting("write_approval").as_ref(), &TRUTHY_STRINGS) {
             return None;
         }
         let id = self.stage(payload, gist);

@@ -318,7 +318,12 @@ Track the port against Nous Research Hermes Agent at
     delete; atomic batches with rollback; no-follow path and symlink protection; size and
     frontmatter validation; `skills.write_approval` staging; opt-in scan; `SKILLS_GUIDANCE`).
     Open: curator/background-review guards, usage and audit ledgers, `skills.create_dir` and
-    external roots, the skill linter and `skills_guard` scanner, `/skills pending` review.
+    external roots, the skill linter and `skills_guard` scanner.
+  - [x] Review staged skill writes in the interactive CLI: `/skills pending|approve|reject|diff|approval`
+    (aliases apply, deny, drop, mode; `all` targets). Approval replays through the validated,
+    symlink-safe `skill_manage` path. Open: the gateway `/skills` review (gate-off notice, diff
+    truncation), `/memory` review, persisting `approval on|off` in-session, `[auto]` background
+    origin, `hermes skills` hub subcommands (upstream has no pending CLI subcommands).
   - [x] Filter the local catalog by source and profile skill enablement.
   - [x] List configured MCP servers from the selected profile without contacting them.
 - [ ] **Client rewrites.** Port the TUI, dashboard, and desktop shell using the
