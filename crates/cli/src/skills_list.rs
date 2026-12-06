@@ -170,12 +170,11 @@ fn read_skill_preview(profile_root: &Path, relative: &str) -> Result<String> {
     let content = content.trim_start_matches('\u{feff}');
     let mut preview = String::new();
     let mut preview_chars = 0;
-    let mut lines = 0;
-    for line in content.lines().take(MAX_PREVIEW_LINES) {
+    for (line_index, line) in content.lines().take(MAX_PREVIEW_LINES).enumerate() {
         if preview_chars >= MAX_PREVIEW_CHARS {
             break;
         }
-        if lines > 0 {
+        if line_index > 0 {
             preview.push('\n');
             preview_chars += 1;
             if preview_chars >= MAX_PREVIEW_CHARS {
@@ -186,7 +185,6 @@ fn read_skill_preview(profile_root: &Path, relative: &str) -> Result<String> {
         let piece = line.chars().take(remaining).collect::<String>();
         preview_chars += piece.chars().count();
         preview.push_str(&piece);
-        lines += 1;
     }
     if content.lines().count() > MAX_PREVIEW_LINES || content.chars().count() > MAX_PREVIEW_CHARS {
         preview.push_str("\n... (preview truncated)");
