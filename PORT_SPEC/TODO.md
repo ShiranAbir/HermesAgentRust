@@ -119,8 +119,10 @@ Track the port against Nous Research Hermes Agent at
       Firecrawl backend (`FIRECRAWL_API_KEY` / `FIRECRAWL_API_URL`): schemas, SSRF and
       secret-URL gates, char budget with head+tail truncation, base64 image placeholders,
       binary-page detection, redaction, `--toolset web` and gateway `platform_toolsets`.
-      Other backends (Tavily, Exa, Parallel, Perplexity, Keenable, SearXNG, Brave, DDGS,
-      Nous gateway), the website blocklist, result caches and the keyless rescue ring remain open.
+      Also Tavily, Perplexity, Exa, Parallel, Keenable, SearXNG and Brave (free) with
+      `web.backend` / `web.search_backend` / `web.extract_backend` selection and autodetect.
+      DDGS, xAI, OpenAI-native, the Nous gateway, keyless tiers, the website blocklist and
+      result caches remain open.
     - [x] Port the foreground `terminal` tool on the local backend: schema, workspace
       cwd scope, timeout with process-group kill, truncation and redaction, dangerous
       command detection (subset), approval flow, and unknown-effect recovery.

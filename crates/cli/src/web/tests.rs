@@ -110,6 +110,7 @@ fn web(api_url: Option<String>, key: Option<&str>) -> Web {
         api_key: key.map(str::to_owned),
         api_url,
         allow_private: false,
+        ..Settings::default()
     })
 }
 
@@ -508,7 +509,7 @@ async fn the_web_toolset_offers_both_tools_as_replay_safe_reads() {
 #[test]
 fn settings_come_from_the_environment_names_upstream_uses() {
     let none = Settings::default();
-    assert!(!none.configured());
+    assert!(!none.firecrawl_configured());
     assert_eq!(none.base().unwrap_err(), NOT_CONFIGURED);
     let cloud = Settings {
         api_key: Some("k".to_owned()),
