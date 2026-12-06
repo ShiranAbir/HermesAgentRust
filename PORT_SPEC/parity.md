@@ -443,12 +443,46 @@ shell startup files (`tools/file_tools_write_guards.py::
 _check_approval_required_write`) and write ordinary workspace files without
 asking. Rust refuses ordinary writes unless a setting approves them, and
 hard-denies `.ssh` and the startup filenames regardless of settings. Rust words
-its own refusal. `hermes chat` has no interactive mode, so there is no terminal
-prompt to port; the gateway prompts on streamed requests and resolves buffered
+its own refusal. `hermes chat` without `-q` is interactive and prompts on the
+terminal (see "Interactive chat"); the gateway prompts on streamed requests and resolves buffered
 ones from `approvals.unattended_mode`. An explicit `cron run` resolves them
 from `approvals.cron_mode`, which upstream evaluates ahead of a platform marker
 (`approval/gate.py::_unattended_contexts`). Rust cron runs expose no workspace
 tools yet, so the wiring is covered by unit tests of the mode selection.
+
+### Interactive chat
+
+`hermes chat` without `-q` (or `--retry`) is a minimal line-oriented session,
+not upstream's prompt_toolkit TUI. It reads one user turn per stdin line (blank
+lines skipped), streams each reply, keeps one session across turns (`--resume`
+continues an existing one), and ends at EOF, `/exit` or `/quit`. A `> ` prompt
+is printed to stderr only when stdin is a terminal, so piped stdin works for
+tests and scripts. A failed turn prints `Error: ...` to stderr and the session
+continues. Ctrl-C cancels the running turn.
+
+Workspace `write_file`/`patch` and flagged `terminal` commands prompt with the
+classic CLI's plain `input()` surface (`approval/prompt.py::_ask_human`, strings
+from `locales/en.yaml`): the `DANGEROUS COMMAND` header, a `[o]nce | [s]ession |
+[a]lways | [d]eny` menu (`[o]nce | [d]eny` when the handler grants one call
+only), `o/once`, `s/session`, `a/always` answers, anything else (including an
+empty line) deny, and the `Allowed once`, `Allowed for this session`, `Added to
+permanent allowlist`, `Denied` confirmations. EOF at the prompt prints
+`Cancelled` and blocks the call. `approvals.timeout` bounds the wait; on expiry
+the `No answer in 5 minutes` notice prints and the call is blocked as timed
+out. `always` persists a per-profile grant (`approvals list`). yolo and
+`approvals.mode: off` approve without asking, as in the gateway path.
+
+```sh
+cargo test --locked -p hermes-cli --test interactive_chat
+```
+
+Gaps: every slash command except `/exit` and `/quit` (an unsupported one prints
+a notice and is not sent to the model; `/quit --delete` is not ported); the
+prompt_toolkit panel callback, spinner pause, history, and multi-line input;
+the prompt shows only the handler's description (upstream also prints the raw
+command line); the human wait is not excluded from the turn deadline (an
+interactive turn has a one-hour deadline instead); a late answer typed after a
+timeout is read as the next user turn.
 
 `hermes --profile NAME approvals import-allowlist --source CONFIG.yaml` copies
 the upstream profile's `command_allowlist` (`approval/gate.py::

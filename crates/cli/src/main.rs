@@ -7,6 +7,7 @@ mod cron_tick;
 mod directory;
 mod fixture;
 mod gateway;
+mod interactive;
 mod mcp_list;
 mod memory_tool;
 mod model;
@@ -59,9 +60,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
-    /// Run a model turn.
+    /// Run a model turn, or a line-oriented interactive session without `-q`.
     Chat {
-        #[arg(short, long, required_unless_present = "retry")]
+        #[arg(short, long)]
         query: Option<String>,
         /// Retry the last unanswered input in the resumed session.
         #[arg(long, requires = "resume", conflicts_with = "query")]
@@ -373,7 +374,7 @@ async fn main() -> Result<()> {
     match cli.action {
         Action::Chat {
             query,
-            retry: _,
+            retry,
             resume,
             fixture,
             model,
@@ -473,57 +474,34 @@ async fn main() -> Result<()> {
                     }
                 }
             };
-            let input = query.map_or(TurnInput::Retry, TurnInput::New);
-            let mut session = SqliteSession::open(root, id, is_resume)
+            let mut session = SqliteSession::open(root.clone(), id, is_resume)
                 .await
                 .map_err(anyhow::Error::from_boxed)
                 .context("open session")?;
-            let cancel = CancellationToken::new();
-            let interrupt = cancel.clone();
-            let signal = tokio::spawn(async move {
-                if tokio::signal::ctrl_c().await.is_ok() {
-                    interrupt.cancel();
-                }
-            });
-            let (sender, receiver) = mpsc::channel(32);
-            let run = run_turn(
-                &mut session,
-                &mut model,
-                &tools,
-                input,
-                sender,
-                cancel,
-                TurnLimits {
+            if query.is_none() && !retry {
+                interactive::run(interactive::Setup {
+                    root,
+                    session,
+                    model,
+                    tools,
                     max_model_calls,
-                    timeout: Duration::from_secs(60),
                     compaction,
-                },
-            );
-            let output = tokio::task::spawn_blocking(move || render(receiver, json));
-            let (result, output) = tokio::join!(run, output);
-            signal.abort();
-            match result {
-                Ok(committed) => {
-                    let label = committed.session_id.as_str().escape_debug().to_string();
-                    let output_error = || format!("session {label} committed, then output failed");
-                    output
-                        .with_context(output_error)?
-                        .with_context(output_error)?;
-                    write_event(
-                        TurnEvent::Committed {
-                            session_id: committed.session_id,
-                            response: committed.response,
-                        },
-                        json,
-                    )
-                    .with_context(output_error)?;
-                }
-                Err(error) => {
-                    output??;
-                    let id = session.id().as_str().escape_debug();
-                    return Err(anyhow::Error::from(error))
-                        .with_context(|| format!("session {id}"));
-                }
+                    json,
+                })
+                .await?;
+            } else {
+                let input = query.map_or(TurnInput::Retry, TurnInput::New);
+                run_one_turn(
+                    &mut session,
+                    &mut model,
+                    &tools,
+                    input,
+                    max_model_calls,
+                    Duration::from_secs(60),
+                    compaction,
+                    json,
+                )
+                .await?;
             }
         }
         Action::Compaction {
@@ -753,6 +731,66 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_one_turn(
+    session: &mut SqliteSession,
+    model: &mut ChatModel,
+    tools: &impl hermes_runtime::ToolDispatcher,
+    input: TurnInput,
+    max_model_calls: usize,
+    timeout: Duration,
+    compaction: Option<hermes_runtime::compaction::CompactionPolicy>,
+    json: bool,
+) -> Result<()> {
+    let cancel = CancellationToken::new();
+    let interrupt = cancel.clone();
+    let signal = tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            interrupt.cancel();
+        }
+    });
+    let (sender, receiver) = mpsc::channel(32);
+    let run = run_turn(
+        session,
+        model,
+        tools,
+        input,
+        sender,
+        cancel,
+        TurnLimits {
+            max_model_calls,
+            timeout,
+            compaction,
+        },
+    );
+    let output = tokio::task::spawn_blocking(move || render(receiver, json));
+    let (result, output) = tokio::join!(run, output);
+    signal.abort();
+    match result {
+        Ok(committed) => {
+            let label = committed.session_id.as_str().escape_debug().to_string();
+            let output_error = || format!("session {label} committed, then output failed");
+            output
+                .with_context(output_error)?
+                .with_context(output_error)?;
+            write_event(
+                TurnEvent::Committed {
+                    session_id: committed.session_id,
+                    response: committed.response,
+                },
+                json,
+            )
+            .with_context(output_error)?;
+            Ok(())
+        }
+        Err(error) => {
+            output??;
+            let id = session.id().as_str().escape_debug();
+            Err(anyhow::Error::from(error)).with_context(|| format!("session {id}"))
+        }
+    }
 }
 
 fn show_profile(profiles: &Profiles, name: &str) -> Result<()> {
