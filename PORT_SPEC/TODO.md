@@ -94,7 +94,12 @@ Track the port against Nous Research Hermes Agent at
     - [x] Port the foreground `terminal` tool on the local backend: schema, workspace
       cwd scope, timeout with process-group kill, truncation and redaction, dangerous
       command detection (subset), approval flow, and unknown-effect recovery.
-    - [ ] Terminal gaps: background processes and `process_manage`, PTY, non-local
+    - [x] Port terminal `background=true`, over-cap timeout promotion and the
+      `process_manage` tool (list/poll/log/wait/kill, stdin errors) on the local backend
+      with output caps, process-group kill on kill and on session end. Notifications,
+      watch patterns, heartbeat, `persist_on_release`, handoff and restart
+      persistence are recorded gaps.
+    - [ ] Terminal gaps: PTY and stdin for background processes, non-local
       backends, persistent shell state, the full detection tables, spill files, and
       default `hermes-api-server` exposure (see the parity ledger).
     - [x] Add workspace-scoped `read_file` for UTF-8 text pagination.
