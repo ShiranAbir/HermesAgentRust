@@ -83,6 +83,92 @@ pub struct SessionListingEntry {
     pub last_active: f64,
 }
 
+/// Result of resolving an interactive `/resume` target without acquiring its writer lease.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SessionTargetLookup {
+    NotFound,
+    Resolved(String),
+    AmbiguousPrefix,
+}
+
+/// Resolve a session ID, exact title, or unique ID prefix in the profile's existing database.
+/// This does not create a database or take a session lease; callers still use `SqliteSession::open`
+/// for the authoritative existence check and lease acquisition before switching live state.
+pub fn lookup_session_target(
+    root: &Path,
+    target: &str,
+) -> Result<SessionTargetLookup, AdapterError> {
+    let root = match root.canonicalize() {
+        Ok(path) => path,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(SessionTargetLookup::NotFound);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let path = root.join("sessions.sqlite3");
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_file() => {}
+        Ok(_) => {
+            return Err(io::Error::other("profile session database must be a regular file").into());
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(SessionTargetLookup::NotFound);
+        }
+        Err(error) => return Err(error.into()),
+    }
+    check_local_file(&path)?;
+    let connection = connect(&path)?;
+    let exists: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM messages WHERE session_id = ?1)",
+        [target],
+        |row| row.get(0),
+    )?;
+    if exists {
+        return Ok(SessionTargetLookup::Resolved(target.to_owned()));
+    }
+
+    let has_title: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('session_metadata') WHERE name = 'title')",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_title {
+        let title_id: Option<String> = connection
+            .query_row(
+                "SELECT sm.session_id FROM session_metadata sm \
+                 WHERE sm.title = ?1 AND EXISTS \
+                   (SELECT 1 FROM messages m WHERE m.session_id = sm.session_id) \
+                 ORDER BY sm.started_at DESC, sm.session_id DESC LIMIT 1",
+                [target],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(id) = title_id {
+            return Ok(SessionTargetLookup::Resolved(id));
+        }
+    }
+
+    // Upstream accepts prefixes for canonical local IDs (including TUI epilogue IDs). The
+    // Rust CLI's timestamp IDs use the same unambiguous prefix convention, so accept prefixes
+    // for every nonempty query after exact ID/title matching.
+    let escaped = target
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    let mut statement = connection.prepare(
+        "SELECT session_id FROM messages WHERE session_id LIKE ?1 ESCAPE '\\' \
+         GROUP BY session_id ORDER BY session_id LIMIT 2",
+    )?;
+    let matches = statement
+        .query_map([format!("{escaped}%")], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    match matches.as_slice() {
+        [id] => Ok(SessionTargetLookup::Resolved(id.clone())),
+        [] => Ok(SessionTargetLookup::NotFound),
+        _ => Ok(SessionTargetLookup::AmbiguousPrefix),
+    }
+}
+
 /// List bounded session metadata from an existing Rust profile database without loading message
 /// content or creating a profile/database. SQLite sidecars are rejected so a read cannot trigger
 /// journal recovery or observe a partial WAL snapshot.

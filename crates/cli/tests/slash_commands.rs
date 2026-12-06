@@ -297,6 +297,71 @@ fn resume_exact_id_switches_to_existing_history() {
 }
 
 #[test]
+fn resume_resolves_an_exact_session_title() {
+    let fixture = Fixture::new("{}\n");
+    let target_replies = fixture.replies(&[text("stored answer")]);
+    let target_output = fixture.run(
+        &target_replies,
+        false,
+        "target question\n/title Project notes\n/exit\n",
+    );
+    let target_id = Fixture::sessions(&target_output)[0].clone();
+
+    let continuation = json!({
+        "expected_messages": [
+            {"role":"user", "content":"target question"},
+            {"role":"assistant", "content":"stored answer"},
+            {"role":"user", "content":"continue target"}
+        ],
+        "reply": {"type":"text", "chunks":["continued by title"]}
+    });
+    let replies = fixture.replies(&[continuation]);
+    let output = fixture.run(
+        &replies,
+        false,
+        "/resume Project notes\ncontinue target\n/exit\n",
+    );
+    let out = stdout(&output);
+    assert!(
+        out.contains(&format!("Resumed session {target_id}.")),
+        "{out}"
+    );
+    assert!(out.contains("continued by title"), "{out}");
+    assert_eq!(Fixture::sessions(&output), [target_id]);
+}
+
+#[test]
+fn resume_resolves_a_unique_session_id_prefix() {
+    let fixture = Fixture::new("{}\n");
+    let target_replies = fixture.replies(&[text("stored answer")]);
+    let target_output = fixture.run(&target_replies, false, "target question\n/exit\n");
+    let target_id = Fixture::sessions(&target_output)[0].clone();
+
+    let continuation = json!({
+        "expected_messages": [
+            {"role":"user", "content":"target question"},
+            {"role":"assistant", "content":"stored answer"},
+            {"role":"user", "content":"continue target"}
+        ],
+        "reply": {"type":"text", "chunks":["continued by prefix"]}
+    });
+    let replies = fixture.replies(&[continuation]);
+    let prefix = &target_id[..target_id.len() - 2];
+    let output = fixture.run(
+        &replies,
+        false,
+        &format!("/resume {prefix}\ncontinue target\n/exit\n"),
+    );
+    let out = stdout(&output);
+    assert!(
+        out.contains(&format!("Resumed session {target_id}.")),
+        "{out}"
+    );
+    assert!(out.contains("continued by prefix"), "{out}");
+    assert_eq!(Fixture::sessions(&output), [target_id]);
+}
+
+#[test]
 fn missing_or_locked_resume_target_keeps_current_session_and_creates_no_target() {
     let fixture = Fixture::new("{}\n");
     let missing_replies = fixture.replies(&[json!({
