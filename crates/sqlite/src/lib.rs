@@ -103,7 +103,7 @@ type ImportedSession = (
 );
 
 /// Columns added to `session_metadata` after the lineage slice: (name, SQL type).
-const EXTRA_METADATA_COLUMNS: [(&str, &str); 30] = [
+const EXTRA_METADATA_COLUMNS: [(&str, &str); 31] = [
     ("source", "TEXT"),
     ("title", "TEXT"),
     ("model", "TEXT"),
@@ -134,6 +134,7 @@ const EXTRA_METADATA_COLUMNS: [(&str, &str); 30] = [
     ("origin_json", "TEXT"),
     ("message_count", "INTEGER"),
     ("tool_call_count", "INTEGER"),
+    ("memory_snapshot", "TEXT"),
 ];
 
 /// Read the pinned Python Hermes SQLite session format without opening it for writes.
@@ -1220,6 +1221,45 @@ impl SqliteSession {
         })
         .await?
     }
+}
+
+/// Pin the built-in memory prompt snapshot to a session. The first call for a session
+/// stores `fresh`; every later call returns that stored text unchanged, so a resumed
+/// session keeps the memory it started with while a new session reads current files.
+pub async fn pin_memory_snapshot(
+    root: PathBuf,
+    id: SessionId,
+    fresh: String,
+) -> Result<String, AdapterError> {
+    tokio::task::spawn_blocking(move || {
+        let (root, _) = prepare_profile_layout(&root)?;
+        let mut connection = connect(&root.join("sessions.sqlite3"))?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        initialize_session_schema(&transaction)?;
+        transaction.execute(
+            "INSERT INTO session_metadata(session_id) VALUES (?1) \
+             ON CONFLICT(session_id) DO NOTHING",
+            [id.as_str()],
+        )?;
+        let stored: Option<String> = transaction.query_row(
+            "SELECT memory_snapshot FROM session_metadata WHERE session_id = ?1",
+            [id.as_str()],
+            |row| row.get(0),
+        )?;
+        let pinned = match stored {
+            Some(stored) => stored,
+            None => {
+                transaction.execute(
+                    "UPDATE session_metadata SET memory_snapshot = ?2 WHERE session_id = ?1",
+                    params![id.as_str(), fresh],
+                )?;
+                fresh
+            }
+        };
+        transaction.commit()?;
+        Ok(pinned)
+    })
+    .await?
 }
 
 fn session_lock_name(spelling: &str) -> String {

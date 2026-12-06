@@ -1,6 +1,6 @@
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use clap::ValueEnum;
@@ -9,20 +9,24 @@ use hermes_runtime::{AdapterError, ApprovalDecision, ToolDispatcher, ToolEffect,
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::memory_tool::{self, MemoryStore, Target};
 use crate::terminal::{self, Terminal};
 use crate::write_file::ApprovalContext;
-use crate::{patch, read_file, search_files, todo, workspace::Workspace, write_file};
+use crate::{patch, profiles, read_file, search_files, todo, workspace::Workspace, write_file};
+use hermes_config::memory::MemoryConfig;
 
 #[derive(Clone, Copy, PartialEq, ValueEnum)]
 pub enum Toolset {
     Todo,
     File,
     Terminal,
+    Memory,
 }
 
 enum Tool {
     FixtureEcho,
     TodoList,
+    Memory(Arc<Mutex<MemoryStore>>),
     ReadFile(Arc<Workspace>),
     SearchFiles(Arc<Workspace>),
     WriteFile {
@@ -41,6 +45,7 @@ impl Tool {
         match self {
             Self::FixtureEcho => "fixture_echo",
             Self::TodoList => "todo_list",
+            Self::Memory(_) => "memory",
             Self::ReadFile(_) => "read_file",
             Self::SearchFiles(_) => "search_files",
             Self::WriteFile { .. } => "write_file",
@@ -63,6 +68,7 @@ impl Tool {
                 }
             }),
             Self::TodoList => serde_json::from_str(include_str!("todo_schema.json"))?,
+            Self::Memory(store) => memory_tool::schema(&lock(store).config()),
             Self::ReadFile(_) => json!({
                 "name": self.name(),
                 "description": "Read a UTF-8 text file inside the workspace with line numbers and pagination, or list a directory. File output format: 'LINE_NUM|CONTENT'.",
@@ -127,6 +133,9 @@ impl Tool {
 
 pub struct Tools {
     tools: Vec<Tool>,
+    memory: Option<Arc<Mutex<MemoryStore>>>,
+    /// The session's pinned memory blocks, overriding the freshly loaded ones.
+    frozen_memory: Option<String>,
     context: ApprovalContext,
 }
 
@@ -145,11 +154,17 @@ impl Tools {
         profile: &Path,
     ) -> Self {
         let mut tools = Vec::new();
+        let memory = load_memory(profile);
         if fixture_echo {
             tools.push(Tool::FixtureEcho);
         }
         if toolsets.contains(&Toolset::Todo) {
             tools.push(Tool::TodoList);
+        }
+        if toolsets.contains(&Toolset::Memory)
+            && let Some(store) = &memory
+        {
+            tools.push(Tool::Memory(Arc::clone(store)));
         }
         if let Some(workspace) = workspace {
             let workspace = Arc::new(workspace);
@@ -174,6 +189,8 @@ impl Tools {
         }
         Self {
             tools,
+            memory,
+            frozen_memory: None,
             context: ApprovalContext::SingleQuery,
         }
     }
@@ -190,6 +207,11 @@ impl Tools {
     pub fn in_cron(mut self) -> Self {
         self.context = ApprovalContext::Cron;
         self
+    }
+
+    /// Native tools whose writes need no prompt (upstream's memory write gate is off).
+    pub fn is_ungated_write(&self, call: &ToolCall) -> bool {
+        matches!(self.selected(&call.name), Some(Tool::Memory(_)))
     }
 
     /// The profile whose approval settings govern a workspace write.
@@ -270,6 +292,48 @@ impl Tools {
         }
     }
 
+    /// Guidance text for the system prompt; only when the `memory` tool is offered.
+    pub fn memory_guidance(&self) -> Option<String> {
+        match self.selected("memory") {
+            Some(Tool::Memory(store)) => memory_tool::guidance(&lock(store).config()),
+            _ => None,
+        }
+    }
+
+    /// The blocks to pin to a new session, or `None` when no memory store is enabled.
+    pub fn fresh_memory_snapshot(&self) -> Option<String> {
+        self.memory.as_ref()?;
+        Some(self.memory_blocks().unwrap_or_default())
+    }
+
+    /// Replace the loaded blocks with the session's pinned snapshot.
+    pub fn pin_memory_snapshot(&mut self, snapshot: String) {
+        self.frozen_memory = Some(snapshot);
+    }
+
+    /// The frozen MEMORY.md and USER.md blocks captured when this tool set was built.
+    /// Later writes never change them.
+    pub fn memory_blocks(&self) -> Option<String> {
+        if let Some(frozen) = &self.frozen_memory {
+            return (!frozen.is_empty()).then(|| frozen.clone());
+        }
+        let store = lock(self.memory.as_ref()?);
+        let blocks: Vec<String> = [Target::Memory, Target::User]
+            .into_iter()
+            .filter_map(|target| store.format_for_system_prompt(target))
+            .collect();
+        (!blocks.is_empty()).then(|| blocks.join("\n\n"))
+    }
+
+    /// The system prompt for a turn without request-level system text: persona, memory
+    /// guidance, then the frozen memory blocks.
+    pub fn system_prompt(&self, soul: Option<String>) -> Option<String> {
+        join_prompt(
+            join_prompt(soul, self.memory_guidance()),
+            self.memory_blocks(),
+        )
+    }
+
     pub fn definitions(&self) -> Result<Vec<Value>, serde_json::Error> {
         self.tools.iter().map(|tool| tool.definition()).collect()
     }
@@ -303,6 +367,7 @@ impl ToolDispatcher for Tools {
                     Err(error) => ToolPreparation::Blocked(error.to_string()),
                 });
             }
+            Tool::Memory(_) => return Ok(ToolPreparation::Ready(ToolEffect::External)),
             Tool::Patch { .. } => {
                 return Ok(match patch::preflight(&call.arguments) {
                     Ok(_) => ToolPreparation::Ready(ToolEffect::External),
@@ -330,6 +395,8 @@ impl ToolDispatcher for Tools {
             Some(Tool::WriteFile { profile, .. } | Tool::Patch { profile, .. }) => {
                 write_file::approval(profile.clone(), self.context).await
             }
+            // Upstream's memory write gate is off by default.
+            Some(Tool::Memory(_)) => ApprovalDecision::Approved,
             _ => ApprovalDecision::Unavailable,
         }
     }
@@ -343,6 +410,7 @@ impl ToolDispatcher for Tools {
         match self.selected(&call.name) {
             Some(Tool::FixtureEcho) => echo_text(call).map(str::to_owned),
             Some(Tool::TodoList) => Ok(todo::invoke(&call.arguments, history)),
+            Some(Tool::Memory(store)) => Ok(lock(store).call(&call.arguments)),
             Some(Tool::ReadFile(workspace)) => {
                 read_file::invoke(Arc::clone(workspace), &call.arguments).await
             }
@@ -372,4 +440,33 @@ fn echo_text(call: &ToolCall) -> Result<&str, AdapterError> {
             )
             .into()
         })
+}
+
+fn lock(store: &Mutex<MemoryStore>) -> std::sync::MutexGuard<'_, MemoryStore> {
+    store
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Load the profile's built-in memory when its config enables either store. An unreadable
+/// or malformed config falls back to the defaults, as upstream does.
+fn load_memory(profile: &Path) -> Option<Arc<Mutex<MemoryStore>>> {
+    let config = profiles::read_config(profile)
+        .ok()
+        .and_then(|source| MemoryConfig::parse(&source).ok())
+        .unwrap_or_default();
+    config.any_enabled().then(|| {
+        Arc::new(Mutex::new(MemoryStore::load(
+            profile.join("memories"),
+            config,
+        )))
+    })
+}
+
+/// Join two optional prompt parts with a blank line, dropping empty ones.
+pub fn join_prompt(first: Option<String>, second: Option<String>) -> Option<String> {
+    match (first, second) {
+        (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),
+        (a, b) => a.or(b),
+    }
 }

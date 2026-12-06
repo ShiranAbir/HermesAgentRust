@@ -69,7 +69,7 @@ fn start_gateway(state: &Path, provider: std::net::SocketAddr) -> (ChildGuard, S
     std::fs::create_dir_all(&profile).unwrap();
     std::fs::write(
         profile.join("config.yaml"),
-        format!("model:\n  default: profile-model\n  base_url: http://{provider}/v1/\n"),
+        format!("model:\n  default: profile-model\n  base_url: http://{provider}/v1/\nmemory:\n  memory_enabled: false\n  user_profile_enabled: false\n"),
     )
     .unwrap();
     std::fs::write(profile.join("SOUL.md"), "Persona").unwrap();

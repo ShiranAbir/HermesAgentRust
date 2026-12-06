@@ -1794,3 +1794,47 @@ filter counts, and enabled status from the selected profile. The pinned
 comparison covers explicit empty include filters and legacy disabled settings.
 URLs, commands, headers, and environment values stay out of the output.
 Connection, discovery, subprocess, and tool invocation paths remain open.
+
+## Built-in persistent memory
+
+Upstream sources: `tools/memory_tool.py`, `tools/memory_tool_store.py`,
+`approval/threat_patterns.py`, `agent/system_prompt.py` (`_memory_parts`,
+`_tool_guidance_block`) and `agent/prompt_builder.py` (`build_memory_guidance`).
+
+The `memory` tool (toolset `memory`, `hermes chat --toolset memory`, and by default
+the gateway like `hermes-api-server`) edits `<profile>/memories/MEMORY.md` and
+`USER.md`. Entries are joined by `\n§\n`; limits come from
+`memory.memory_char_limit` (2200) and `memory.user_char_limit` (1375), and
+`memory.memory_enabled` / `memory.user_profile_enabled` (default on) disable a
+store and narrow the schema's target enum. The schema, error texts, and JSON result
+shape (key order, Python separators) follow upstream. Actions are `add`, `patch` and
+`remove`, as a one-item or multi-item `operations` batch or the legacy top-level
+shape; `replace` is refused with upstream's text because the pinned tool no longer
+offers it. Verified behavior: exact-then-typography-folded unique matching with
+closest-entry hints, duplicate adds ignored, batches all-or-nothing against the
+final budget, refusal to empty a store except by one lone remove, overflow errors
+with current entries, the three-failures-per-turn terminal result, drift refusal
+with a `.bak.<ts>` snapshot for oversized free-form text, a whole-store lock,
+atomic writes, and strict-scope injection and exfiltration scanning (including
+invisible Unicode) on adds and patched entries. Poisoned entries already on disk
+become a `[BLOCKED: ...]` placeholder in the prompt snapshot only.
+
+Prompt placement matches upstream's tiers: SOUL.md, then the memory guidance
+(only when the tool is offered), then request system text, then the MEMORY.md
+and USER.md blocks. The blocks are read once when the tool set is built, so a
+write mid-turn changes the files but not the prompt. The blocks are pinned per
+session in `session_metadata.memory_snapshot` (written once, first writer wins):
+a new session reads the files fresh, and a resumed session, CLI or gateway,
+reuses the stored text, so a write in one session reaches only later sessions.
+Chat Completions, Anthropic Messages and Responses all send the same text, and
+the blocks are sent whenever a store is enabled, as upstream does without the tool.
+
+Open gaps: write-approval gating and staged writes, the background-review delete
+gate, NFKC folding in the threat scan (no normalization crate), external memory
+providers, `/memory` commands and nudges, hosted-feature denial, persisting the
+whole system prompt per session (Rust pins only the memory blocks; persona and
+guidance are rebuilt each turn, and cron runs do not pin), upstream's creation of the `memories/` directory at load (Rust creates it on first
+write), error-text length bounding, and following symlinked store files (Rust
+refuses them). Unit tests cover each action and error path; CLI tests cover the
+prompt order for all three adapters, disabled stores, and the frozen snapshot.
+

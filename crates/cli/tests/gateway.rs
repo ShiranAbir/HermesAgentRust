@@ -354,7 +354,7 @@ async fn gateway_chat_completions_uses_profile_provider_and_commits_session() {
     std::fs::create_dir_all(&profile).unwrap();
     std::fs::write(
         profile.join("config.yaml"),
-        format!("model:\n  default: profile-model\n  base_url: http://{provider_addr}/v1/\n"),
+        format!("model:\n  default: profile-model\n  base_url: http://{provider_addr}/v1/\nmemory:\n  memory_enabled: false\n  user_profile_enabled: false\n"),
     )
     .unwrap();
     let stderr_path = state.path().join("gateway.stderr");

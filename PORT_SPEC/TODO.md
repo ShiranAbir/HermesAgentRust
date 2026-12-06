@@ -182,6 +182,13 @@ Track the port against Nous Research Hermes Agent at
   results at public entry points.
   - [x] Send the selected profile’s SOUL.md in Chat Completions CLI turns.
   - [x] Send the selected profile’s SOUL.md in Anthropic Messages and Responses CLI turns.
+  - [x] Port the built-in `memory` tool (add, patch, remove, batch `operations`) over the
+    profile's `memories/MEMORY.md` and `USER.md`, with char limits, duplicate and
+    threat scanning, and the frozen prompt snapshot after SOUL.md on all three adapters.
+  - [ ] Finish built-in memory: write-approval gating and staged writes, the
+    background-review delete gate, NFKC folding in the threat scan, external memory
+    providers, `/memory` commands, memory nudges, and persisting the whole system prompt per session (only the
+    memory snapshot is pinned per session today).
   - [x] Configure the chat model-call budget through the selected profile or CLI.
   - [x] Compact long Chat Completions history: the `compression.*` trigger, the
     protected head and token-budget tail with intact tool pairs, the upstream
