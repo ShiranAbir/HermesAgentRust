@@ -234,11 +234,11 @@ fn spec(ctx: &Ctx, object: &Map<String, Value>) -> Result<Spec> {
 }
 
 /// Upstream `job_catches_up`: the job's own flag wins; one-shots skip; recurring jobs with an
-/// explicit grace skip; otherwise the `cron.catch_up_missed` default (true) applies.
-fn catches_up(spec: &Spec) -> bool {
+/// explicit grace skip; otherwise the profile's `cron.catch_up_missed` (default true) applies.
+fn catches_up(spec: &Spec, profile_default: bool) -> bool {
     spec.catch_up.unwrap_or(match spec.kind {
         Kind::Once => false,
-        _ => spec.grace_override.is_none(),
+        _ => spec.grace_override.is_none() && profile_default,
     })
 }
 
@@ -470,7 +470,7 @@ async fn job(ctx: &Ctx, id: &str) -> Result<Vec<String>> {
                     next_run: next.fixed_offset(),
                     eligible: true,
                     manual: false,
-                    catch_up: catches_up(&spec),
+                    catch_up: catches_up(&spec, ctx.config.cron_catch_up_missed.unwrap_or(true)),
                     grace_override_seconds: None,
                     oneshot_grace_extended: false,
                 },
@@ -485,7 +485,7 @@ async fn job(ctx: &Ctx, id: &str) -> Result<Vec<String>> {
                     next_run: next.fixed_offset(),
                     eligible: true,
                     manual: false,
-                    catch_up: catches_up(&spec),
+                    catch_up: catches_up(&spec, ctx.config.cron_catch_up_missed.unwrap_or(true)),
                     grace_override_seconds: spec.grace_override,
                     oneshot_grace_extended: false,
                 },
@@ -511,7 +511,10 @@ async fn job(ctx: &Ctx, id: &str) -> Result<Vec<String>> {
                         next_run: next.fixed_offset(),
                         eligible: true,
                         manual: false,
-                        catch_up: catches_up(&spec),
+                        catch_up: catches_up(
+                            &spec,
+                            ctx.config.cron_catch_up_missed.unwrap_or(true),
+                        ),
                         effective_grace_seconds: grace,
                     },
                 ),

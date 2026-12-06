@@ -161,6 +161,45 @@ fn missed_recurring_skips_without_catch_up_and_runs_once_with_it() {
 }
 
 #[test]
+fn profile_catch_up_missed_controls_only_the_recurring_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let default = interval("2030-01-01T06:00:00+00:00");
+    let mut opted_in = interval("2030-01-01T06:00:00+00:00");
+    opted_in["id"] = json!("opted-in");
+    opted_in["catch_up"] = json!(true);
+    let mut opted_out = interval("2030-01-01T06:00:00+00:00");
+    opted_out["id"] = json!("opted-out");
+    opted_out["catch_up"] = json!(false);
+    let mut grace_limited = interval("2030-01-01T06:00:00+00:00");
+    grace_limited["id"] = json!("grace");
+    grace_limited["grace_minutes"] = json!(1);
+    let f = prepare(root, vec![default, opted_in, opted_out, grace_limited]);
+    fs::write(
+        root.join("config.yaml"),
+        "timezone: UTC\ncron:\n  catch_up_missed: false\n",
+    )
+    .unwrap();
+
+    let out = tick(root, &f, "2030-01-01T10:00:00Z");
+    assert!(
+        out.contains("j: missed") && out.contains("catch-up off, skipped"),
+        "{out}"
+    );
+    assert!(out.contains("opted-in: ran"), "{out}");
+    assert!(out.contains("opted-out: missed"), "{out}");
+    assert!(out.contains("grace: missed"), "{out}");
+    let stored = jobs(root);
+    for id in ["j", "opted-out", "grace"] {
+        let job = stored.iter().find(|job| job["id"] == id).unwrap();
+        assert!(job["last_run_at"].is_null(), "{id}: {job}");
+        assert_eq!(job["next_run_at"], "2030-01-01T11:00:00+00:00");
+    }
+    let job = stored.iter().find(|job| job["id"] == "opted-in").unwrap();
+    assert_eq!(job["last_status"], "ok");
+}
+
+#[test]
 fn failed_turn_is_recorded_and_streak_counts() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
