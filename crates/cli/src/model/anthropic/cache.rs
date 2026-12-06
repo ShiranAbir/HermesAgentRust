@@ -5,7 +5,7 @@
 //! `agent_runtime_helpers.anthropic_prompt_cache_policy` for the `anthropic_messages` transport,
 //! where the native layout puts markers on inner content blocks.
 
-use hermes_config::model::CacheTtl;
+use hermes_config::model::{CacheTtl, CacheTtlCeilings};
 use hermes_contracts::Message;
 use reqwest::Url;
 use serde_json::{Value, json};
@@ -39,7 +39,12 @@ fn host_matches(host: &str, domain: &str) -> bool {
 impl Plan {
     /// `None` when caching is off for this route: the operator disabled it, or the route is
     /// neither native Anthropic, a Claude model behind a gateway, nor a MiniMax M2 endpoint.
-    pub(super) fn resolve(setting: CacheTtl, endpoint: &Url, model: &str) -> Option<Self> {
+    pub(super) fn resolve(
+        setting: CacheTtl,
+        endpoint: &Url,
+        model: &str,
+        route_ceilings: &CacheTtlCeilings,
+    ) -> Option<Self> {
         let host = endpoint.host_str().unwrap_or_default().to_ascii_lowercase();
         let model_lower = model.to_lowercase();
         let native = host == "api.anthropic.com";
@@ -60,6 +65,20 @@ impl Plan {
             // Qwen routes keep a five-minute context cache only (`effective_cache_ttl`).
             CacheTtl::OneHour => !model_lower.contains("qwen"),
         };
+        // Python's route_ttl_ceiling checks a named provider override before the route's
+        // inferred provider. This adapter has only the endpoint URL, so use its canonical
+        // provider label followed by the literal hostname.
+        let route_name = if native {
+            "anthropic"
+        } else if minimax {
+            "minimax"
+        } else {
+            host.as_str()
+        };
+        let ceiling = route_ceilings
+            .get(route_name)
+            .or_else(|| route_ceilings.get(&host));
+        let one_hour = one_hour && !matches!(ceiling, Some(Some(CacheTtl::FiveMinutes)));
         let marker = if one_hour {
             json!({"type": "ephemeral", "ttl": "1h"})
         } else {

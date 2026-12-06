@@ -313,7 +313,7 @@ pub(crate) fn build_model(
         )?),
         ApiMode::AnthropicMessages => ChatModel::Messages(
             Messages::with_system_prompt(base_url, model, false, definitions, system)?
-                .with_prompt_caching(config.cache_ttl),
+                .with_prompt_caching(config.cache_ttl, &config.route_ttl_ceilings),
         ),
         ApiMode::CodexResponses => ChatModel::Responses(
             Responses::with_system_prompt(base_url, model, false, definitions, system)?
