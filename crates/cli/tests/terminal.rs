@@ -331,3 +331,135 @@ fn interrupted_command_is_not_replayed_on_retry() {
     );
     assert_eq!(tool["effect_disposition"], "unknown");
 }
+
+impl Fixture {
+    /// Run a scripted conversation of tool calls (one per model reply) and return each result.
+    fn run_calls(&self, calls: &[(&str, Value)]) -> Vec<Value> {
+        let mut replies: Vec<Value> = calls
+            .iter()
+            .enumerate()
+            .map(|(index, (name, arguments))| {
+                json!({"reply":{"type":"tool_calls","calls":[
+                    {"id": format!("t{index}"), "name": name, "arguments": arguments}
+                ]}})
+            })
+            .collect();
+        replies.push(json!({"reply":{"type":"text","chunks":["done"]}}));
+        let path = self.root.join("multi.json");
+        std::fs::write(&path, Value::Array(replies).to_string()).unwrap();
+        let mut command = self.command();
+        self.chat_args(&mut command, &path);
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let out = String::from_utf8(output.stdout).unwrap();
+        let committed: Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
+        self.transcript(committed["session_id"].as_str().unwrap())
+            .into_iter()
+            .filter(|m| m["role"] == "tool")
+            .map(|m| serde_json::from_str(m["content"].as_str().unwrap()).unwrap())
+            .collect()
+    }
+}
+
+#[test]
+fn background_start_returns_a_session_and_process_manage_lists_and_rejects() {
+    let fixture = Fixture::new("{}\n");
+    let results = fixture.run_calls(&[
+        (
+            "terminal",
+            json!({"command": "sleep 30", "background": true}),
+        ),
+        ("process_manage", json!({"action": "list"})),
+        ("process_manage", json!({"action": "poll"})),
+        (
+            "process_manage",
+            json!({"action": "poll", "session_id": "proc_nothing"}),
+        ),
+        ("process_manage", json!({"action": "dance"})),
+        (
+            "terminal",
+            json!({"command": "sleep 30", "background": true, "notify": true}),
+        ),
+    ]);
+    let started = &results[0];
+    assert_eq!(started["output"], "Background process started");
+    assert_eq!(started["exit_code"], 0);
+    assert!(started["error"].is_null());
+    assert!(started["session_id"].as_str().unwrap().starts_with("proc_"));
+    assert!(started["pid"].as_u64().unwrap() > 0);
+    assert!(started["hint"].as_str().unwrap().contains("SILENTLY"));
+    let listed = results[1]["processes"].as_array().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["session_id"], started["session_id"]);
+    assert_eq!(listed[0]["status"], "running");
+    assert_eq!(results[2]["error"], "session_id is required for poll");
+    assert_eq!(results[3]["status"], "not_found");
+    assert_eq!(results[3]["error"], "No process with ID proc_nothing");
+    assert!(
+        results[4]["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("Unknown process action: dance. Use: list, poll,")
+    );
+    assert_eq!(results[5]["notify_on_complete"], false);
+    assert!(results[5].get("notify_unsupported").is_some());
+    assert!(results[5].get("hint").is_none());
+}
+
+#[test]
+fn background_start_runs_the_approval_guard_first() {
+    let fixture = Fixture::new("{}\n");
+    std::fs::create_dir(fixture.home.join("build")).unwrap();
+    let result = fixture.run(json!({"command": "rm -rf build", "background": true}));
+    assert_eq!(result["status"], "blocked");
+    assert!(fixture.home.join("build").exists());
+    let hardline = fixture.run(json!({"command": "rm -rf /", "background": true}));
+    assert_eq!(hardline["status"], "blocked");
+    assert!(hardline["error"].as_str().unwrap().contains("hardline"));
+}
+
+#[test]
+fn background_process_groups_are_killed_when_the_session_ends() {
+    let fixture = Fixture::new("{}\n");
+    let pid_file = fixture.home.join("bg.pid");
+    let command = format!("echo $$ > {}; exec sleep 300", pid_file.display());
+    let results =
+        fixture.run_calls(&[("terminal", json!({"command": command, "background": true}))]);
+    assert_eq!(results[0]["exit_code"], 0);
+    let pid = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .to_owned();
+    // The CLI has exited; its process group must be gone with it.
+    let mut alive = true;
+    for _ in 0..50 {
+        let status = Command::new("kill")
+            .args(["-0", &pid])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        alive = status.success();
+        if !alive {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(!alive, "background process {pid} outlived the session");
+}
+
+#[test]
+fn over_cap_foreground_timeouts_are_promoted_to_background() {
+    let fixture = Fixture::new("{}\n");
+    let result = fixture.run(json!({"command": "sleep 1", "timeout": 601}));
+    assert_eq!(result["output"], "Background process started");
+    assert!(
+        result["promoted_from_foreground"]
+            .as_str()
+            .unwrap()
+            .contains("exceeds the 600s cap")
+    );
+}

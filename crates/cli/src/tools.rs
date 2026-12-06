@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::memory_tool::{self, MemoryStore, Target};
-use crate::terminal::{self, Terminal};
+use crate::terminal::{self, Terminal, background::Registry, process};
 use crate::write_file::ApprovalContext;
 use crate::{patch, profiles, read_file, search_files, todo, workspace::Workspace, write_file};
 use hermes_config::memory::MemoryConfig;
@@ -38,6 +38,7 @@ enum Tool {
         profile: PathBuf,
     },
     Terminal(Terminal),
+    Process(Arc<Registry>),
 }
 
 impl Tool {
@@ -51,12 +52,14 @@ impl Tool {
             Self::WriteFile { .. } => "write_file",
             Self::Patch { .. } => "patch",
             Self::Terminal(_) => "terminal",
+            Self::Process(_) => process::TOOL,
         }
     }
 
     fn definition(&self) -> Result<Value, serde_json::Error> {
         let function = match self {
             Self::Terminal(_) => terminal::definition(),
+            Self::Process(_) => process::definition(),
             Self::FixtureEcho => json!({
                 "name": self.name(),
                 "description": "Return the supplied text unchanged.",
@@ -181,10 +184,10 @@ impl Tools {
                 });
             }
             if toolsets.contains(&Toolset::Terminal) {
-                tools.push(Tool::Terminal(Terminal::new(
-                    workspace.root_path().to_owned(),
-                    profile.to_owned(),
-                )));
+                let terminal = Terminal::new(workspace.root_path().to_owned(), profile.to_owned());
+                let registry = terminal.registry();
+                tools.push(Tool::Terminal(terminal));
+                tools.push(Tool::Process(registry));
             }
         }
         Self {
@@ -375,6 +378,9 @@ impl ToolDispatcher for Tools {
                     Err(_) => ToolPreparation::Ready(ToolEffect::ReplaySafe),
                 });
             }
+            // Poll, log, wait and kill act on in-memory state that does not outlive the
+            // session, so a replay after recovery only reports the process as not found.
+            Tool::Process(_) => Ok(()),
             Tool::TodoList => Ok(()),
         };
         if let Err(error) = path_result {
@@ -418,6 +424,7 @@ impl ToolDispatcher for Tools {
                 patch::invoke(Arc::clone(workspace), &call.arguments).await
             }
             Some(Tool::Terminal(terminal)) => Ok(terminal.invoke(call).await),
+            Some(Tool::Process(registry)) => Ok(process::invoke(registry, &call.arguments).await),
             None => Err(io::Error::other("cannot dispatch an unavailable tool").into()),
         }
     }
