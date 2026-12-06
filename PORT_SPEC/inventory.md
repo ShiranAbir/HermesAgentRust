@@ -1,0 +1,200 @@
+# Upstream inventory and coverage audit
+
+Audit of the pinned upstream (`403e2102`) against `dev/port` at #173. The
+checklist in [TODO.md](TODO.md) was grown feature by feature from the turn loop
+outward. It was never reconciled against a full upstream inventory, so whole
+subsystems have no checklist item at all. This file is that inventory. Every
+row must reach "done" with parity evidence before the port is complete.
+
+## Scale
+
+| | Upstream | Rust port |
+| --- | --- | --- |
+| Python (non-test) | ~1.20M lines | — |
+| TypeScript clients (`ui-tui`, `web`, `apps/shared`, installer) | ~226k lines (+ desktop) | 0 |
+| Rust | — | ~57k src + ~21k tests |
+| Model-facing tools | ~45 | 13 |
+| CLI subcommands (`hermes_cli/subcommands`) | 55 | 12 |
+| Slash commands | ~95 | ~25 ported |
+| Messaging platforms | 22 + API server + webhooks | API server only |
+| Model provider plugins | 37 + auth flows | 3 wire adapters, custom providers |
+
+## Coverage by subsystem
+
+Status: **none** (no code, no checklist item), **gap** (checklist exists but
+little code), **partial**, **done**.
+
+### Agent core (`run_agent.py`, `agent/`, ~180k)
+
+| Area | Upstream | Status |
+| --- | --- | --- |
+| Turn loop, durability, tool batches | `conversation_loop`, `turn_*` | partial |
+| Context compaction | `context_compressor*` (290k file) | partial |
+| Truncation, repetition, empty-response ladders | `turn_truncation`, `turn_empty_response`, `repetition_guard` | partial |
+| Auxiliary client (all aux tasks, fallback, health, rate-limit backoff, structured output, stream watchdog) | `auxiliary_client.py` (427k) + 20 modules | gap (compression only) |
+| Provider fallback chains and credential pools | `agent_init_fallback`, pools | none |
+| Account usage, billing views, Nous account usage | `account_usage*`, `billing_*` | none |
+| Subagents / `delegate_task` | `agent/subagents/` (9.4k), `plugins/delegation` | none |
+| Checkpoints and `/rollback` | `agent/checkpoints/` | none |
+| LSP diagnostics | `agent/lsp/` | none |
+| Secret sources, vault backends, redaction | `secret_sources/`, `vault_backends/`, `redaction/` | partial (redaction only) |
+| Proxy sources | `proxy_sources/` | none |
+| Prompt cache lifecycle | `prompt_cache_lifecycle/` | partial |
+| Monitoring, completion notices, verify | `monitoring/`, `completion_notices/`, `verify/` | none |
+| Coding context, context breakdown | `coding_context`, `context_breakdown` | partial (`/context`) |
+| Pet | `agent/pet/` | none |
+| Background review | `background_review.py` | partial |
+| ACP client and OpenAI bridge | `acp_client`, `acp_openai_bridge` | none |
+
+### Providers and auth (`plugins/model-providers`, `hermes_cli/auth*`, ~600k)
+
+| Area | Status |
+| --- | --- |
+| Chat Completions, Anthropic Messages, Responses wires | partial |
+| Bedrock adapter (`bedrock_adapter.py` 94k) | none |
+| Azure Foundry / Azure identity | none |
+| Codex runtime + OAuth (`codex_runtime`, `auth_codex*`) | gap |
+| Nous portal auth, anon auth, OAuth grants, device flow, PKCE plugin | none |
+| xAI, Qwen OAuth, MiniMax, Z.ai/Kimi, OpenRouter auth flows | none |
+| 37 provider plugins (deepseek, fireworks, google/vertex, huggingface, lmstudio, ollama-cloud, nvidia, together-style hosts, router, …) and their model catalogs, quirks and capability flags | none (custom providers only) |
+| Model picker, model catalogs, capability/context-length tables | none |
+
+### Tools (`tools/`, plugins, ~83k)
+
+| Area | Status |
+| --- | --- |
+| read_file, write_file, patch (V4A), search_files, terminal, process, todo, memory, skills_*, web_* | partial–done |
+| clarify | none |
+| execute_code (code kernel, RPC, remote kernel) | none |
+| delegate_task | none |
+| session_search | none |
+| cronjob_manage | none |
+| send/react/message tools (`message_agent`, platform tools) | none |
+| vision_analyze, video_analyze | none |
+| image_generate (9 backends), video_generate (4) | none |
+| text_to_speech, transcription (`speech/`) | none |
+| browser (CDP, browser-use, browserbase, firecrawl, vault, dialog) | none |
+| computer_use (cua) | none |
+| kanban tools | none |
+| MCP client (discovery, OAuth, elicitation, tool agent) | gap (list only) |
+| deferral, arg coercion/validation, fuzzy match, file read tracking, write guards | partial |
+| Tool registry, toolsets, toolset distributions, capability checks | partial (hard-coded enum) |
+
+### Terminal backends (`terminal_backends/`, ~18k)
+
+Local only. Docker (egress, ownership), SSH, Modal, managed Modal, Daytona,
+Vercel sandbox, sudo/askpass, file sync, process-registry checkpoints and WSL:
+**none**.
+
+### Persistence (`persistence/`, `hermes_state*`, `sqlite_support`, ~110k)
+
+Session store, approvals, import: partial. Authority, gateway stores, workers,
+housekeeping, retention (`session_retention`), rescue, lineage adoption,
+storage limits and user copy: **none**.
+
+### Gateway (`gateway/`, ~150k) and platforms (`plugins/platforms`)
+
+| Area | Status |
+| --- | --- |
+| OpenAI-compatible API server: chat, sessions, idempotency, tools | partial |
+| API server runs, response store, profile prefix, cron routes, memory sessions, room dispatch | none |
+| Inbound router, busy/queue, goals, auto-resume, heartbeat, idle exit, restart, drain, housekeeping (`run*.py`, 1M+ chars) | none |
+| Authorization, pairing, owner identity, approval actor, access policy | none |
+| Delivery, delivery ledger, outbound, mirror, response filters, chunking, media fetch/policy/cache | none |
+| Platforms: telegram, discord, slack, whatsapp(+cloud), signal, matrix, mattermost, teams, google_chat, email, sms, irc, line, ntfy, simplex, bluebubbles, buzz, photon, raft, a2a | none |
+| Webhooks (ingress, coalesce, filters, MCP events), MS Graph | none |
+| Hosted rooms (~40 modules), kanban watchers, relay, control socket | none |
+| Bot loop guard, bot chain, peer notices | none |
+
+### Scheduling (`cron/`, ~23k)
+
+Listing, schedule math, opt-in tick: partial. Scheduler daemon, delivery,
+quota/unreachable ladders, scripts/skills/toolsets in jobs, cron providers
+(chronos): **gap**.
+
+### CLI (`hermes_cli/`, ~350k, `cli.py`)
+
+Ported subcommands: chat, transcript, compaction, import, sessions, approvals,
+profile, gateway, cron, mcp, skills. **None**: acp, auth/login/logout, backup,
+browser, bundles, checkpoints, clipboard, codex_runtime, completion,
+computer_use, config, connectors, console, curator, dashboard, debug, doctor,
+dump, egress, fallback, gui, hooks, insights, journey, logs, memory, migrate,
+moa, model, monitoring, pairing, pause, peer, pets, plugins, prompt_size,
+secrets, security, setup, skin, slack, status, tools, uninstall, update, usage,
+vault, verify, webapp, webhook, whatsapp, worktree.
+
+Classic CLI rendering (banner, status bar, modal, footer, render, process dock,
+inline images, skins, i18n/locales): **none** (plain line REPL).
+
+### Clients and protocols
+
+| Area | Status |
+| --- | --- |
+| `tui_gateway` JSON-RPC over stdio/WebSocket (~52k) | none |
+| `ui-tui` terminal client (~127k TS) | none |
+| `web` dashboard + PTY (~71k TS), `hermes_cli/web_routers` | none |
+| `apps/desktop`, `apps/shared` | none |
+| ACP adapter (`acp_adapter/`, `hermes-acp`) | none |
+
+### Extensions and operations
+
+Plugin loader/API/manifest/catalog, memory-provider plugins, context-engine
+plugins, config backends, dashboard auth, security-guidance, disk-cleanup,
+achievements, skills hub/curator, optional skills/MCPs: **none**.
+Install/update/repair/uninstall, bootstrap, launchers, startup watchdog,
+logging (`hermes_logging`), backups, docker/nix packaging, evals, batch runner,
+trajectory compressor: **none**.
+
+## Structural problems found
+
+1. **No inventory-driven spec.** Items were added as the turn loop grew, so
+   absent subsystems never surfaced. Fix: this file plus a generated
+   inventory (below) that CI keeps in sync with the pinned tree.
+2. **Everything lives in the `cli` binary crate** (44k of 57k lines): provider
+   adapters, tools, gateway, cron, review. Gateway, TUI gateway, ACP, desktop
+   and platforms cannot reuse them, contrary to `architecture.md`.
+3. **No registries.** Upstream is registry-driven: tools register with schema,
+   toolset and capability check; providers are plugins with catalogs and
+   quirks; platforms implement one adapter contract. The port hard-codes a
+   `Toolset` enum, three `ApiMode`s and one HTTP server, so each new upstream
+   item means editing central matches instead of adding a module.
+4. **No platform/delivery abstraction.** The gateway is an OpenAI-compatible
+   server, while upstream's gateway is an inbound/outbound message router with
+   sessions, auth, delivery ledgers and 22 transports.
+
+## Redesign
+
+Split the workspace to match upstream ownership before adding breadth:
+
+| Crate | Owns | Moves from |
+| --- | --- | --- |
+| `contracts` | messages, tool calls, events, IDs, errors | (grow) |
+| `config` | config schema, precedence, profiles, credentials/.env | `cli/credentials`, `profiles` |
+| `sqlite` / `store` | all persistence repositories | (grow) |
+| `providers` | `Provider` trait, wire adapters, provider registry with catalogs/quirks, auth flows, pools, fallback | `cli/model*`, `providers`, `auxiliary` |
+| `tools` | `Tool` trait + registry (schema, toolset, capability check, effect class), all tools | `cli/tools`, tool modules |
+| `exec` | terminal backends (local, docker, ssh, modal, …), process registry | `cli/terminal` |
+| `agent` (runtime) | turn loop, compaction, truncation/empty/repetition ladders, aux tasks, review, subagents | `runtime` + `cli` pieces |
+| `gateway` | router, sessions, authz/pairing, delivery ledger, API server | `cli/gateway*` |
+| `platforms` | `Platform` trait + one module per transport | new |
+| `scheduler` | cron daemon and delivery | `cli/cron*` |
+| `rpc` | tui_gateway JSON-RPC (stdio/WS), ACP | new |
+| `plugins` | plugin host, manifest, external Python worker | new |
+| `cli` | argument parsing, REPL rendering, subcommands only | — |
+| `tui`, `web`, `desktop` | clients (Ratatui, Dioxus, Tauri) | new |
+
+## Plan
+
+1. **Inventory as data.** Generate `PORT_SPEC/inventory/*.tsv` from the pinned
+   tree: every tool name, toolset, CLI subcommand, slash command, config key
+   (`cli-config.yaml.example`), provider plugin, platform plugin, gateway route,
+   RPC method and env var. Each row links to a checklist item and parity entry.
+   A CI test fails when a row has no status. This makes "missing" visible.
+2. **Restructure** into the crates above with no behavior change (pure moves,
+   tests stay green), introducing the `Tool`, `Provider` and `Platform`
+   registries.
+3. **Breadth by registry**, prioritized by dependency: tool registry parity →
+   provider registry + auth flows → aux client → gateway router/delivery +
+   platforms → tui_gateway RPC + TUI → plugins → dashboard/desktop → ops.
+4. Keep the rolling 3-agent pipeline, but each agent takes rows from the
+   inventory, not free-form TODO picks.
