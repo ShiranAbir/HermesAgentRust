@@ -152,6 +152,52 @@ pub fn main_route(
     Some(route(entry, explicit_base_url, None, explicit_mode, None))
 }
 
+/// Upstream's alias table for the built-in direct providers: `hermes_cli.providers`
+/// (`openai` is a legacy alias of `openrouter`) and `auth._PROVIDER_ALIASES` (`claude`).
+fn builtin_canonical(name: &str) -> Option<&'static str> {
+    match hermes_config::providers::normalize_name(name).as_str() {
+        "openrouter" | "openai" => Some("openrouter"),
+        "anthropic" | "claude" | "claude-code" => Some("anthropic"),
+        _ => None,
+    }
+}
+
+/// The route a built-in `--provider` slug or alias selects: the provider's public endpoint and
+/// the key its standard variable resolves to (`OPENROUTER_BASE_URL` overrides the endpoint).
+/// `Ok(None)` when the name is not a built-in; an error when its credential is missing.
+pub fn builtin_route(name: &str) -> Result<Option<Route>, String> {
+    let Some(canonical) = builtin_canonical(name) else {
+        return Ok(None);
+    };
+    let Some((_, default_url, variable)) = crate::auxiliary::NAMED_PROVIDERS
+        .iter()
+        .find(|entry| entry.0 == canonical)
+    else {
+        return Ok(None);
+    };
+    let key = credentials::secret(variable)
+        .filter(|key| usable_secret(key))
+        .ok_or_else(|| {
+            format!("No credentials found for provider '{canonical}'. Set {variable}.")
+        })?;
+    let base_url = match canonical {
+        "openrouter" => credentials::secret("OPENROUTER_BASE_URL")
+            .map(|url| url.trim_end_matches('/').to_owned())
+            .filter(|url| !url.is_empty()),
+        _ => None,
+    }
+    .unwrap_or_else(|| (*default_url).to_owned());
+    let mode = ApiMode::infer_from_url(&base_url);
+    Ok(Some(Route {
+        provider: canonical.to_owned(),
+        base_url,
+        model: None,
+        mode,
+        key,
+        headers: Vec::new(),
+    }))
+}
+
 /// What `build` needs to construct a wire client for a route.
 pub struct Build<'a> {
     pub base_url: &'a str,

@@ -1396,6 +1396,7 @@ impl Repl {
         // Resolve the target route: (model, provider name, custom route).
         let reset = request.target.as_deref().is_some_and(is_reset_token);
         let mut custom: Option<crate::providers::Route> = None;
+        let mut builtin = false;
         let provider_name: Option<String>;
         let target: String;
         if reset {
@@ -1422,10 +1423,12 @@ impl Repl {
                 return Ok(());
             }
         } else if let Some(name) = &request.provider {
-            let entry = crate::providers::find(&config.custom_providers, name).ok_or_else(|| {
-                format!("Unknown provider '{name}'. Only custom providers from config.yaml are supported by this port.")
-            })?;
-            let route = crate::providers::route(entry, None, None, None, None);
+            let route = match crate::providers::find(&config.custom_providers, name) {
+                Some(entry) => crate::providers::route(entry, None, None, None, None),
+                None => crate::providers::builtin_route(name)?.inspect(|_| builtin = true).ok_or_else(|| {
+                    format!("Unknown provider '{name}'. This port supports openrouter, anthropic (aliases openai, claude) and custom providers from config.yaml.")
+                })?,
+            };
             target = request
                 .target
                 .clone()
@@ -1444,7 +1447,9 @@ impl Repl {
         let persist = !reset
             && !request.once
             && !request.session
-            && (request.global || (config.model.is_none() && config.provider.is_none()));
+            && (request.global
+                || config.persist_switch_by_default
+                || (config.model.is_none() && config.provider.is_none()));
 
         // Swap the client. A name-only switch on the current route changes the name in place.
         let rebuild = reset || request.provider.is_some();
@@ -1529,6 +1534,23 @@ impl Repl {
                 && let Some(name) = &provider_name
             {
                 result = crate::profiles::set_config_value(&self.root, "model", "provider", name);
+            }
+            // The route's endpoint and wire mode replace the old provider's (never linger);
+            // an inline key belongs to one endpoint, so a built-in target drops a stale one.
+            if result.is_ok()
+                && let (Some(url), Some(mode)) = (&base_url, api_mode)
+            {
+                result = crate::profiles::set_config_value(&self.root, "model", "base_url", url)
+                    .and_then(|()| {
+                        crate::profiles::set_config_value(&self.root, "model", "api_mode", mode)
+                    });
+                if result.is_ok() && builtin {
+                    for key in ["api_key", "key_env", "api_key_env"] {
+                        result = result.and_then(|()| {
+                            crate::profiles::unset_config_value(&self.root, "model", key)
+                        });
+                    }
+                }
             }
             match result {
                 Ok(()) => persisted = true,
@@ -1946,11 +1968,7 @@ pub async fn run(setup: Setup) -> Result<()> {
             }
         }
         let text = resend.as_deref().unwrap_or(text);
-        let text = match repl.pending_note.take() {
-            Some(note) => format!("{note}\n\n{text}"),
-            None => text.to_owned(),
-        };
-        let text = text.as_str();
+        repl.model.set_api_note(repl.pending_note.take());
         repl.agent_started = true;
         let result = crate::run_one_turn(
             &mut repl.session,
@@ -1966,6 +1984,7 @@ pub async fn run(setup: Setup) -> Result<()> {
         if let Err(error) = result {
             eprintln!("Error: {error:#}");
         }
+        repl.model.set_api_note(None);
         repl.restore_once();
         if let Some(title) = repl.pending_title.clone()
             && repl

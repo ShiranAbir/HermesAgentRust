@@ -174,6 +174,46 @@ pub fn set_config_value(root: &Path, section: &str, key: &str, mode: &str) -> Re
     write_config(root, &lines)
 }
 
+/// Remove `<section>.<key>` from a block-style section, keeping comments; absent is a no-op.
+pub fn unset_config_value(root: &Path, section: &str, key: &str) -> Result<()> {
+    let text = read_config(root)?;
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let Some(start) = lines.iter().position(|line| {
+        line.strip_prefix(&format!("{section}:")[..])
+            .is_some_and(|rest| rest.trim().is_empty() || rest.trim_start().starts_with('#'))
+    }) else {
+        return Ok(());
+    };
+    let end = lines[start + 1..]
+        .iter()
+        .position(|line| {
+            let trimmed = line.trim_start();
+            !trimmed.is_empty() && !trimmed.starts_with('#') && line.len() == trimmed.len()
+        })
+        .map_or(lines.len(), |offset| start + 1 + offset);
+    let indent = lines[start + 1..end]
+        .iter()
+        .find(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+        .map_or(0, |line| line.len() - line.trim_start().len());
+    let found = (start + 1..end).find(|&index| {
+        lines[index].len() - lines[index].trim_start().len() == indent
+            && lines[index].trim_start().starts_with(&format!("{key}:"))
+    });
+    if let Some(index) = found {
+        // Drop the key's own nested lines too, in case its value was a mapping.
+        let mut stop = index + 1;
+        while stop < end
+            && !lines[stop].trim().is_empty()
+            && lines[stop].len() - lines[stop].trim_start().len() > indent
+        {
+            stop += 1;
+        }
+        lines.drain(index..stop);
+        write_config(root, &lines)?;
+    }
+    Ok(())
+}
+
 /// Re-read the edited text with the real parser; a differing effective value is an error
 /// and nothing is written.
 fn verify(text: &str, section: &str, key: &str, value: &str) -> Result<()> {

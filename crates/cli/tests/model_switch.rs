@@ -145,7 +145,7 @@ fn stdout(output: &Output) -> String {
 
 #[test]
 fn provider_switch_routes_to_the_custom_entry_and_notes_the_switch() {
-    let (alt, task) = server(1);
+    let (alt, task) = server(2);
     let state = tempdir().unwrap();
     std::fs::write(
         state.path().join("config.yaml"),
@@ -154,7 +154,10 @@ fn provider_switch_routes_to_the_custom_entry_and_notes_the_switch() {
         ),
     )
     .unwrap();
-    let output = chat(state.path(), "/model m2 --provider alt\nhello\n/status\n");
+    let output = chat(
+        state.path(),
+        "/model m2 --provider alt\nhello\nagain\n/status\n",
+    );
     let seen = task.join().unwrap();
     assert_eq!(seen[0].body["model"], "m2");
     assert_eq!(
@@ -167,6 +170,13 @@ fn provider_switch_routes_to_the_custom_entry_and_notes_the_switch() {
             && text.ends_with("hello"),
         "{text}"
     );
+    // The note is API-local: the next request replays history without it.
+    let replay = seen[1].body.to_string();
+    assert!(
+        replay.contains("hello") && !replay.contains("just switched"),
+        "{replay}"
+    );
+    assert_eq!(seen[1].last_user_text(), "again");
     let out = stdout(&output);
     assert!(out.contains("  \u{2713} Model switched: m2"), "{out}");
     assert!(out.contains("    Provider: alt"), "{out}");
@@ -254,4 +264,82 @@ fn provider_reset_restores_the_configured_custom_route() {
     assert_eq!(seen[0].body["model"], "temp");
     assert_eq!(seen[1].body["model"], "first");
     assert_eq!(seen[1].header("authorization"), Some("Bearer alt-key-1234"));
+}
+
+#[test]
+fn builtin_provider_alias_routes_and_global_replaces_stale_route_keys() {
+    let (or, task) = server(1);
+    let state = tempdir().unwrap();
+    std::fs::write(
+        state.path().join(".env"),
+        format!("OPENROUTER_API_KEY=or-secret-key\nOPENROUTER_BASE_URL=http://{or}/v1\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        state.path().join("config.yaml"),
+        "model:\n  default: first\n  base_url: http://127.0.0.1:9/v1\n  api_mode: anthropic_messages\n  api_key: stale-inline\n",
+    )
+    .unwrap();
+    let output = chat(
+        state.path(),
+        "/model vendor/m3 --provider openai --global\nhello\n",
+    );
+    let seen = task.join().unwrap();
+    assert_eq!(seen[0].body["model"], "vendor/m3");
+    assert_eq!(
+        seen[0].header("authorization"),
+        Some("Bearer or-secret-key")
+    );
+    let out = stdout(&output);
+    assert!(out.contains("    Provider: openrouter"), "{out}");
+    assert!(out.contains("    Saved to config.yaml"), "{out}");
+    let config = std::fs::read_to_string(state.path().join("config.yaml")).unwrap();
+    assert!(config.contains("default: vendor/m3"), "{config}");
+    assert!(config.contains("provider: openrouter"), "{config}");
+    assert!(
+        config.contains(&format!("base_url: http://{or}/v1")),
+        "{config}"
+    );
+    assert!(config.contains("api_mode: chat_completions"), "{config}");
+    assert!(
+        !config.contains("stale-inline") && !config.contains("anthropic_messages"),
+        "{config}"
+    );
+}
+
+#[test]
+fn unknown_builtin_provider_and_missing_key_are_refused() {
+    let state = tempdir().unwrap();
+    std::fs::write(
+        state.path().join("config.yaml"),
+        "model:\n  default: first\n  base_url: http://127.0.0.1:9/v1\n",
+    )
+    .unwrap();
+    let output = chat(
+        state.path(),
+        "/model m --provider nope\n/model m --provider claude\n",
+    );
+    let out = stdout(&output);
+    assert!(out.contains("Unknown provider 'nope'"), "{out}");
+    assert!(
+        out.contains("No credentials found for provider 'anthropic'"),
+        "{out}"
+    );
+}
+
+#[test]
+fn persist_switch_by_default_saves_a_plain_switch() {
+    let (base, task) = server(1);
+    let state = tempdir().unwrap();
+    std::fs::write(
+        state.path().join("config.yaml"),
+        format!("model:\n  default: first\n  persist_switch_by_default: true\n  base_url: http://{base}/v1\n"),
+    )
+    .unwrap();
+    let output = chat(state.path(), "/model second\nhi\n");
+    let seen = task.join().unwrap();
+    assert_eq!(seen[0].body["model"], "second");
+    assert!(stdout(&output).contains("    Saved to config.yaml"));
+    let config = std::fs::read_to_string(state.path().join("config.yaml")).unwrap();
+    assert!(config.contains("default: second"), "{config}");
 }
