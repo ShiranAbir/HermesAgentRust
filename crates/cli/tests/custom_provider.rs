@@ -8,7 +8,7 @@ use std::net::{SocketAddr, TcpListener};
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tempfile::tempdir;
@@ -32,10 +32,27 @@ impl Seen {
 fn server(replies: Vec<Value>) -> (SocketAddr, JoinHandle<Vec<Seen>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
     let task = thread::spawn(move || {
         let mut seen = Vec::new();
         for reply in replies {
-            let (mut stream, _) = listener.accept().unwrap();
+            let started = Instant::now();
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && started.elapsed() < Duration::from_secs(20) =>
+                    {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!(
+                        "expected a provider request after {seen_len} received: {error}",
+                        seen_len = seen.len()
+                    ),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(20)))
                 .unwrap();
@@ -94,6 +111,12 @@ fn completion(text: &str) -> Value {
 fn hermes(state: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_hermes"));
     command.env_clear().arg("--state-dir").arg(state);
+    #[cfg(windows)]
+    for name in ["SystemRoot", "TEMP", "TMP", "USERPROFILE"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
     command
 }
 
@@ -155,10 +178,10 @@ fn providers_dict_entry_with_a_responses_api_mode_uses_the_responses_wire() {
         .write_all(b"Hi\n/model gpt-y\nAgain\n")
         .unwrap();
     let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+        output.status.success() && !stderr.contains("Error:"),
+        "{stderr}"
     );
     let seen = task.join().unwrap();
     assert_eq!(seen[0].path, "/v1/responses");
@@ -185,7 +208,11 @@ fn an_unresolvable_key_env_sends_the_placeholder_and_warns() {
     )
     .unwrap();
     let output = chat(state.path());
-    assert!(output.status.success());
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("key_env MISSING_BOX_KEY"), "{stderr}");
     assert!(!stderr.contains("changeme"));
@@ -251,7 +278,7 @@ fn compression_route_can_name_a_custom_provider() {
         .env("HERMES_CHAT_COMPLETIONS_API_KEY", "main-key")
         .arg("gateway")
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::inherit());
     let mut child = ChildGuard(command.spawn().unwrap());
     let stdout = child.0.stdout.take().unwrap();
     let mut line = String::new();
