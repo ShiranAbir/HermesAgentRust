@@ -263,8 +263,8 @@ Track the port against Nous Research Hermes Agent at
   - [x] Port the built-in `memory` tool (add, patch, remove, batch `operations`) over the
     profile's `memories/MEMORY.md` and `USER.md`, with char limits, duplicate and
     threat scanning, and the frozen prompt snapshot after SOUL.md on all three adapters.
-  - [ ] Finish built-in memory: NFKC folding in the threat scan and external memory
-    providers. (Write-approval staging, `/memory` commands, the background-review delete gate
+  - [ ] Finish built-in memory: external memory providers (NFKC folding in the threat
+    scan is ported). (Write-approval staging, `/memory` commands, the background-review delete gate
     and memory nudges are ported; see the background review item below.)
   - [x] Port the post-turn background review (`agent/background_review.py`) for interactive chat:
     `memory.nudge_interval` user turns / `skills.creation_nudge_interval` tool iterations
