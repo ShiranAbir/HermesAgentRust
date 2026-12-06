@@ -36,6 +36,9 @@ enum J {
 
 type Doc = Vec<(String, J)>;
 
+/// A batch op's `(previous entry, patched entry)`, or its failure message and closest entries.
+type BatchOp = Result<(Option<String>, Option<String>), (String, Vec<String>)>;
+
 impl J {
     fn render(&self, out: &mut String) {
         match self {
@@ -441,11 +444,7 @@ impl MemoryStore {
 
     fn usage_pct(&self, target: Target, current: usize) -> String {
         let limit = self.limit(target);
-        let pct = if limit > 0 {
-            (current * 100 / limit).min(100)
-        } else {
-            0
-        };
+        let pct = (current * 100).checked_div(limit).unwrap_or(0).min(100);
         format!("{pct}% — {}/{} chars", thousands(current), thousands(limit))
     }
 
@@ -819,7 +818,7 @@ impl MemoryStore {
         content: &str,
         old: &str,
         pos: &str,
-    ) -> Result<(Option<String>, Option<String>), (String, Vec<String>)> {
+    ) -> BatchOp {
         let fail = |message: String| Err((message, Vec::new()));
         match action {
             "add" => {
@@ -1381,11 +1380,10 @@ mod tests {
     fn argument_errors_use_upstream_texts() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = store(dir.path());
-        assert_eq!(
+        assert!(
             store
                 .call(&json!({"operations": []}))
-                .contains("Missing required target"),
-            true
+                .contains("Missing required target")
         );
         assert_eq!(
             store.call(&json!({"target": "memory"})),
