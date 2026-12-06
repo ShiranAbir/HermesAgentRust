@@ -421,6 +421,27 @@ impl Repl {
                 }
                 Ok(Flow::Continue)
             }
+            "save" => {
+                match crate::save_transcript::save(&self.session, &self.root, args).await {
+                    Ok(crate::save_transcript::SaveResult::Saved(path)) => say(
+                        self.json,
+                        &format!("  Conversation saved to {}", path.display()),
+                    ),
+                    Ok(crate::save_transcript::SaveResult::Usage) => {
+                        for line in crate::save_transcript::usage().lines() {
+                            say(self.json, line);
+                        }
+                    }
+                    Ok(crate::save_transcript::SaveResult::Empty) => {
+                        say(self.json, "  Nothing to save yet.");
+                    }
+                    Err(error) => say(
+                        self.json,
+                        &format!("  Could not save conversation: {error}"),
+                    ),
+                }
+                Ok(Flow::Continue)
+            }
             "new" => {
                 let requested = without_skip_tokens(args);
                 let mut title = None;
