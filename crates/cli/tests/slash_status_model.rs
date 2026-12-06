@@ -218,10 +218,7 @@ fn model_switch_applies_to_later_requests_and_status() {
         text.contains("  \u{2713} Model switched: second-model"),
         "{text}"
     );
-    assert!(
-        text.contains("    (session only \u{2014} add --global to persist)"),
-        "{text}"
-    );
+    assert!(text.contains("    (session only)"), "{text}");
     assert!(text.contains("Model: second-model (unknown)"), "{text}");
     assert!(text.contains("Tokens: 15"), "{text}");
 }

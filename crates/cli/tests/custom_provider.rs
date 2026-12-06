@@ -132,16 +132,29 @@ fn model_provider_selects_a_custom_entry_with_its_key_headers_and_model() {
 #[test]
 fn providers_dict_entry_with_a_responses_api_mode_uses_the_responses_wire() {
     let reply = json!({"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]});
-    let (address, task) = server(vec![reply]);
+    let (address, task) = server(vec![reply.clone(), reply]);
     let state = tempdir().unwrap();
     std::fs::write(
         state.path().join("config.yaml"),
         format!(
-            "model:\n  provider: custom:Relay\n  default: gpt-x\nproviders:\n  Relay:\n    api: http://{address}/v1\n    api_key: inline-relay-key\n    transport: responses\n"
+            "model:\n  provider: custom:Relay\nagent:\n  reasoning_overrides:\n    gpt-x: high\n    gpt-y: false\nproviders:\n  Relay:\n    api: http://{address}/v1\n    api_key: inline-relay-key\n    transport: responses\n    model: gpt-x\n"
         ),
     )
     .unwrap();
-    let output = chat(state.path());
+    let mut child = hermes(state.path())
+        .args(["chat"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"Hi\n/model gpt-y\nAgain\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
     assert!(
         output.status.success(),
         "{}",
@@ -154,6 +167,10 @@ fn providers_dict_entry_with_a_responses_api_mode_uses_the_responses_wire() {
         Some("Bearer inline-relay-key")
     );
     assert_eq!(seen[0].body["model"], "gpt-x");
+    assert_eq!(seen[0].body["reasoning"]["effort"], "high");
+    assert_eq!(seen[1].body["model"], "gpt-y");
+    assert_eq!(seen[1].body["reasoning"], json!({"effort":"none"}));
+    assert_eq!(seen[1].body["include"], json!([]));
 }
 
 #[test]
