@@ -1,0 +1,289 @@
+#![forbid(unsafe_code)]
+
+//! `providers:` / `custom_providers:` entries selected by `model.provider` and by
+//! `auxiliary.compression.provider`, against loopback servers only.
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener};
+use std::path::Path;
+use std::process::{Child, Command, Output, Stdio};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tempfile::tempdir;
+
+struct Seen {
+    path: String,
+    headers: String,
+    body: Value,
+}
+
+impl Seen {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+        })
+    }
+}
+
+/// Answer one connection per scripted body (HTTP 200 JSON) and return what each carried.
+fn server(replies: Vec<Value>) -> (SocketAddr, JoinHandle<Vec<Seen>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = thread::spawn(move || {
+        let mut seen = Vec::new();
+        for reply in replies {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
+            let mut bytes = Vec::new();
+            let mut chunk = [0_u8; 8192];
+            let header_end = loop {
+                let count = stream.read(&mut chunk).unwrap();
+                assert!(count > 0);
+                bytes.extend_from_slice(&chunk[..count]);
+                if let Some(index) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                    break index + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&bytes[..header_end]).into_owned();
+            let length = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap();
+            while bytes.len() < header_end + length {
+                let count = stream.read(&mut chunk).unwrap();
+                assert!(count > 0);
+                bytes.extend_from_slice(&chunk[..count]);
+            }
+            let path = head
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap()
+                .to_owned();
+            seen.push(Seen {
+                path,
+                headers: head,
+                body: serde_json::from_slice(&bytes[header_end..]).unwrap(),
+            });
+            let body = reply.to_string();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+        seen
+    });
+    (address, task)
+}
+
+fn completion(text: &str) -> Value {
+    json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":text}}]})
+}
+
+fn hermes(state: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hermes"));
+    command.env_clear().arg("--state-dir").arg(state);
+    command
+}
+
+fn chat(state: &Path) -> Output {
+    hermes(state).args(["chat", "-q", "Hi"]).output().unwrap()
+}
+
+#[test]
+fn model_provider_selects_a_custom_entry_with_its_key_headers_and_model() {
+    let (address, task) = server(vec![completion("hello")]);
+    let state = tempdir().unwrap();
+    std::fs::write(
+        state.path().join("config.yaml"),
+        format!(
+            "model:\n  provider: My Box\ncustom_providers:\n  - name: my-box\n    base_url: http://{address}/v1/\n    key_env: BOX_KEY\n    model: box-model\n    extra_headers:\n      X-Team: blue\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(state.path().join(".env"), "BOX_KEY=box-secret-key\n").unwrap();
+    let output = chat(state.path());
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let seen = task.join().unwrap();
+    assert_eq!(seen[0].path, "/v1/chat/completions");
+    assert_eq!(
+        seen[0].header("authorization"),
+        Some("Bearer box-secret-key")
+    );
+    assert_eq!(seen[0].header("x-team"), Some("blue"));
+    assert_eq!(seen[0].body["model"], "box-model");
+}
+
+#[test]
+fn providers_dict_entry_with_a_responses_api_mode_uses_the_responses_wire() {
+    let reply = json!({"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]});
+    let (address, task) = server(vec![reply]);
+    let state = tempdir().unwrap();
+    std::fs::write(
+        state.path().join("config.yaml"),
+        format!(
+            "model:\n  provider: custom:Relay\n  default: gpt-x\nproviders:\n  Relay:\n    api: http://{address}/v1\n    api_key: inline-relay-key\n    transport: responses\n"
+        ),
+    )
+    .unwrap();
+    let output = chat(state.path());
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let seen = task.join().unwrap();
+    assert_eq!(seen[0].path, "/v1/responses");
+    assert_eq!(
+        seen[0].header("authorization"),
+        Some("Bearer inline-relay-key")
+    );
+    assert_eq!(seen[0].body["model"], "gpt-x");
+}
+
+#[test]
+fn an_unresolvable_key_env_sends_the_placeholder_and_warns() {
+    let (address, task) = server(vec![completion("hello")]);
+    let state = tempdir().unwrap();
+    std::fs::write(
+        state.path().join("config.yaml"),
+        format!(
+            "model:\n  provider: box\n  default: m\ncustom_providers:\n  - name: box\n    base_url: http://{address}/v1\n    api_key: changeme\n    key_env: MISSING_BOX_KEY\n"
+        ),
+    )
+    .unwrap();
+    let output = chat(state.path());
+    assert!(output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("key_env MISSING_BOX_KEY"), "{stderr}");
+    assert!(!stderr.contains("changeme"));
+    let seen = task.join().unwrap();
+    // A placeholder inline key never hides key_env, and the unset variable leaves the inline value.
+    assert_eq!(seen[0].header("authorization"), Some("Bearer changeme"));
+}
+
+#[test]
+fn explicit_base_url_composes_over_the_entry_and_keeps_its_key() {
+    let (address, task) = server(vec![completion("hello")]);
+    let state = tempdir().unwrap();
+    std::fs::write(
+        state.path().join("config.yaml"),
+        "model:\n  provider: box\n  default: m\ncustom_providers:\n  - name: box\n    base_url: http://127.0.0.1:9/v1\n    api_key: entry-key-1\n",
+    )
+    .unwrap();
+    let url = format!("http://{address}/v1");
+    let output = hermes(state.path())
+        .args(["chat", "-q", "Hi", "--base-url", &url])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let seen = task.join().unwrap();
+    assert_eq!(seen[0].header("authorization"), Some("Bearer entry-key-1"));
+}
+
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn compression_route_can_name_a_custom_provider() {
+    use std::io::BufRead;
+
+    let (main_address, main_task) = server(vec![completion("final answer")]);
+    let (aux_address, aux_task) = server(vec![completion(
+        "## Historical Task Snapshot\nGUESS\n\n## Goal\nCUSTOM SUMMARY",
+    )]);
+    let state = tempdir().unwrap();
+    std::fs::write(
+        state.path().join("config.yaml"),
+        format!(
+            "model:\n  default: main-model\n  api_mode: chat_completions\n  base_url: http://{main_address}/v1\n  context_length: 4000\ncompression:\n  protect_first_n: 1\nauxiliary:\n  compression:\n    provider: summarizer\n    model: sum-model\ncustom_providers:\n  - name: Summarizer\n    base_url: http://{aux_address}/v1\n    key_env: SUM_KEY\n    extra_headers: {{X-Aux: \"yes\"}}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(state.path().join(".env"), "SUM_KEY=summary-secret\n").unwrap();
+    let mut command = hermes(state.path());
+    command
+        .env("API_SERVER_HOST", "127.0.0.1")
+        .env("API_SERVER_PORT", "0")
+        .env("API_SERVER_KEY", "synthetic-gateway-key-32-characters")
+        .env("HERMES_CHAT_COMPLETIONS_API_KEY", "main-key")
+        .arg("gateway")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = ChildGuard(command.spawn().unwrap());
+    let stdout = child.0.stdout.take().unwrap();
+    let mut line = String::new();
+    std::io::BufReader::new(stdout.take(512))
+        .read_line(&mut line)
+        .unwrap();
+    let base = line
+        .trim()
+        .strip_prefix("Gateway API listening at ")
+        .unwrap_or_else(|| panic!("unexpected gateway output {line:?}"))
+        .to_owned();
+    let filler = "lorem ipsum dolor sit amet ".repeat(65);
+    let mut messages = Vec::new();
+    for index in 0..24 {
+        messages.push(json!({"role": "user", "content": format!("question {index}: {filler}")}));
+        messages.push(json!({"role": "assistant", "content": format!("answer {index}: {filler}")}));
+    }
+    messages.push(json!({"role": "user", "content": "the latest question"}));
+    let body = json!({"messages": messages}).to_string();
+    let address = base.trim_start_matches("http://").to_owned();
+    let mut socket = std::net::TcpStream::connect(&address).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    write!(
+        socket,
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer synthetic-gateway-key-32-characters\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut response = String::new();
+    let _ = socket.read_to_string(&mut response);
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+
+    let aux = aux_task.join().unwrap();
+    assert!(
+        aux[0].body["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("summarization agent")
+    );
+    assert_eq!(aux[0].body["model"], "sum-model");
+    assert_eq!(
+        aux[0].header("authorization"),
+        Some("Bearer summary-secret")
+    );
+    assert_eq!(aux[0].header("x-aux"), Some("yes"));
+    let main = main_task.join().unwrap();
+    assert_eq!(main[0].header("authorization"), Some("Bearer main-key"));
+    assert!(main[0].header("x-aux").is_none());
+    assert!(main[0].body.to_string().contains("CUSTOM SUMMARY"));
+}

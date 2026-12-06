@@ -15,6 +15,7 @@ mod memory_tool;
 mod model;
 mod patch;
 mod profiles;
+mod providers;
 mod read_file;
 mod redact;
 mod save_transcript;
@@ -476,14 +477,20 @@ async fn main() -> Result<()> {
                     } else {
                         profile_config
                     };
+                    let custom = providers::main_route(&config, base_url.as_deref(), api_mode);
                     let base_url = base_url
+                        .or_else(|| custom.as_ref().map(|route| route.base_url.clone()))
                         .or(config.base_url.clone())
                         .context("set --base-url or model.base_url in the selected profile")?;
                     let model = model
                         .or(config.model.clone())
+                        .or_else(|| custom.as_ref().and_then(|route| route.model.clone()))
                         .context("set --model or model.default in the selected profile")?;
-                    let api_mode =
-                        ApiMode::resolve(api_mode, config.api_mode.as_deref(), &base_url)?;
+                    let api_mode = match &custom {
+                        Some(route) => route.mode,
+                        None => ApiMode::resolve(api_mode, config.api_mode.as_deref(), &base_url)?,
+                    };
+                    let custom_providers = config.custom_providers.clone();
                     let definitions = tools.definitions()?;
                     let compression = config.compression;
                     let main_model_name = model.clone();
@@ -518,7 +525,11 @@ async fn main() -> Result<()> {
                             .with_reasoning(reasoning),
                         ),
                     };
-                    auxiliary::apply(built, &main_model_name, &compression)
+                    let built = match &custom {
+                        Some(route) => providers::finish(built, route)?,
+                        None => built,
+                    };
+                    auxiliary::apply(built, &main_model_name, &compression, &custom_providers)
                 }
             };
             let mut session = SqliteSession::open(root.clone(), id, is_resume)

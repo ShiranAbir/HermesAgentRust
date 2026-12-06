@@ -292,16 +292,22 @@ pub(crate) fn build_model(
     if let Some(path) = fixture {
         return Ok(ChatModel::Fixture(FixtureModel::open(path)?));
     }
-    let base_url = config
-        .base_url
-        .as_deref()
+    let custom = crate::providers::main_route(config, None, None);
+    let base_url = custom
+        .as_ref()
+        .map(|route| route.base_url.as_str())
+        .or(config.base_url.as_deref())
         .context("set model.base_url in profile")?;
     let model = config
         .model
         .clone()
+        .or_else(|| custom.as_ref().and_then(|route| route.model.clone()))
         .context("set model.default in profile")?;
     let reasoning = config.reasoning_for_model(&model);
-    let mode = ApiMode::resolve(None, config.api_mode.as_deref(), base_url)?;
+    let mode = match &custom {
+        Some(route) => route.mode,
+        None => ApiMode::resolve(None, config.api_mode.as_deref(), base_url)?,
+    };
     let definitions = tools.definitions()?;
     let system = tools.system_prompt(profiles::read_soul(root)?);
     let main_model_name = model.clone();
@@ -322,10 +328,15 @@ pub(crate) fn build_model(
                 .with_reasoning(reasoning),
         ),
     };
+    let built = match &custom {
+        Some(route) => crate::providers::finish(built, route)?,
+        None => built,
+    };
     Ok(crate::auxiliary::apply(
         built,
         &main_model_name,
         &config.compression,
+        &config.custom_providers,
     ))
 }
 

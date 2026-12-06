@@ -1960,8 +1960,26 @@ way. Neither skip honors `abort_on_summary_failure`. The backoff, the probe dead
 streak persist in the guard row (upstream keeps the backoff in memory on a compressor that
 outlives the turn; a turn here is a fresh load).
 
-Open: provider, `base_url` and `api_key` routes of `auxiliary.compression` (only the
-model on the main route is ported), `message.refusal` and prose refusal detection,
+Custom providers (`hermes_cli/config_providers.py`, `runtime_provider_custom.py`,
+`auxiliary_client._resolve_named_custom_branch`): `providers:` entries are scanned before the
+legacy `custom_providers:` list, both deduplicated by provider key and by (name, URL, model).
+A name matches an entry by `custom_provider_aliases` (lower-cased name or key, spaces to `-`,
+`custom:` prefixed or bare); `auto`/empty match nothing; a canonical built-in name
+(`openai`, `anthropic`, `openrouter`) is claimed only by a `providers:` entry under that key.
+`enabled: false` hides an entry; entries need a name and a URL (`base_url`, `url` or `api`,
+camelCase accepted). The route is `model.provider` (main model, chat, gateway and cron) or
+`auxiliary.compression.provider`. An explicit `--base-url`/`--api-mode` or route `base_url`/
+`api_key` composes over the entry. Key order: explicit key, inline `api_key`, `key_env`
+(which beats an unusable placeholder inline key; a declared but unset variable warns), else
+`no-key-required` with a warning. An unrecognised `api_mode` is ignored and the URL decides.
+`extra_headers` ride on every request. A `custom_providers` mapping warns and yields no legacy
+entry. Differences: `key_cmd` is never run, credential pools and host-gated env keys are not
+consulted, `extra_body`, TLS settings and `session_affinity_header` are not applied, and a
+`model.provider` that names no entry keeps the plain `model.base_url` route instead of
+upstream's unknown-provider error. `inherit_from` belongs to plugin auxiliary tasks upstream
+(it never applies to `compression`) and is not ported.
+
+Open: other `auxiliary.compression` provider kinds (OAuth, pool), `message.refusal` and prose refusal detection,
 `classify_api_error`'s body-text verdicts (billing and context-overflow wording on a
 status the guard does not recognise), the Codex stall class, tool-result summaries inside
 the fallback, and the gateway hygiene cooldown rows.
