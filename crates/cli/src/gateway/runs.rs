@@ -3,13 +3,19 @@
 //! Mirrors the pinned `gateway/platforms/api_server_runs.py`: `POST /v1/runs` admits a
 //! turn and answers 202 at once, `GET /v1/runs/{id}` polls a `hermes.run` record, and
 //! `GET /v1/runs/{id}/events` replays and follows a sequenced SSE stream. Approvals
-//! reuse the transport in `approval.rs`. Runs live in memory for this process only;
-//! the durable store is not ported, so without upstream's session authority
-//! `clarify` and `resolve-unknown` answer its `not_found` refusal. Admission is
-//! capped by `gateway.api_server.max_concurrent_runs`.
+//! reuse the transport in `approval.rs`. Live runs and their event backlog sit in
+//! memory; a run admitted under an `Idempotency-Key` also has its key and public
+//! status persisted in the profile's SQLite store (upstream's
+//! `RunIdempotencyStore`), so a replay and `GET /v1/runs/{id}` survive a restart and
+//! a run whose gateway died is reported `interrupted`. Events are not durable
+//! (upstream answers 404 for a stream that no longer exists). Without upstream's
+//! session authority `clarify` and `resolve-unknown` answer its `not_found`
+//! refusal. Admission is capped by `gateway.api_server.max_concurrent_runs`.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
+use std::path::PathBuf;
+use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -22,6 +28,7 @@ use axum::response::{IntoResponse, Response};
 use futures_util::stream;
 use hermes_contracts::{Message, TokenUsage, TurnEvent};
 use hermes_runtime::{SteerQueue, TurnError, TurnInput, TurnLimits, run_turn_steered};
+use hermes_sqlite::{Lookup, RETENTION_SECONDS, Reservation, RunRecord, SqliteRunStore};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -43,8 +50,6 @@ const BACKLOG_LIMIT: usize = 1000;
 const RETAINED_RUNS: usize = 256;
 /// Upstream `CHAT_COMPLETIONS_SSE_KEEPALIVE_SECONDS`.
 const KEEPALIVE: Duration = Duration::from_secs(30);
-/// How long an `Idempotency-Key` keeps naming its run.
-const IDEMPOTENCY_TTL: Duration = Duration::from_secs(3600);
 const TERMINAL: [&str; 4] = ["completed", "failed", "cancelled", "interrupted"];
 /// Upstream `_TOOL_COMPLETED_PREVIEW_MAX_CHARS`.
 const TOOL_PREVIEW_MAX_CHARS: usize = 500;
@@ -73,6 +78,124 @@ fn fields<const N: usize>(pairs: [(&str, Value); N]) -> Map<String, Value> {
         .collect()
 }
 
+/// Upstream `_set_run_status`: status fields whose change is persisted even when the
+/// status word itself stays the same.
+const PERSISTED_FIELDS: [&str; 6] = [
+    "output",
+    "error",
+    "usage",
+    "pending_steer",
+    "session_id",
+    "shutdown_requested_at",
+];
+
+/// Work for the thread that owns the SQLite writes of run statuses.
+enum Write {
+    Status(String, Value),
+    /// Acknowledge once every earlier write has landed.
+    Flush(Sender<()>),
+}
+
+/// The durable half of the run store: upstream's `RunIdempotencyStore` plus the owner
+/// identity stamped on each reservation.
+struct Durable {
+    store: Arc<SqliteRunStore>,
+    writes: Sender<Write>,
+    owner_pid: i64,
+    owner_started: String,
+}
+
+/// Start-time fingerprint of a process, `None` when it does not exist. Upstream reads
+/// the platform's process start time; `ps` supplies it without unsafe code.
+fn process_fingerprint(pid: i64) -> Option<String> {
+    let output = std::process::Command::new("ps")
+        .args(["-o", "lstart=", "-p", &pid.to_string()])
+        .env("LC_ALL", "C")
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (output.status.success() && !text.is_empty()).then_some(text)
+}
+
+impl Durable {
+    fn open(profile_root: PathBuf) -> Result<Self, hermes_runtime::AdapterError> {
+        let store = Arc::new(SqliteRunStore::open(profile_root, RETENTION_SECONDS)?);
+        let (writes, queue) = channel::<Write>();
+        let writer = Arc::clone(&store);
+        // One thread keeps a run's status writes in order and off the async executor.
+        std::thread::Builder::new()
+            .name("run-status-writer".to_owned())
+            .spawn(move || {
+                for write in queue {
+                    match write {
+                        Write::Status(run_id, status) => {
+                            if let Err(error) = writer.update_status(&run_id, &status, now()) {
+                                eprintln!(
+                                    "[api_server] failed to persist idempotent run status {run_id}: {error}"
+                                );
+                            }
+                        }
+                        Write::Flush(done) => {
+                            let _ = done.send(());
+                        }
+                    }
+                }
+            })?;
+        let owner_pid = i64::from(std::process::id());
+        Ok(Self {
+            store,
+            writes,
+            owner_pid,
+            owner_started: process_fingerprint(owner_pid).unwrap_or_default(),
+        })
+    }
+
+    /// Upstream `_owner_alive`: the recorded pid exists and is the same incarnation.
+    fn owner_alive(&self, pid: i64, started: &str) -> bool {
+        if pid <= 0 {
+            return false;
+        }
+        let current = if pid == self.owner_pid {
+            Some(self.owner_started.clone())
+        } else {
+            process_fingerprint(pid)
+        };
+        current
+            .is_some_and(|current| started.is_empty() || current.is_empty() || current == started)
+    }
+
+    /// Upstream `_durable_run_status`: a stored run whose owner is gone settles as
+    /// `interrupted`.
+    fn recover(&self, scope: &str, run_id: &str) -> Option<Map<String, Value>> {
+        let record = self.store.status_for_run(scope, run_id).ok()??;
+        let Value::Object(mut status) = record.status else {
+            return None;
+        };
+        let terminal = status
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|status| TERMINAL.contains(&status));
+        if !terminal && !self.owner_alive(record.owner_pid, &record.owner_started) {
+            status.insert("status".to_owned(), json!("interrupted"));
+            status.insert(
+                "error".to_owned(),
+                json!("The gateway restarted before this run settled."),
+            );
+            status.insert("last_event".to_owned(), json!("run.interrupted"));
+            status.insert("updated_at".to_owned(), json!(now()));
+            status.remove("approval");
+            if let Err(error) =
+                self.store
+                    .update_status(run_id, &Value::Object(status.clone()), now())
+            {
+                eprintln!("[api_server] failed to persist interrupted run {run_id}: {error}");
+            }
+        }
+        Some(status)
+    }
+}
+
 struct Run {
     owner: Arc<str>,
     status: Map<String, Value>,
@@ -82,9 +205,28 @@ struct Run {
     version: watch::Sender<u64>,
     cancel: CancellationToken,
     steer: SteerQueue,
+    /// Status writes of a run admitted under an `Idempotency-Key`.
+    persist: Option<Sender<Write>>,
+    /// Loaded from the durable store: it has no live event stream or turn here.
+    hydrated: bool,
 }
 
 impl Run {
+    fn new(owner: Arc<str>, status: Map<String, Value>) -> Self {
+        Self {
+            owner,
+            status,
+            backlog: VecDeque::new(),
+            next_seq: 0,
+            terminal: false,
+            version: watch::channel(0).0,
+            cancel: CancellationToken::new(),
+            steer: SteerQueue::default(),
+            persist: None,
+            hydrated: false,
+        }
+    }
+
     fn finished(&self) -> bool {
         self.status
             .get("status")
@@ -114,26 +256,59 @@ impl Run {
     }
 
     fn set_status(&mut self, status: &str, extra: Map<String, Value>) {
+        let previous = self.status.get("status").and_then(Value::as_str);
+        let persist = previous != Some(status)
+            || TERMINAL.contains(&status)
+            || PERSISTED_FIELDS.iter().any(|key| extra.contains_key(*key));
         self.status.insert("status".to_owned(), json!(status));
         self.status.insert("updated_at".to_owned(), json!(now()));
         self.status.extend(extra);
         if status != "waiting_for_approval" {
             self.status.remove("approval");
         }
+        if persist
+            && let Some(writes) = &self.persist
+            && let Some(run_id) = self.status.get("run_id").and_then(Value::as_str)
+        {
+            let _ = writes.send(Write::Status(
+                run_id.to_owned(),
+                Value::Object(self.status.clone()),
+            ));
+        }
     }
-}
-
-struct IdempotentRun {
-    fingerprint: String,
-    run_id: String,
-    stored_at: Instant,
 }
 
 #[derive(Default)]
 struct Inner {
     runs: HashMap<String, Run>,
     order: VecDeque<String>,
-    idempotency: HashMap<(String, String), IdempotentRun>,
+}
+
+impl Inner {
+    /// Forget the oldest finished runs beyond the retained count.
+    fn trim(&mut self) {
+        while self.order.len() > RETAINED_RUNS {
+            let Some(oldest) = self.order.front().cloned() else {
+                break;
+            };
+            if self.runs.get(&oldest).is_some_and(|run| !run.terminal) {
+                break;
+            }
+            self.order.pop_front();
+            self.runs.remove(&oldest);
+        }
+    }
+
+    fn insert(&mut self, run_id: &str, run: Run) {
+        self.runs.insert(run_id.to_owned(), run);
+        self.order.push_back(run_id.to_owned());
+        self.trim();
+    }
+
+    fn forget(&mut self, run_id: &str) {
+        self.runs.remove(run_id);
+        self.order.retain(|id| id != run_id);
+    }
 }
 
 /// What a keyed `POST /v1/runs` found.
@@ -143,6 +318,8 @@ enum Admission {
     Conflict,
     /// The concurrent-run cap is reached; carries the cap.
     Limited(usize),
+    /// The durable store could not answer.
+    Unavailable,
 }
 
 /// One frame of a run's event stream after a cursor.
@@ -160,6 +337,7 @@ pub(super) struct RunRegistry {
     inner: Mutex<Inner>,
     /// `gateway.api_server.max_concurrent_runs`; `0` disables the cap.
     limit: usize,
+    durable: Option<Arc<Durable>>,
 }
 
 impl Default for RunRegistry {
@@ -169,19 +347,60 @@ impl Default for RunRegistry {
 }
 
 impl RunRegistry {
+    /// A registry whose keyed runs live in memory only.
     pub(super) fn with_limit(limit: usize) -> Self {
         Self {
             inner: Mutex::default(),
             limit,
+            durable: None,
         }
+    }
+
+    /// A registry that persists keyed runs in the profile's SQLite store. Blocks on
+    /// SQLite and `ps`: call from `spawn_blocking`.
+    pub(super) fn durable(
+        limit: usize,
+        profile_root: PathBuf,
+    ) -> Result<Self, hermes_runtime::AdapterError> {
+        Ok(Self {
+            inner: Mutex::default(),
+            limit,
+            durable: Some(Arc::new(Durable::open(profile_root)?)),
+        })
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Load a run this process no longer (or never) held from the durable store, so
+    /// status, stop and replay answer after a restart.
+    pub(super) async fn hydrate(&self, run_id: &str, scope: &str) {
+        let Some(durable) = self.durable.clone() else {
+            return;
+        };
+        if self.lock().runs.contains_key(run_id) {
+            return;
+        }
+        let writes = durable.writes.clone();
+        let (id, owner) = (run_id.to_owned(), scope.to_owned());
+        let Ok(Some(status)) =
+            tokio::task::spawn_blocking(move || durable.recover(&owner, &id)).await
+        else {
+            return;
+        };
+        let mut run = Run::new(Arc::from(scope), status);
+        run.hydrated = true;
+        run.terminal = true;
+        run.persist = Some(writes);
+        let mut inner = self.lock();
+        if !inner.runs.contains_key(run_id) {
+            inner.insert(run_id, run);
+        }
+    }
+
     /// Reserve a run, or resolve its `Idempotency-Key` to the run already admitted.
-    fn admit(
+    async fn admit(
         &self,
         owner: &Arc<str>,
         run_id: &str,
@@ -189,37 +408,26 @@ impl RunRegistry {
         model: &str,
         key: Option<(&str, String)>,
     ) -> Admission {
-        let mut inner = self.lock();
-        inner
-            .idempotency
-            .retain(|_, entry| entry.stored_at.elapsed() <= IDEMPOTENCY_TTL);
-        if let Some((key, fingerprint)) = &key {
-            let scoped = (owner.to_string(), (*key).to_owned());
-            if let Some(entry) = inner.idempotency.get(&scoped) {
-                if &entry.fingerprint != fingerprint {
-                    return Admission::Conflict;
-                }
-                if let Some(run) = inner.runs.get(&entry.run_id) {
-                    return Admission::Replay(
-                        entry.run_id.clone(),
-                        Value::Object(run.status.clone()),
-                    );
-                }
-            }
-            if self.at_limit(&inner) {
-                return Admission::Limited(self.limit);
-            }
-            inner.idempotency.insert(
-                scoped,
-                IdempotentRun {
-                    fingerprint: fingerprint.clone(),
-                    run_id: run_id.to_owned(),
-                    stored_at: Instant::now(),
-                },
+        let durable = self.durable.clone().zip(key);
+        // A lost-acceptance replay resolves even while the original run holds the last
+        // slot; this read reserves nothing.
+        if let Some((durable, (key, fingerprint))) = &durable {
+            let (store, scope, key, fingerprint) = (
+                Arc::clone(&durable.store),
+                owner.to_string(),
+                (*key).to_owned(),
+                fingerprint.clone(),
             );
-        }
-        if key.is_none() && self.at_limit(&inner) {
-            return Admission::Limited(self.limit);
+            let found = tokio::task::spawn_blocking(move || {
+                store.lookup(&scope, &key, &fingerprint, now())
+            })
+            .await;
+            match found {
+                Ok(Ok(Lookup::Reused(record))) => return self.replay(owner, record).await,
+                Ok(Ok(Lookup::Conflict(_))) => return Admission::Conflict,
+                Ok(Ok(Lookup::Missing)) => {}
+                _ => return Admission::Unavailable,
+            }
         }
         let created = now();
         let status = fields([
@@ -231,36 +439,67 @@ impl RunRegistry {
             ("session_id", json!(session_id)),
             ("model", json!(model)),
         ]);
-        let cancel = CancellationToken::new();
-        inner.runs.insert(
-            run_id.to_owned(),
-            Run {
-                owner: Arc::clone(owner),
-                status,
-                backlog: VecDeque::new(),
-                next_seq: 0,
-                terminal: false,
-                version: watch::channel(0).0,
-                cancel: cancel.clone(),
-                steer: SteerQueue::default(),
-            },
-        );
-        inner.order.push_back(run_id.to_owned());
-        while inner.order.len() > RETAINED_RUNS {
-            let Some(oldest) = inner.order.front().cloned() else {
-                break;
-            };
-            if inner.runs.get(&oldest).is_some_and(|run| !run.terminal) {
-                break;
+        let cancel = {
+            let mut inner = self.lock();
+            if self.at_limit(&inner) {
+                return Admission::Limited(self.limit);
             }
-            inner.order.pop_front();
-            inner.runs.remove(&oldest);
+            let mut run = Run::new(Arc::clone(owner), status.clone());
+            if let Some((durable, _)) = &durable {
+                run.persist = Some(durable.writes.clone());
+            }
+            let cancel = run.cancel.clone();
+            inner.insert(run_id, run);
+            cancel
+        };
+        let Some((durable, (key, fingerprint))) = durable else {
+            return Admission::Created(cancel);
+        };
+        let (store, scope, run, key, owner_started) = (
+            Arc::clone(&durable.store),
+            owner.to_string(),
+            run_id.to_owned(),
+            key.to_owned(),
+            durable.owner_started.clone(),
+        );
+        let pid = durable.owner_pid;
+        let reserved = tokio::task::spawn_blocking(move || {
+            store.reserve(
+                (&scope, &key, &fingerprint),
+                &run,
+                &Value::Object(status),
+                (pid, &owner_started),
+                now(),
+            )
+        })
+        .await;
+        match reserved {
+            Ok(Ok(Reservation::Created)) => Admission::Created(cancel),
+            Ok(Ok(Reservation::Reused(record))) => {
+                self.lock().forget(run_id);
+                self.replay(owner, record).await
+            }
+            Ok(Ok(Reservation::Conflict(_))) => {
+                self.lock().forget(run_id);
+                Admission::Conflict
+            }
+            _ => {
+                self.lock().forget(run_id);
+                Admission::Unavailable
+            }
         }
-        let live: HashSet<String> = inner.runs.keys().cloned().collect();
-        inner
-            .idempotency
-            .retain(|_, entry| live.contains(&entry.run_id));
-        Admission::Created(cancel)
+    }
+
+    /// Upstream `_replay_or_conflict`: the admitted run's current status, hydrated from
+    /// the store when this process does not hold it.
+    async fn replay(&self, owner: &str, record: RunRecord) -> Admission {
+        self.hydrate(&record.run_id, owner).await;
+        let status = self
+            .lock()
+            .runs
+            .get(&record.run_id)
+            .map_or(record.status, |run| Value::Object(run.status.clone()));
+        Admission::Replay(record.run_id, status)
     }
 
     /// Upstream counts `queued`, `running`, `waiting_for_approval` and `stopping` runs as
@@ -336,7 +575,7 @@ impl RunRegistry {
     fn finish(&self, run_id: &str, status: &str, terminal: Map<String, Value>) {
         let event_name = format!("run.{status}");
         let mut inner = self.lock();
-        let Some(run) = inner.runs.get_mut(run_id) else {
+        let Some(run) = inner.runs.get_mut(run_id).filter(|run| !run.finished()) else {
             return;
         };
         let mut terminal = terminal;
@@ -351,6 +590,44 @@ impl RunRegistry {
         run.push(None);
     }
 
+    /// Upstream `_mark_shutdown_interrupted_runs`: every unfinished run settles as
+    /// `interrupted`, its stream closes, and the durable record is flushed before the
+    /// process exits.
+    pub(super) async fn interrupt_all(&self) {
+        {
+            let mut inner = self.lock();
+            for (run_id, run) in &mut inner.runs {
+                if run.finished() || run.hydrated {
+                    continue;
+                }
+                let mut terminal = terminal_fields("interrupted");
+                terminal.insert("interrupted".to_owned(), json!(true));
+                terminal.insert(
+                    "error".to_owned(),
+                    json!("Gateway shutdown interrupted the run."),
+                );
+                let mut status_fields = terminal.clone();
+                status_fields.insert("last_event".to_owned(), json!("run.interrupted"));
+                run.set_status("interrupted", status_fields);
+                run.push(Some(run_event(run_id, "run.interrupted", terminal)));
+                run.push(None);
+                run.cancel.cancel();
+            }
+        }
+        self.flush().await;
+    }
+
+    /// Wait for every queued durable status write to land.
+    async fn flush(&self) {
+        let Some(durable) = &self.durable else {
+            return;
+        };
+        let (done, landed) = channel();
+        if durable.writes.send(Write::Flush(done)).is_ok() {
+            let _ = tokio::task::spawn_blocking(move || landed.recv()).await;
+        }
+    }
+
     fn owned_status(&self, run_id: &str, owner: &str) -> Option<Value> {
         self.lock()
             .runs
@@ -363,7 +640,7 @@ impl RunRegistry {
         self.lock()
             .runs
             .get(run_id)
-            .filter(|run| run.owner.as_ref() == owner)
+            .filter(|run| run.owner.as_ref() == owner && !run.hydrated)
             .map(|run| run.version.subscribe())
     }
 
@@ -480,6 +757,7 @@ pub(super) async fn status(
     if !authorized(&headers, &state.api_key) {
         return auth_error();
     }
+    state.runs.hydrate(&run_id, &state.idempotency_scope).await;
     match state.runs.owned_status(&run_id, &state.idempotency_scope) {
         Some(status) => Json(status).into_response(),
         None => run_not_found(&run_id),
@@ -495,6 +773,7 @@ pub(super) async fn stop(
     if !authorized(&headers, &state.api_key) {
         return auth_error();
     }
+    state.runs.hydrate(&run_id, &state.idempotency_scope).await;
     match state.runs.stop(&run_id, &state.idempotency_scope) {
         Some(body) => Json(body).into_response(),
         None => run_not_found(&run_id),
@@ -528,6 +807,7 @@ pub(super) async fn steer(
         return auth_error();
     }
     let owner = state.idempotency_scope.as_ref();
+    state.runs.hydrate(&run_id, owner).await;
     let refused = || {
         openai_error(
             StatusCode::CONFLICT,
@@ -586,6 +866,7 @@ pub(super) async fn clarify(
     if !authorized(&headers, &state.api_key) {
         return auth_error();
     }
+    state.runs.hydrate(&run_id, &state.idempotency_scope).await;
     if !state.runs.owns(&run_id, &state.idempotency_scope) {
         return run_not_found(&run_id);
     }
@@ -605,6 +886,7 @@ pub(super) async fn resolve_unknown(
     if !authorized(&headers, &state.api_key) {
         return auth_error();
     }
+    state.runs.hydrate(&run_id, &state.idempotency_scope).await;
     if !state.runs.owns(&run_id, &state.idempotency_scope) {
         return run_not_found(&run_id);
     }
@@ -919,13 +1201,17 @@ pub(super) async fn create(
             fingerprint(&body, session_key.as_ref()),
         )
     });
-    let cancel = match state.runs.admit(
-        &state.idempotency_scope,
-        &run_id,
-        session_id.as_str(),
-        &model,
-        key,
-    ) {
+    let cancel = match state
+        .runs
+        .admit(
+            &state.idempotency_scope,
+            &run_id,
+            session_id.as_str(),
+            &model,
+            key,
+        )
+        .await
+    {
         Admission::Created(cancel) => cancel,
         Admission::Conflict => {
             return openai_error(
@@ -935,6 +1221,13 @@ pub(super) async fn create(
             );
         }
         Admission::Limited(limit) => return limited(limit),
+        Admission::Unavailable => {
+            return openai_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Run idempotency storage is unavailable",
+                Some("store_unavailable"),
+            );
+        }
         Admission::Replay(original, status) => {
             let current = status["status"].as_str().unwrap_or("queued");
             return accepted(&original, current, session_key, true);

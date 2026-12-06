@@ -1031,3 +1031,186 @@ async fn a_named_run_session_reuses_its_stored_system_prompt() {
     // The persona is the stored one; only the request-level text follows it afresh.
     assert_eq!(system(1), "Original persona\n\nSecond ask");
 }
+
+/// A keyed POST with a fixed key, so a replay needs only the input text.
+async fn keyed(base: &str, input: &str) -> reqwest::Response {
+    auth(client().post(format!("{base}/v1/runs")))
+        .header("Idempotency-Key", "durable-key")
+        .json(&json!({"input": input}))
+        .send()
+        .await
+        .unwrap()
+}
+
+/// Boot a gateway over an existing state directory, as after a restart.
+async fn restart(state: &Path, workspace: &Path) -> (ChildGuard, String) {
+    let (address, _provider) = provider(Vec::new()).await;
+    start_gateway(
+        state,
+        workspace,
+        "",
+        "chat_completions",
+        ("HERMES_CHAT_COMPLETIONS_API_KEY", "provider-secret"),
+        address,
+    )
+}
+
+async fn assert_interrupted(base: &str, run_id: &str, error: &str) {
+    let (code, record) = status(base, run_id).await;
+    assert_eq!(code, reqwest::StatusCode::OK);
+    assert_eq!(record["status"], "interrupted");
+    assert_eq!(record["error"], error);
+    assert_eq!(record["last_event"], "run.interrupted");
+    assert_eq!(record["run_id"], run_id);
+    // Events are not durable: upstream answers 404 for a stream that is gone.
+    let response = events(base, run_id).await;
+    assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+    // A stop on a settled run reports its record.
+    let (code, stopped) = post(base, &format!("/v1/runs/{run_id}/stop"), json!({})).await;
+    assert_eq!(code, reqwest::StatusCode::OK);
+    assert_eq!(stopped["status"], "interrupted");
+}
+
+async fn assert_replays(base: &str, run_id: &str, expected: &str) {
+    let replay = keyed(base, "Do it").await;
+    assert_eq!(replay.status(), reqwest::StatusCode::ACCEPTED);
+    assert_eq!(replay.headers()["idempotency-replayed"], "true");
+    let replay: Value = replay.json().await.unwrap();
+    assert_eq!(replay["run_id"], run_id);
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(replay["status"], expected);
+    let conflict = keyed(base, "Something else").await;
+    assert_eq!(conflict.status(), reqwest::StatusCode::CONFLICT);
+    let body: Value = conflict.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "idempotency_key_conflict");
+}
+
+async fn keyed_run_id(base: &str) -> String {
+    let first = keyed(base, "Do it").await;
+    assert_eq!(first.status(), reqwest::StatusCode::ACCEPTED);
+    first.json::<Value>().await.unwrap()["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[tokio::test]
+async fn a_killed_gateway_leaves_its_keyed_run_interrupted_and_replayable() {
+    let workspace = tempdir().unwrap();
+    let state = tempdir().unwrap();
+    let (reply, _gate) = held(stream_text("never"));
+    let (address, _provider) = provider(vec![reply]).await;
+    let (child, base) = start_gateway(
+        state.path(),
+        workspace.path(),
+        "",
+        "chat_completions",
+        ("HERMES_CHAT_COMPLETIONS_API_KEY", "provider-secret"),
+        address,
+    );
+    let run_id = keyed_run_id(&base).await;
+    running(&base, &run_id).await;
+    // Kill the process mid-run: nothing gets a chance to settle the record.
+    drop(child);
+
+    let (_second, base) = restart(state.path(), workspace.path()).await;
+    assert_interrupted(
+        &base,
+        &run_id,
+        "The gateway restarted before this run settled.",
+    )
+    .await;
+    assert_replays(&base, &run_id, "interrupted").await;
+    // Another key is unaffected and does not replay.
+    let fresh = auth(client().post(format!("{base}/v1/runs")))
+        .header("Idempotency-Key", "other-key")
+        .json(&json!({"input": "Do it"}))
+        .send()
+        .await
+        .unwrap();
+    let fresh: Value = fresh.json().await.unwrap();
+    assert_eq!(fresh["replayed"], false);
+    assert_ne!(fresh["run_id"], run_id);
+}
+
+#[tokio::test]
+async fn a_settled_keyed_run_replays_with_its_record_after_a_restart() {
+    let gateway = gateway_with(vec![stream_text("All done")], "").await;
+    let run_id = keyed_run_id(&gateway.base).await;
+    let record = settled(&gateway.base, &run_id).await;
+    assert_eq!(record["status"], "completed");
+    // The terminal write lands asynchronously; wait until it is on disk.
+    let database = gateway
+        ._state
+        .path()
+        .join("profiles/coder/sessions.sqlite3");
+    for _ in 0..100 {
+        let connection = rusqlite::Connection::open(&database).unwrap();
+        let stored: String = connection
+            .query_row(
+                "SELECT status_json FROM run_idempotency WHERE run_id = ?1",
+                [&run_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        if stored.contains("\"completed\"") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let Gateway {
+        workspace,
+        _state,
+        provider,
+        _child,
+        ..
+    } = gateway;
+    drop(_child);
+    provider.abort();
+
+    let (_second, base) = restart(_state.path(), workspace.path()).await;
+    let (code, restored) = status(&base, &run_id).await;
+    assert_eq!(code, reqwest::StatusCode::OK);
+    assert_eq!(restored["status"], "completed");
+    assert_eq!(restored["output"], "All done");
+    assert_eq!(restored["session_id"], record["session_id"]);
+    assert_replays(&base, &run_id, "completed").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_graceful_shutdown_interrupts_unfinished_runs_durably() {
+    let workspace = tempdir().unwrap();
+    let state = tempdir().unwrap();
+    let (reply, _gate) = held(stream_text("never"));
+    let (address, _provider) = provider(vec![reply]).await;
+    let (mut child, base) = start_gateway(
+        state.path(),
+        workspace.path(),
+        "",
+        "chat_completions",
+        ("HERMES_CHAT_COMPLETIONS_API_KEY", "provider-secret"),
+        address,
+    );
+    let run_id = keyed_run_id(&base).await;
+    running(&base, &run_id).await;
+    let signalled = Command::new("kill")
+        .args(["-INT", &child.0.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(signalled.success());
+    for _ in 0..100 {
+        if child.0.try_wait().unwrap().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        child.0.try_wait().unwrap().is_some(),
+        "gateway did not exit"
+    );
+
+    let (_second, base) = restart(state.path(), workspace.path()).await;
+    assert_interrupted(&base, &run_id, "Gateway shutdown interrupted the run.").await;
+    assert_replays(&base, &run_id, "interrupted").await;
+}

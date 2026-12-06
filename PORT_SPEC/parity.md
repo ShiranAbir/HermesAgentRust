@@ -1112,6 +1112,30 @@ owned run gets 409 `{"error": {"message": "not_found", "code": "not_found"}}`
 (clarify validates a JSON object body first; resolve-unknown ignores the body);
 there is no Rust clarify tool to answer.
 
+Durable store (`api_server_run_idempotency.py`, `_durable_run_status`):
+a run admitted with an `Idempotency-Key` is reserved in `run_idempotency` in
+the profile's `sessions.sqlite3` (unique `(scope, key)` inside `BEGIN
+IMMEDIATE`; fingerprint, run ID, public status JSON, owner pid and start-time
+fingerprint). Status writes happen on a status change, a terminal status, or
+a change to `output`, `error`, `usage`, `pending_steer` or `session_id`, as
+`_set_run_status`, on one writer thread. A lookup precedes the concurrency
+check and a replay resolves even at the cap; a replay answers 202 with the
+run's current status (loaded from the store when this process does not hold
+it). Terminal rows older than 24 hours (`RETENTION_SECONDS`) are pruned at
+the next lookup or reserve; unfinished rows never are. After a restart,
+status, stop, steer and replay load the record; a non-terminal run whose
+owner pid is gone, or has a different start time, becomes `interrupted` with
+`error` "The gateway restarted before this run settled." and `last_event`
+`run.interrupted`, persisted. Graceful shutdown (SIGINT) marks unfinished
+runs `interrupted` with "Gateway shutdown interrupted the run." (event
+`run.interrupted`) and flushes before exit. The event backlog stays in memory
+and bounded at 1000 as upstream, so a restored run's `/events` is 404, as
+upstream. Rust differs in: the owner start time is `ps -o lstart=` text, not an
+integer; runs without a key are not persisted (as upstream); an unreadable
+store fails startup rather than falling back to process memory (503
+`store_unavailable` if it fails mid-run); the one-hour in-memory key TTL is
+gone; room-grant `retention_until` and `acknowledged_at` are not ported.
+
 Admission is capped by `gateway.api_server.max_concurrent_runs` (default 10,
 `0` disables, negatives read as `0`, unreadable config keeps the default). A
 new run past the cap is 429 with `Retry-After: 1` and `{"error": {"message":
