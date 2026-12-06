@@ -246,6 +246,7 @@ struct Repl {
     compaction: Option<CompactionPolicy>,
     json: bool,
     started: Instant,
+    pending_title: Option<String>,
     /// Upstream builds its agent on the first message; `/usage` and `/compress` say so before.
     agent_started: bool,
 }
@@ -287,6 +288,26 @@ fn preview(text: &str, limit: usize) -> (String, &'static str) {
     }
 }
 
+/// Match the printable and length rules used by the classic CLI's `sanitize_title`.
+fn sanitize_title(raw: &str) -> Result<String, String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|ch| {
+            !matches!(*ch as u32, 0x00..=0x08 | 0x0b..=0x0c | 0x0e..=0x1f | 0x7f)
+                && !matches!(*ch as u32, 0x200b..=0x200f | 0x2028..=0x202e | 0x2060..=0x2069 | 0xfeff | 0xfffc | 0xfff9..=0xfffb)
+        })
+        .collect();
+    let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() {
+        return Ok(cleaned);
+    }
+    let length = cleaned.chars().count();
+    if length > 100 {
+        return Err(format!("Title too long ({length} chars, max 100)"));
+    }
+    Ok(cleaned)
+}
+
 impl Repl {
     async fn dispatch(
         &mut self,
@@ -316,6 +337,84 @@ impl Repl {
             "help" => {
                 for line in crate::slash::help(args) {
                     say(self.json, &line);
+                }
+                Ok(Flow::Continue)
+            }
+            "title" => {
+                let id = self.session.id().to_string();
+                if args.is_empty() {
+                    say(self.json, &format!("  Session ID: {id}"));
+                    let stored = self
+                        .session
+                        .title()
+                        .await
+                        .map_err(anyhow::Error::from_boxed)?;
+                    match (stored, self.pending_title.clone()) {
+                        (Some(title), _) => say(self.json, &format!("  Title: {title}")),
+                        (None, Some(title)) => {
+                            say(self.json, &format!("  Title (pending): {title}"))
+                        }
+                        (None, None) => say(
+                            self.json,
+                            "  No title set. Usage: /title <your session title>",
+                        ),
+                    }
+                    return Ok(Flow::Continue);
+                }
+                let title = match sanitize_title(args) {
+                    Ok(title) => title,
+                    Err(error) => {
+                        say(self.json, &format!("  {error}"));
+                        return Ok(Flow::Continue);
+                    }
+                };
+                if title.is_empty() {
+                    say(
+                        self.json,
+                        "  Title is empty after cleanup. Please use printable characters.",
+                    );
+                } else if let Some(existing_id) = self
+                    .session
+                    .title_owner(title.clone())
+                    .await
+                    .map_err(anyhow::Error::from_boxed)?
+                {
+                    say(
+                        self.json,
+                        &format!("  Title '{title}' is already in use by session {existing_id}"),
+                    );
+                } else {
+                    if self
+                        .session
+                        .has_messages()
+                        .await
+                        .map_err(anyhow::Error::from_boxed)?
+                    {
+                        if let Some(existing_id) = self
+                            .session
+                            .set_title(title.clone())
+                            .await
+                            .map_err(anyhow::Error::from_boxed)?
+                        {
+                            say(
+                                self.json,
+                                &format!(
+                                    "  Title '{title}' is already in use by session {existing_id}"
+                                ),
+                            );
+                            return Ok(Flow::Continue);
+                        }
+                        self.pending_title = None;
+                        say(self.json, &format!("  Session title set: {title}"));
+                    } else {
+                        self.pending_title = Some(title.clone());
+                        say(
+                            self.json,
+                            &format!(
+                                "  Session title queued: {title} (will be saved on first message)"
+                            ),
+                        );
+                    }
                 }
                 Ok(Flow::Continue)
             }
@@ -398,6 +497,7 @@ impl Repl {
         self.tools.approvals =
             SessionApprovals::with_shared_grants(id, self.timeout, Arc::clone(&self.grants) as _);
         self.session = session;
+        self.pending_title = None;
         self.started = Instant::now();
         self.agent_started = false;
         Ok(())
@@ -860,6 +960,7 @@ pub async fn run(setup: Setup) -> Result<()> {
         compaction,
         json,
         started: Instant::now(),
+        pending_title: None,
         agent_started: false,
     };
     let tty = io::stdin().is_terminal();
@@ -921,6 +1022,28 @@ pub async fn run(setup: Setup) -> Result<()> {
         .await;
         if let Err(error) = result {
             eprintln!("Error: {error:#}");
+        }
+        if let Some(title) = repl.pending_title.clone()
+            && repl
+                .session
+                .has_messages()
+                .await
+                .map_err(anyhow::Error::from_boxed)?
+        {
+            match repl.session.set_title(title.clone()).await {
+                Ok(None) => {
+                    repl.pending_title = None;
+                    say(repl.json, &format!("  Session title applied: {title}"));
+                }
+                Ok(Some(existing_id)) => {
+                    say(
+                        repl.json,
+                        &format!("  Title '{title}' is already in use by session {existing_id}"),
+                    );
+                    repl.pending_title = None;
+                }
+                Err(error) => eprintln!("Could not apply queued session title: {error}"),
+            }
         }
     }
     if delete {

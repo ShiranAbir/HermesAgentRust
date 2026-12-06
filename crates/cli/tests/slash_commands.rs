@@ -237,6 +237,42 @@ fn new_and_reset_start_a_fresh_session_with_empty_history() {
 }
 
 #[test]
+fn title_can_be_set_before_first_turn_and_is_sanitized_and_unique() {
+    let fixture = Fixture::new("{}\n");
+    let replies = fixture.replies(&[text("answer"), text("second answer")]);
+    let output = fixture.run(
+        &replies,
+        false,
+        "/title   A\u{200b}   useful\n/title\nhello\n/new\n/title A useful\n/title A second title\nsecond turn\n",
+    );
+    let out = stdout(&output);
+    assert!(out.contains("Session title queued: A useful"), "{out}");
+    assert!(out.contains("Session title applied: A useful"), "{out}");
+    assert!(out.contains("Title (pending): A useful"), "{out}");
+    assert!(out.contains("already in use by session"), "{out}");
+    let ids = Fixture::sessions(&output);
+    assert_eq!(ids.len(), 2);
+    let title: String = fixture
+        .database()
+        .query_row(
+            "SELECT title FROM session_metadata WHERE session_id = ?1",
+            [&ids[0]],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(title, "A useful");
+    let second_title: String = fixture
+        .database()
+        .query_row(
+            "SELECT title FROM session_metadata WHERE session_id = ?1",
+            [&ids[1]],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(second_title, "A second title");
+}
+
+#[test]
 fn new_resets_session_approval_grants() {
     let fixture = Fixture::new("{}\n");
     let replies = fixture.replies(&[

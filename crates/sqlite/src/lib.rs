@@ -1193,6 +1193,38 @@ fn acquire_lock_file(lock_path: &Path) -> io::Result<File> {
 }
 
 impl SqliteSession {
+    /// Whether any conversation messages have been persisted for this session.
+    pub async fn has_messages(&self) -> Result<bool, AdapterError> {
+        let path = self.db_path.clone();
+        let id = self.id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let connection = connect(&path)?;
+            Ok(connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE session_id = ?1)",
+                [id],
+                |row| row.get(0),
+            )?)
+        })
+        .await?
+    }
+
+    /// Find a different session that already owns this exact title.
+    pub async fn title_owner(&self, title: String) -> Result<Option<String>, AdapterError> {
+        let path = self.db_path.clone();
+        let id = self.id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let connection = connect(&path)?;
+            Ok(connection
+                .query_row(
+                    "SELECT session_id FROM session_metadata WHERE title = ?1 AND session_id != ?2 LIMIT 1",
+                    rusqlite::params![title, id],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        })
+        .await?
+    }
+
     pub async fn open(root: PathBuf, id: SessionId, resume: bool) -> Result<Self, AdapterError> {
         tokio::task::spawn_blocking(move || {
             let (root, lock_dir) = prepare_profile_layout(&root)?;
@@ -1941,6 +1973,54 @@ impl SqliteSession {
 }
 
 impl SqliteSession {
+    /// Return this session's display title, if one has been assigned.
+    pub async fn title(&self) -> Result<Option<String>, AdapterError> {
+        let path = self.db_path.clone();
+        let id = self.id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let connection = connect(&path)?;
+            Ok(connection
+                .query_row(
+                    "SELECT title FROM session_metadata WHERE session_id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten())
+        })
+        .await?
+    }
+
+    /// Set the title. Returns the ID of another session that already owns the title.
+    pub async fn set_title(&self, title: String) -> Result<Option<String>, AdapterError> {
+        let path = self.db_path.clone();
+        let id = self.id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let mut connection = connect(&path)?;
+            let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            initialize_session_schema(&transaction)?;
+            let existing: Option<String> = transaction
+                .query_row(
+                    "SELECT session_id FROM session_metadata WHERE title = ?1 AND session_id != ?2 LIMIT 1",
+                    rusqlite::params![title, id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if existing.is_some() {
+                transaction.commit()?;
+                return Ok(existing);
+            }
+            transaction.execute(
+                "INSERT INTO session_metadata(session_id, title) VALUES (?1, ?2) \
+                 ON CONFLICT(session_id) DO UPDATE SET title = excluded.title",
+                rusqlite::params![id, title],
+            )?;
+            transaction.commit()?;
+            Ok(None)
+        })
+        .await?
+    }
+
     /// The per-route breakdown of this session's usage, ordered by task, model and route.
     pub async fn model_usage(&self) -> Result<Vec<ModelUsageRow>, AdapterError> {
         let path = self.db_path.clone();
