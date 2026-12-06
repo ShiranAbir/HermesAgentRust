@@ -305,8 +305,12 @@ starts on 5m, as upstream's adaptive start tier does.
 transcript, with and without a persona, buffered and streamed. Rust unit tests
 hand-derive the tool-cache layout, merges, TTL clamp and disabled routes.
 
+Endpoint-inferred Anthropic Messages routes apply `route_ttl_ceilings` to
+explicit hour markers. Overrides resolve by the canonical Anthropic or MiniMax
+label and then hostname.
+
 Open: the `auto` upgrade to 1h after a 5-minute idle gap and machine-paced
-source detection, `prompt_caching.route_ttl_ceilings` and provider-profile
+source detection, named-provider overrides and provider-profile
 ceilings, provider-name based routes (provider `anthropic`/`minimax`, Bedrock),
 per-model custom-provider `prompt_caching` capabilities, the static system
 prefix and session-prompt boundary splits, scaffold splitting, and the
