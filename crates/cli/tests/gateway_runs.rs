@@ -1006,3 +1006,28 @@ async fn a_steer_during_the_final_no_tool_call_is_handed_back_not_injected() {
     let body = requests[1].to_string();
     assert!(!body.contains("OUT-OF-BAND"), "{body}");
 }
+
+#[tokio::test]
+async fn a_named_run_session_reuses_its_stored_system_prompt() {
+    let gateway = gateway_with(vec![stream_text("one"), stream_text("two")], "").await;
+    let soul = gateway._state.path().join("profiles/coder/SOUL.md");
+    std::fs::write(&soul, "Original persona").unwrap();
+    for (instructions, persona) in [("First ask", "Original persona"), ("Second ask", "Edited")] {
+        if persona == "Edited" {
+            std::fs::write(&soul, "Edited persona").unwrap();
+        }
+        let run_id = start(
+            &gateway.base,
+            &json!({"input": "hi", "instructions": instructions, "session_id": "named-prompt"}),
+        )
+        .await;
+        let mut response = events(&gateway.base, &run_id).await;
+        let mut seen = String::new();
+        read_to_end(&mut response, &mut seen).await;
+    }
+    let requests = gateway.provider.await.unwrap();
+    let system = |index: usize| requests[index]["messages"][0]["content"].as_str().unwrap();
+    assert_eq!(system(0), "Original persona\n\nFirst ask");
+    // The persona is the stored one; only the request-level text follows it afresh.
+    assert_eq!(system(1), "Original persona\n\nSecond ask");
+}

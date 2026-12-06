@@ -1067,3 +1067,72 @@ fn import_rejects_non_array_codex_reasoning_items() {
         "{error}"
     );
 }
+
+#[tokio::test]
+async fn import_preserves_the_python_system_prompt_and_pins_first_writer_wins() {
+    let temp = TempDir::new().unwrap();
+    let source = temp.path().join("python-snapshot.sqlite3");
+    create_snapshot(
+        &source,
+        &[(1, "user", Some("hi")), (2, "assistant", Some("yo"))],
+    );
+    let connection = Connection::open(&source).unwrap();
+    connection
+        .execute_batch(
+            "ALTER TABLE sessions ADD COLUMN system_prompt TEXT;
+             UPDATE sessions SET system_prompt = 'You are Hermes.\nModel: m';",
+        )
+        .unwrap();
+    drop(connection);
+    let id = SessionId::from_str("20260103_040506_ab12cd").unwrap();
+    let root = temp.path().join("rust-profile");
+    import_python_session(&source, &root, &id).unwrap();
+
+    let stored = hermes_sqlite::stored_system_prompt(root.clone(), id.clone())
+        .await
+        .unwrap();
+    assert_eq!(stored.as_deref(), Some("You are Hermes.\nModel: m"));
+    // A later pin never replaces the imported prompt.
+    let pinned = hermes_sqlite::pin_system_prompt(root, id, "rebuilt".to_owned())
+        .await
+        .unwrap();
+    assert_eq!(pinned, "You are Hermes.\nModel: m");
+}
+
+#[tokio::test]
+async fn import_without_a_system_prompt_stores_none_and_empty_counts_as_absent() {
+    let temp = TempDir::new().unwrap();
+    let source = temp.path().join("python-snapshot.sqlite3");
+    create_snapshot(
+        &source,
+        &[(1, "user", Some("hi")), (2, "assistant", Some("yo"))],
+    );
+    let id = SessionId::from_str("20260103_040506_ab12cd").unwrap();
+    let root = temp.path().join("rust-profile");
+    import_python_session(&source, &root, &id).unwrap();
+    assert_eq!(
+        hermes_sqlite::stored_system_prompt(root.clone(), id.clone())
+            .await
+            .unwrap(),
+        None
+    );
+    // An empty stored prompt counts as absent, so the next build replaces it.
+    let connection = Connection::open(root.join("sessions.sqlite3")).unwrap();
+    connection
+        .execute("UPDATE session_metadata SET system_prompt = ''", [])
+        .unwrap();
+    drop(connection);
+    assert_eq!(
+        hermes_sqlite::pin_system_prompt(root.clone(), id.clone(), "fresh".to_owned())
+            .await
+            .unwrap(),
+        "fresh"
+    );
+    assert_eq!(
+        hermes_sqlite::stored_system_prompt(root, id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("fresh")
+    );
+}

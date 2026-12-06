@@ -65,6 +65,8 @@ pub struct SessionMetadata {
     pub display_name: Option<String>,
     /// JSON text exactly as stored by Python (validated to parse).
     pub origin_json: Option<String>,
+    /// The assembled system prompt Python persisted for the session.
+    pub system_prompt: Option<String>,
 }
 
 /// Message-level columns preserved from a Python snapshot. Every field is optional.
@@ -103,7 +105,7 @@ type ImportedSession = (
 );
 
 /// Columns added to `session_metadata` after the lineage slice: (name, SQL type).
-const EXTRA_METADATA_COLUMNS: [(&str, &str); 31] = [
+const EXTRA_METADATA_COLUMNS: [(&str, &str); 32] = [
     ("source", "TEXT"),
     ("title", "TEXT"),
     ("model", "TEXT"),
@@ -135,6 +137,7 @@ const EXTRA_METADATA_COLUMNS: [(&str, &str); 31] = [
     ("message_count", "INTEGER"),
     ("tool_call_count", "INTEGER"),
     ("memory_snapshot", "TEXT"),
+    ("system_prompt", "TEXT"),
 ];
 
 /// Read the pinned Python Hermes SQLite session format without opening it for writes.
@@ -317,7 +320,7 @@ enum SessionColumn {
 }
 
 /// Python `sessions` columns read for import, in selection order.
-const PYTHON_SESSION_COLUMNS: [(&str, SessionColumn); 31] = [
+const PYTHON_SESSION_COLUMNS: [(&str, SessionColumn); 32] = [
     ("source", SessionColumn::Text),
     ("parent_session_id", SessionColumn::Text),
     ("started_at", SessionColumn::Real),
@@ -349,6 +352,7 @@ const PYTHON_SESSION_COLUMNS: [(&str, SessionColumn); 31] = [
     ("thread_id", SessionColumn::Text),
     ("display_name", SessionColumn::Text),
     ("origin_json", SessionColumn::Text),
+    ("system_prompt", SessionColumn::Text),
 ];
 
 fn python_session_metadata(
@@ -429,6 +433,7 @@ fn python_session_metadata(
         thread_id: text.remove("thread_id"),
         display_name: text.remove("display_name"),
         origin_json: text.remove("origin_json"),
+        system_prompt: text.remove("system_prompt"),
     })
 }
 
@@ -772,9 +777,9 @@ fn import_python_sessions_impl(
              cost_status, cost_source, pricing_version, billing_provider, billing_base_url, \
              billing_mode, api_call_count, cwd, git_branch, git_repo_root, user_id, session_key, \
              chat_id, chat_type, thread_id, display_name, origin_json, message_count, \
-             tool_call_count) \
+             tool_call_count, system_prompt) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-             ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34)",
+             ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35)",
         )?;
         for (id, metadata, messages, _) in &sessions {
             let tool_calls: usize = messages
@@ -819,6 +824,7 @@ fn import_python_sessions_impl(
                 metadata.origin_json.as_deref(),
                 messages.len() as i64,
                 tool_calls as i64,
+                metadata.system_prompt.as_deref(),
             ])?;
         }
     }
@@ -1223,10 +1229,59 @@ impl SqliteSession {
     }
 }
 
-/// Pin the built-in memory prompt snapshot to a session. The first call for a session
-/// stores `fresh`; every later call returns that stored text unchanged, so a resumed
-/// session keeps the memory it started with while a new session reads current files.
-pub async fn pin_memory_snapshot(
+/// The system prompt persisted for a session, if any. An empty stored prompt counts as
+/// absent, like upstream, so the caller rebuilds it.
+pub async fn stored_system_prompt(
+    root: PathBuf,
+    id: SessionId,
+) -> Result<Option<String>, AdapterError> {
+    tokio::task::spawn_blocking(move || {
+        let (root, _) = prepare_profile_layout(&root)?;
+        let mut connection = connect(&root.join("sessions.sqlite3"))?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        initialize_session_schema(&transaction)?;
+        let stored: Option<String> = transaction
+            .query_row(
+                "SELECT system_prompt FROM session_metadata WHERE session_id = ?1",
+                [id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        transaction.commit()?;
+        Ok(stored.filter(|prompt| !prompt.is_empty()))
+    })
+    .await?
+}
+
+/// The memory snapshot an older build pinned to a session, if any. New sessions persist the
+/// whole system prompt instead; this keeps rows written before that resumable.
+pub async fn legacy_memory_snapshot(
+    root: PathBuf,
+    id: SessionId,
+) -> Result<Option<String>, AdapterError> {
+    tokio::task::spawn_blocking(move || {
+        let (root, _) = prepare_profile_layout(&root)?;
+        let mut connection = connect(&root.join("sessions.sqlite3"))?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        initialize_session_schema(&transaction)?;
+        let stored: Option<String> = transaction
+            .query_row(
+                "SELECT memory_snapshot FROM session_metadata WHERE session_id = ?1",
+                [id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        transaction.commit()?;
+        Ok(stored)
+    })
+    .await?
+}
+
+/// Persist the assembled system prompt for a session. The first non-empty prompt wins; later
+/// calls return the stored text, so concurrent first turns agree on one prefix.
+pub async fn pin_system_prompt(
     root: PathBuf,
     id: SessionId,
     fresh: String,
@@ -1242,15 +1297,15 @@ pub async fn pin_memory_snapshot(
             [id.as_str()],
         )?;
         let stored: Option<String> = transaction.query_row(
-            "SELECT memory_snapshot FROM session_metadata WHERE session_id = ?1",
+            "SELECT system_prompt FROM session_metadata WHERE session_id = ?1",
             [id.as_str()],
             |row| row.get(0),
         )?;
-        let pinned = match stored {
+        let pinned = match stored.filter(|prompt| !prompt.is_empty()) {
             Some(stored) => stored,
             None => {
                 transaction.execute(
-                    "UPDATE session_metadata SET memory_snapshot = ?2 WHERE session_id = ?1",
+                    "UPDATE session_metadata SET system_prompt = ?2 WHERE session_id = ?1",
                     params![id.as_str(), fresh],
                 )?;
                 fresh

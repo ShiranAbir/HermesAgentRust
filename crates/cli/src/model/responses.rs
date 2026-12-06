@@ -23,7 +23,7 @@ pub struct Responses {
     key: Option<String>,
     tools: Vec<Value>,
     stream: bool,
-    system_prompt: Option<String>,
+    pub(super) system_prompt: Option<String>,
     base_url: String,
     reasoning: Option<ReasoningConfig>,
 }

@@ -460,6 +460,18 @@ struct Reply {
     content: Option<String>,
 }
 
+impl ChatModel {
+    /// The system prompt this client sends, if any.
+    pub fn system_prompt(&self) -> Option<&str> {
+        match self {
+            Self::Fixture(_) => None,
+            Self::Completions(model) => model.system_prompt.as_deref(),
+            Self::Messages(model) => model.system_prompt.as_deref(),
+            Self::Responses(model) => model.system_prompt.as_deref(),
+        }
+    }
+}
+
 #[async_trait]
 impl Model for ChatModel {
     async fn reply(

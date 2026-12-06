@@ -187,8 +187,11 @@ Track the port against Nous Research Hermes Agent at
     threat scanning, and the frozen prompt snapshot after SOUL.md on all three adapters.
   - [ ] Finish built-in memory: write-approval gating and staged writes, the
     background-review delete gate, NFKC folding in the threat scan, external memory
-    providers, `/memory` commands, memory nudges, and persisting the whole system prompt per session (only the
-    memory snapshot is pinned per session today).
+    providers, `/memory` commands, memory nudges.
+  - [x] Persist each session's assembled system prompt, reuse it on resume across the
+    CLI, gateway (chat completions, runs) and cron, and import it from Python snapshots.
+  - [ ] Port upstream's system-prompt rebuild conditions beyond a missing prompt (runtime
+    identity lines, refresh epochs, compression rebuilds) and tool-array pinning.
   - [x] Configure the chat model-call budget through the selected profile or CLI.
   - [x] Compact long Chat Completions history: the `compression.*` trigger, the
     protected head and token-budget tail with intact tool pairs, the upstream

@@ -300,13 +300,7 @@ impl Tools {
         }
     }
 
-    /// The blocks to pin to a new session, or `None` when no memory store is enabled.
-    pub fn fresh_memory_snapshot(&self) -> Option<String> {
-        self.memory.as_ref()?;
-        Some(self.memory_blocks().unwrap_or_default())
-    }
-
-    /// Replace the loaded blocks with the session's pinned snapshot.
+    /// Replace the loaded blocks with a snapshot an older build pinned to the session.
     pub fn pin_memory_snapshot(&mut self, snapshot: String) {
         self.frozen_memory = Some(snapshot);
     }
