@@ -121,6 +121,33 @@ pub fn handle(profile: &Path, args: &[&str]) -> Option<String> {
     }
 }
 
+const GATE_OFF: &str = "Skill write approval is off (skills.write_approval). Enable it with /skills approval on, then review staged writes here with /skills pending.";
+const UNKNOWN: &str = "Unknown /skills subcommand on this platform. Use: pending, approve <id>, reject <id>, diff <id>, approval <on|off>. (Search/install are CLI-only.)";
+/// Chat bubbles cannot hold a full diff (upstream `_handle_skills_command`).
+const GATEWAY_DIFF_LIMIT: usize = 3000;
+
+/// Gateway `/skills` (upstream `_handle_skills_command`): the same review, answered even when
+/// the gate is off while staged writes exist (never stranded), with an unknown-subcommand
+/// reply and a `diff` truncated for chat. `args` is the text after `/skills`.
+pub fn handle_gateway(profile: &Path, args: &[&str]) -> String {
+    let sub = args.first().map(|word| word.to_lowercase());
+    let sub = sub.as_deref().unwrap_or("");
+    let gate_off =
+        !SkillManage::new(profile).write_approval_enabled() && !matches!(sub, "approval" | "mode");
+    if gate_off && list(profile).is_empty() {
+        return GATE_OFF.to_owned();
+    }
+    let Some(out) = handle(profile, args) else {
+        return UNKNOWN.to_owned();
+    };
+    if sub == "diff" && out.chars().count() > GATEWAY_DIFF_LIMIT {
+        let id = args.get(1).copied().unwrap_or("<id>");
+        let head: String = out.chars().take(GATEWAY_DIFF_LIMIT).collect();
+        return format!("{head}\n… (truncated — full diff in ~/.hermes/pending/skills/{id}.json)");
+    }
+    out
+}
+
 const USAGE: &str = "Usage: /skills approve|reject <id>  (or 'all')";
 
 fn approve(profile: &Path, rest: &[&str]) -> String {
