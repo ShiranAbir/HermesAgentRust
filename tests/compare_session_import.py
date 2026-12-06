@@ -16,7 +16,8 @@ PARENT_SESSION = "20260102_030405_ef56ab"
 META_COLUMNS = (
     "source", "parent_session_id", "started_at", "ended_at", "title", "model",
     "end_reason", "input_tokens", "output_tokens", "cache_read_tokens",
-    "cache_write_tokens", "reasoning_tokens", "model_config",
+    "cache_write_tokens", "reasoning_tokens", "model_config", "archived",
+    "auto_archived", "pinned",
 )
 META_SQL = ", ".join(META_COLUMNS)
 
@@ -84,6 +85,12 @@ def create_python_snapshot(snapshot, live_db, upstream):
                     "cache_write_tokens = ?, reasoning_tokens = ? WHERE id = ?",
                     (*counts, session_id),
                 )
+            # Exercise native session flags from Python's SQLite `sessions` table, including
+            # auto-archive provenance. These are profile-local import metadata in the Rust store.
+            counter_connection.execute(
+                "UPDATE sessions SET archived = 1, auto_archived = 1, pinned = 1 WHERE id = ?",
+                (SESSION,),
+            )
             counter_connection.commit()
             counter_connection.close()
             database.create_session("unsupported-session", "cli")
@@ -173,6 +180,8 @@ def create_python_snapshot(snapshot, live_db, upstream):
         "Imported title δ", "fixture/model-δ", 55
     ) or expected_metadata[SECONDARY_SESSION]["end_reason"] != "metadata-fixture":
         raise AssertionError("pinned fixture did not populate the metadata columns under test")
+    if tuple(primary[name] for name in ("archived", "auto_archived", "pinned")) != (1, 1, 1):
+        raise AssertionError("pinned fixture did not populate native archive/pin flags")
     if [role for role, _content in rows] != [row["role"] for row in reference_rows]:
         raise AssertionError("Python API and pinned SQLite message order disagree")
     return expected, expected_secondary, expected_metadata
@@ -454,7 +463,7 @@ def main():
         raise AssertionError("structured multimodal content was not clearly refused")
     if input_directory_state(source) != original_source_state:
         raise AssertionError("source snapshot directory entries or bytes changed during import")
-    print("Single and multi-session imports match pinned Python SessionDB; source labels, lineage, timestamps, title/model/end reason/token counters/model_config, exact IDs, tool arguments/order, resume, atomic message/metadata rollback, profile isolation, refusals, and unchanged source entries/bytes passed.")
+    print("Single and multi-session imports match pinned Python SessionDB; source labels, lineage, timestamps, title/model/end reason/token counters/model_config/archive flags, exact IDs, tool arguments/order, resume, atomic message/metadata rollback, profile isolation, refusals, and unchanged source entries/bytes passed.")
 
 
 if __name__ == "__main__":

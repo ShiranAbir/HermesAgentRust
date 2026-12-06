@@ -200,6 +200,46 @@ fn single_import_stores_typed_lineage_and_timestamps() {
 }
 
 #[test]
+fn imports_native_archive_and_pin_flags_as_profile_metadata() {
+    let temp = TempDir::new().unwrap();
+    let source = temp.path().join("python-snapshot.sqlite3");
+    let connection = Connection::open(&source).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TABLE sessions (
+                 id TEXT PRIMARY KEY, source TEXT, started_at REAL,
+                 archived INTEGER NOT NULL DEFAULT 0,
+                 auto_archived INTEGER NOT NULL DEFAULT 0,
+                 pinned INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE messages (
+                 id INTEGER PRIMARY KEY, session_id TEXT NOT NULL,
+                 role TEXT NOT NULL, content TEXT
+             );
+             INSERT INTO sessions(id, source, started_at, archived, auto_archived, pinned)
+                 VALUES ('20260103_040506_ab12cd', 'cli', 1.0, 1, 1, 1);
+             INSERT INTO messages(id, session_id, role, content)
+                 VALUES (1, '20260103_040506_ab12cd', 'user', 'archived conversation');",
+        )
+        .unwrap();
+    drop(connection);
+
+    let id = SessionId::from_str("20260103_040506_ab12cd").unwrap();
+    let root = temp.path().join("rust-profile");
+    assert_eq!(import_python_session(&source, &root, &id).unwrap(), 1);
+
+    let connection = Connection::open(root.join("sessions.sqlite3")).unwrap();
+    let flags: (i64, i64, i64) = connection
+        .query_row(
+            "SELECT archived, auto_archived, pinned FROM session_metadata WHERE session_id = ?1",
+            [id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(flags, (1, 1, 1));
+}
+
+#[test]
 fn snapshots_without_optional_metadata_columns_import_null_metadata() {
     let temp = TempDir::new().unwrap();
     let source = temp.path().join("legacy-snapshot.sqlite3");
