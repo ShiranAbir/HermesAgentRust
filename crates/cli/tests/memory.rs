@@ -131,6 +131,11 @@ fn every_provider_adapter_sends_persona_guidance_then_memory_blocks() {
 fn memory_is_injected_without_the_tool_but_guidance_needs_the_tool() {
     let home = tempfile::tempdir().unwrap();
     seed(home.path());
+    std::fs::write(
+        home.path().join("config.yaml"),
+        "platform_toolsets:\n  cli: []\n",
+    )
+    .unwrap();
     let (base, server) = serve(vec![json!({})]);
     let _ = chat(home.path(), &base, "chat_completions", &[]);
     let request = server.join().unwrap().remove(0);

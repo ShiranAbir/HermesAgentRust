@@ -139,6 +139,9 @@ fn resumed_request(api_mode: &str, model: &str, path: &str, reply: Value) -> Val
         String::from_utf8_lossy(&imported.stderr)
     );
 
+    // No default chat toolsets, so the request carries only the imported transcript.
+    std::fs::write(state.join("config.yaml"), "platform_toolsets:\n  cli: []\n").unwrap();
+
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}{path}", listener.local_addr().unwrap());
     let server = thread::spawn(move || {
