@@ -571,7 +571,13 @@ impl Repl {
             say(self.json, "  Usage: /resume <exact-session-id>");
             return Ok(());
         }
-        let resolved_target = match lookup_session_target(&self.root, target) {
+        let root = self.root.clone();
+        let lookup_target = target.to_owned();
+        let lookup =
+            tokio::task::spawn_blocking(move || lookup_session_target(&root, &lookup_target))
+                .await
+                .context("lookup session target")?;
+        let resolved_target = match lookup {
             Ok(SessionTargetLookup::Resolved(id)) => id,
             Ok(SessionTargetLookup::AmbiguousPrefix) => {
                 say(

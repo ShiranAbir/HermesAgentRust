@@ -517,7 +517,7 @@ gateway-only notice match `process_command`. Ported, with upstream strings from
 - `/title [name]` prints the active session ID and title, or sanitizes and saves
   a unique title in `session_metadata`; before the first message it queues the
   title in memory and applies it after the session row is created.
-- `/resume <exact-session-id>` opens an existing profile-local session with
+- `/resume <target>` resolves exact ID, exact title, or a unique ID prefix, then opens an existing profile-local session with
   `SqliteSession::open(..., resume=true)`, so the target's SQLite session lease
   is acquired before any live REPL state changes. The target's stored prompt
   (or a prompt rebuilt from its legacy memory snapshot) is prepared first. On
@@ -545,8 +545,8 @@ cargo test --locked -p hermes-cli --test slash_commands
 cargo test --locked -p hermes-cli --test session_system_prompt
 ```
 
-Gaps: `/resume` currently requires an exact session ID. It does not resolve
-title prefixes, display the recent-session picker or accept a numbered choice,
+Gaps: `/resume` accepts unique prefixes for Rust IDs as well as Python local IDs.
+Title prefixes remain open. It does not display the recent-session picker or accept a numbered choice,
 and does not redirect a compression-lineage head to the transcript-bearing tip.
 Startup and in-REPL resume both use the Rust store's current row-level history.
 Every other registry command prints a notice and is not sent to the
