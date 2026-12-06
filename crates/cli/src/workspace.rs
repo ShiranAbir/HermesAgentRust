@@ -194,6 +194,31 @@ impl Workspace {
         }
     }
 
+    /// Upstream `file_state.check_stale` for one path of this task: a model
+    /// facing warning when the file changed on disk since it was last read or
+    /// written, or was last read only in part. A never-read file has none.
+    pub fn stale_warning(&self, path: &Path) -> Option<String> {
+        let (modified, partial) = self.reads.lock().ok()?.seen(path)?;
+        let (parent, name) = self.parent_and_name(path, None).ok()??;
+        let current = parent
+            .symlink_metadata(name)
+            .ok()?
+            .modified()
+            .ok()?
+            .into_std();
+        let resolved = self.path.join(path).display().to_string();
+        if current != modified {
+            return Some(format!(
+                "{resolved} was modified since you last read it on disk (external edit or unrecorded writer). Re-read the file before writing."
+            ));
+        }
+        partial.then(|| {
+            format!(
+                "{resolved} was last read with offset/limit pagination (partial view). Read the remaining pages, or use patch, before overwriting it."
+            )
+        })
+    }
+
     pub fn search_root(&self, path: &Path) -> io::Result<SearchRoot> {
         let Some((directory, name)) = self.parent_and_name(path, None)? else {
             return self.root.try_clone().map(SearchRoot::Directory);
@@ -480,6 +505,13 @@ impl Workspace {
             temp.hard_link("contents", &parent, name)?;
         }
         drop(temp);
+        if let Ok(modified) = parent
+            .symlink_metadata(name)
+            .and_then(|metadata| metadata.modified())
+            && let Ok(mut reads) = self.reads.lock()
+        {
+            reads.note_seen(path, modified.into_std(), false);
+        }
         if record_baseline
             && let Some(stamp) = staged_stamp
             && parent
@@ -802,5 +834,72 @@ mod tests {
             fs::read(project.join(target)).unwrap().as_slice(),
             b"change one" | b"change two"
         ));
+    }
+
+    fn stale_fixture() -> (tempfile::TempDir, Workspace, PathBuf) {
+        let temporary = tempfile::tempdir().unwrap();
+        let project = temporary.path().join("project");
+        fs::create_dir(&project).unwrap();
+        fs::write(project.join("a.txt"), "one\ntwo\n").unwrap();
+        let workspace = Workspace::open(&project, &temporary.path().join("state")).unwrap();
+        (temporary, workspace, project)
+    }
+
+    fn read_fully(workspace: &Workspace, target: &Path) {
+        let WorkspaceRead::File(snapshot) = workspace.read(target, 128).unwrap() else {
+            panic!("expected a regular file");
+        };
+        workspace.record_read(target, snapshot.version().unwrap(), 0..2, 2);
+    }
+
+    #[test]
+    fn stale_warning_is_silent_for_fresh_and_never_read_files() {
+        let (_temporary, workspace, _project) = stale_fixture();
+        let target = Path::new("a.txt");
+        assert_eq!(workspace.stale_warning(target), None);
+        read_fully(&workspace, target);
+        assert_eq!(workspace.stale_warning(target), None);
+    }
+
+    #[test]
+    fn stale_warning_reports_an_external_edit_after_a_read() {
+        let (_temporary, workspace, project) = stale_fixture();
+        let target = Path::new("a.txt");
+        read_fully(&workspace, target);
+        let path = project.join(target);
+        fs::write(&path, "changed\n").unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        let warning = workspace.stale_warning(target).unwrap();
+        assert!(warning.ends_with(
+            "was modified since you last read it on disk (external edit or unrecorded writer). Re-read the file before writing."
+        ));
+        assert!(warning.contains("a.txt was modified"));
+    }
+
+    #[test]
+    fn stale_warning_reports_partial_reads_and_a_write_refreshes_the_stamp() {
+        let (_temporary, workspace, _project) = stale_fixture();
+        let target = Path::new("a.txt");
+        let WorkspaceRead::File(snapshot) = workspace.read(target, 128).unwrap() else {
+            panic!("expected a regular file");
+        };
+        workspace.record_read(target, snapshot.version().unwrap(), 0..1, 2);
+        assert!(
+            workspace
+                .stale_warning(target)
+                .unwrap()
+                .contains("partial view")
+        );
+        read_fully(&workspace, target);
+        workspace
+            .write_file(target, b"new\n", 128, &CancellationToken::new())
+            .unwrap();
+        assert_eq!(workspace.stale_warning(target), None);
     }
 }

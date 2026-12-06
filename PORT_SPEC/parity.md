@@ -573,8 +573,15 @@ Deliberate or open differences:
 - Upstream applies JSON/YAML/TOML syntax gates at write time, so an earlier file
   may already be changed when a later one is refused. Native checks syntax on the
   simulated result during validation and refuses the whole patch.
-- Open: lint and LSP fields and the stale-edit `_warning` (it needs the read
-  tracking that is not ported yet).
+- Stale-edit `_warning`: `patch` (targeted and V4A, one warning per header path joined
+  with ` | `) reports upstream's `file_state.check_stale` text when the file's mtime
+  differs from the one seen at the last read or successful write ("was modified since
+  you last read it on disk ..."), or when the last read was paginated ("partial view").
+  A never-read file gets no warning, as upstream. The warning rides on failures too.
+  Not ported: the sibling-subagent writer messages, the `_path_resolution_warning`
+  workspace-divergence check, and the legacy `Warning: ... may be stale` text (it only
+  fires when `file_state` is silent, which the single-task native state never is).
+- Open: lint and LSP fields.
 - Deleting a file above the read limit is refused; upstream allows it without a diff.
 - A Move into a missing directory fails in the apply phase with native error text
   (upstream's `mv` text differs).

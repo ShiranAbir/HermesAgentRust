@@ -118,8 +118,9 @@ Track the port against Nous Research Hermes Agent at
     - [x] Port patch match diagnostics: `Did you mean` hints on no-match, the `Found N matches`
       listing of matching lines in ambiguity errors, and the similarity-strategy boundary
       `note`, for both the targeted patch and V4A.
-    - [ ] V4A gaps: lint and LSP fields, the stale-edit `_warning` (needs read tracking),
-      the read_file gutter-miss suffix, and deleting files above the read limit.
+    - [x] Port the stale-edit `_warning` for targeted and V4A `patch` (mtime drift since
+      the last read or write, partial-read notice; never-read files stay silent).
+    - [ ] V4A gaps: lint and LSP fields, the read_file gutter-miss suffix, and deleting files above the read limit.
     - [ ] Port document reads, redaction and read tracking, writes,
       search, and backend-specific file behavior.
 - [ ] **Profiles, configuration, and migration.** Port config precedence,
