@@ -476,13 +476,66 @@ out. `always` persists a per-profile grant (`approvals list`). yolo and
 cargo test --locked -p hermes-cli --test interactive_chat
 ```
 
-Gaps: every slash command except `/exit` and `/quit` (an unsupported one prints
-a notice and is not sent to the model; `/quit --delete` is not ported); the
-prompt_toolkit panel callback, spinner pause, history, and multi-line input;
-the prompt shows only the handler's description (upstream also prints the raw
-command line); the human wait is not excluded from the turn deadline (an
-interactive turn has a one-hour deadline instead); a late answer typed after a
-timeout is read as the next user turn.
+Slash commands (`src/slash.rs`, `src/slash_registry.rs`, `src/interactive.rs`):
+the registry is the upstream `COMMAND_REGISTRY` copied whole, so aliases, unique
+prefix expansion (`/hel` runs `/help`), the `Unknown command /x - nothing was
+sent.` hint with the `difflib` close match, the ambiguity notice and the
+gateway-only notice match `process_command`. Ported, with upstream strings from
+`locales/en.yaml`:
+
+- `/help [filter|skills]` renders the boxed header and `-- Section --` rows
+  (`usage:` and `alias for` suffixes, the Context and Background sub-groups) for
+  the ported commands only; `/help skills` always reports no skill commands.
+- `/new [name]` and `/reset`: a fresh session ID, empty history, reset
+  per-session approval grants, and a system prompt rebuilt from the current
+  memory and persona. `now`, `--yes` and `-y` are accepted and ignored.
+  `/clear` does the same and prints the fresh-start line (and clears a terminal).
+- `/history`: the boxed conversation view with 400-character previews, tool
+  messages collapsed into `[Tools]`, and the tool-call count for text-less
+  assistant turns.
+- `/usage`: the session token table from the durable `session_metadata` totals
+  (`Input`, `Output`, reasoning subset, prompt/completion/total, API calls,
+  duration). `Current context` is a `~` estimate of the compacted history
+  against `model.context_length`. `/usage reset` reports an unknown subcommand.
+- `/compress` (alias `/compact`): the bare form summarizes the whole compacted
+  history now (no threshold, no failure cooldown), saves the compaction, rebuilds
+  the system prompt, and prints the upstream headline, `Approx request size`
+  line and note for the compressed, fallback, aborted, refused and no-op
+  outcomes. Fewer than 4 messages or no turn yet prints the upstream notices.
+- `/model` (no arguments) prints the configured model name; `/approvals` prints
+  `Approval mode: <mode> (persistent profile setting).` and the usage line.
+- `/quit` and `/exit`: `--delete` / `-d` removes the session's rows (messages,
+  compactions, guard, started tool, metadata, per-route usage); any other
+  argument prints the upstream notice and keeps the session open.
+
+```sh
+cargo test --locked -p hermes-cli --test slash_commands
+```
+
+Gaps: every other registry command prints a notice and is not sent to the
+model, notably `/retry` and `/undo` (they need upstream's soft-delete rewind
+of stored rows, which the Rust store does not have), `/title` (no stored
+titles; the `/new` title argument is ignored), `/model <name>` switching and the
+picker, `/approvals <mode>` persistence, `/yolo`, `/memory` (no pending-write
+review gate), `/status`, `/context`, `/save`, `/rewind`, `/branch`, `/resume`,
+`/version` and the rest. `/compress here [N]`, a focus topic and `--preview`
+are rejected. `/usage` omits the rate-limit and account blocks, the Compressions
+and Prompt cache rows and the live prompt-token figure; the compress token
+estimate counts the transcript only (upstream adds the system prompt and tool
+schemas). The destructive-command confirmation modal for `/new`, `/clear` and
+`/undo` is not ported (the commands run directly), `/clear` prints no banner or
+tip, `/help` omits the tip, multi-line and editor hint lines, and exiting prints
+no `Goodbye` or resume summary. Slash output goes to stderr under `--json`.
+Also not ported: the prompt_toolkit panel callback, spinner pause, input
+history, and multi-line input; the prompt shows only the handler's description
+(upstream also prints the raw command line); the human wait is not excluded from
+the turn deadline (an interactive turn has a one-hour deadline instead).
+
+A late approval answer typed after the timeout notice is read as the next user
+turn. This is deliberate: the upstream `input()` fallback leaves its read thread
+blocked and so swallows the next line, but the classic CLI uses the
+prompt_toolkit panel callback, where the timed-out panel is gone and later
+input becomes a normal message, which is what this port does.
 
 `hermes --profile NAME approvals import-allowlist --source CONFIG.yaml` copies
 the upstream profile's `command_allowlist` (`approval/gate.py::

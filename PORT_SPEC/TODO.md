@@ -56,8 +56,16 @@ Track the port against Nous Research Hermes Agent at
     - [ ] Wire CLI and gateway prompt transports.
       - [x] Add an interactive CLI prompt: `hermes chat` without `-q` runs a
         line-oriented session with the classic `once/session/always/deny`
-        prompt, timeout, and persisted `always` grants. Remaining slash
-        commands, the TUI, and multi-line input are not ported.
+        prompt, timeout, and persisted `always` grants.
+      - [x] Port the classic-CLI slash commands the Rust port can back: `/help`,
+        `/new` (`/reset`), `/clear`, `/history`, `/usage`, `/compress`
+        (`/compact`), `/model` (show), `/approvals` (show), `/quit --delete`,
+        plus the registry, prefix expansion and unknown-command hints.
+      - [ ] Port the remaining slash commands: `/retry` and `/undo` (need a
+        durable soft-delete rewind in the session store), `/title`, `/model`
+        switching, `/approvals <mode>`, `/yolo`, `/memory`, `/status`,
+        `/context`, `/save`, `/resume`, `/compress here|focus|--preview`.
+      - [ ] Port the TUI and multi-line input.
       - [x] Wire the gateway approval transport: streamed chat turns emit
         `approval.request` and take answers at `POST /v1/runs/{id}/approval`;
         buffered turns resolve from `approvals.unattended_mode`.

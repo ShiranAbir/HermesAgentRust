@@ -570,6 +570,18 @@ fn swap_stored_prompt(current: &mut Option<String>, previous: &str, rebuilt: &st
     *current = Some(next);
 }
 
+impl ChatModel {
+    /// The configured model name; a scripted fixture has none.
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            Self::Fixture(_) => None,
+            Self::Completions(model) => Some(&model.model),
+            Self::Messages(model) => Some(&model.model),
+            Self::Responses(model) => Some(&model.model),
+        }
+    }
+}
+
 #[async_trait]
 impl Model for ChatModel {
     fn replace_system_prompt(&mut self, previous: &str, rebuilt: &str) {

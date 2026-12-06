@@ -18,6 +18,8 @@ mod redact;
 mod search_files;
 mod session_prompt;
 mod skills_list;
+mod slash;
+mod slash_registry;
 mod terminal;
 mod threat_scan;
 mod todo;
