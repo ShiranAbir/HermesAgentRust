@@ -272,10 +272,7 @@ fn approval_subcommand_reports_state_and_config_command() {
         out.contains("skills.write_approval = on\nSet with: /skills approval <on|off>"),
         "{out}"
     );
-    assert!(
-        out.contains("hermes config set skills.write_approval false"),
-        "{out}"
-    );
+    assert!(out.contains("skills.write_approval set to 'off'."), "{out}");
     assert!(
         out.contains("Invalid value 'maybe'. Use: on or off."),
         "{out}"
@@ -288,4 +285,24 @@ fn other_skills_subcommands_are_not_supported_yet() {
     let output = fixture.chat(json!([]), "/skills search foo\n", &[]);
     let err = String::from_utf8_lossy(&output.stderr);
     assert!(err.contains("/skills search foo is not supported"), "{err}");
+}
+
+#[test]
+fn approval_toggle_persists_and_gates_the_running_session() {
+    let fixture = Fixture::new("# keep\nskills:\n  write_approval: false\n");
+    let replies = json!([
+        {"reply":{"type":"tool_calls","calls":[
+            {"id":"c1","name":"skill_manage","arguments":create_payload()}
+        ]}},
+        {"reply":{"type":"text","chunks":["done"]}}
+    ]);
+    let output = fixture.chat(replies, "/skills approval on\ngo\n/skills pending\n", &[]);
+    let out = String::from_utf8_lossy(&output.stdout);
+    assert!(out.contains("skills.write_approval set to 'on'."), "{out}");
+    assert!(out.contains("Pending skills writes (1):"), "{out}");
+    assert!(!fixture.skill_file("demo/SKILL.md").exists());
+    let config = std::fs::read_to_string(fixture.state.join("config.yaml")).unwrap();
+    assert_eq!(config, "# keep\nskills:\n  write_approval: true\n");
+    let out = fixture.slash("/skills approval off\n/skills approval\n");
+    assert!(out.contains("skills.write_approval = off"), "{out}");
 }
