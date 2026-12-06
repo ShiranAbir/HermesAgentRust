@@ -1,0 +1,25 @@
+id	kind	upstream_source	status	port_ref	notes
+gateway-platform:api_server	gateway_platform	gateway/platforms/api_server.py	partial	crates/cli/src/gateway.rs	OpenAI-compatible subset only
+gateway-platform:msgraph_webhook	gateway_platform	gateway/platforms/msgraph_webhook.py	none		
+gateway-platform:webhook	gateway_platform	gateway/platforms/webhook.py	none		
+platform:a2a	platform_plugin	plugins/platforms/a2a	none		
+platform:bluebubbles	platform_plugin	plugins/platforms/bluebubbles	none		
+platform:buzz	platform_plugin	plugins/platforms/buzz	none		
+platform:discord	platform_plugin	plugins/platforms/discord	none		
+platform:email	platform_plugin	plugins/platforms/email	none		
+platform:google_chat	platform_plugin	plugins/platforms/google_chat	none		
+platform:irc	platform_plugin	plugins/platforms/irc	none		
+platform:line	platform_plugin	plugins/platforms/line	none		
+platform:matrix	platform_plugin	plugins/platforms/matrix	none		
+platform:mattermost	platform_plugin	plugins/platforms/mattermost	none		
+platform:ntfy	platform_plugin	plugins/platforms/ntfy	none		
+platform:photon	platform_plugin	plugins/platforms/photon	none		
+platform:raft	platform_plugin	plugins/platforms/raft	none		
+platform:signal	platform_plugin	plugins/platforms/signal	none		
+platform:simplex	platform_plugin	plugins/platforms/simplex	none		
+platform:slack	platform_plugin	plugins/platforms/slack	none		
+platform:sms	platform_plugin	plugins/platforms/sms	none		
+platform:teams	platform_plugin	plugins/platforms/teams	none		
+platform:telegram	platform_plugin	plugins/platforms/telegram	none		
+platform:whatsapp	platform_plugin	plugins/platforms/whatsapp	none		
+platform:whatsapp_cloud	platform_plugin	plugins/platforms/whatsapp_cloud	none		
