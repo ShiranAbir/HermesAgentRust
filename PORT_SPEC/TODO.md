@@ -64,7 +64,7 @@ Track the port against Nous Research Hermes Agent at
       - [ ] Port the remaining slash commands: `/retry` and `/undo` (need a
         durable soft-delete rewind in the session store), `/model`
         switching, `/approvals <mode>`, `/yolo`, `/memory`, `/status`,
-        `/context`, `/save`, title/picker/number resume selection, and
+        expanded `/context all`, `/save`, title/picker/number resume selection, and
         `/compress here|focus|--preview`.
       - [x] Report the native Rust package version and target with `/version` (`/v`).
       - [x] Port `/title`: show the active session ID and title, sanitize and
@@ -73,6 +73,7 @@ Track the port against Nous Research Hermes Agent at
       - [x] Port `/new <title>` and `/reset <title>`: strip inline skip tokens,
         sanitize and queue valid titles for the new session, and start untitled
         with the upstream warning when a title is invalid or already used.
+      - [x] Show a read-only estimated context breakdown in interactive chat.
       - [ ] Port the TUI and multi-line input.
       - [x] Wire the gateway approval transport: streamed chat turns emit
         `approval.request` and take answers at `POST /v1/runs/{id}/approval`;

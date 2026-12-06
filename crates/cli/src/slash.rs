@@ -39,6 +39,8 @@ const PORTED: &[&str] = &[
     "clear",
     "history",
     "usage",
+    "context",
+    "ctx",
     "compress",
     "model",
     "approvals",

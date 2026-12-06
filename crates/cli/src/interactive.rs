@@ -486,6 +486,10 @@ impl Repl {
                 say(self.json, &crate::slash::version_info());
                 Ok(Flow::Continue)
             }
+            "context" | "ctx" => {
+                self.context().await?;
+                Ok(Flow::Continue)
+            }
             "compress" => {
                 self.compress(args).await?;
                 Ok(Flow::Continue)
@@ -761,6 +765,89 @@ impl Repl {
         }
         flush(&mut hidden);
         say(self.json, "");
+        Ok(())
+    }
+
+    /// Read-only context estimate using the frozen prompt, active tool schemas and transcript.
+    async fn context(&self) -> Result<()> {
+        let messages = self.view().await?;
+        let prompt = self.model.system_prompt().unwrap_or("");
+        let definitions = self.tools.inner.definitions()?;
+        let mut buckets = [0u64; 4]; // system prompt, built-in tools, MCP tools, conversation
+        buckets[0] = hermes_runtime::compaction::estimate_tokens_rough(prompt);
+        for definition in &definitions {
+            let name = definition
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| definition.get("name").and_then(serde_json::Value::as_str))
+                .unwrap_or("");
+            let token_count = hermes_runtime::compaction::estimate_tokens_rough(
+                &serde_json::to_string(definition).unwrap_or_default(),
+            );
+            if name.starts_with("mcp_") {
+                buckets[2] += token_count;
+            } else {
+                buckets[1] += token_count;
+            }
+        }
+        buckets[3] = hermes_runtime::compaction::estimate_messages_tokens(&messages);
+        let categories = [
+            ("■", "System prompt", buckets[0]),
+            ("▣", "Tool definitions", buckets[1]),
+            ("▥", "MCP tools", buckets[2]),
+            ("▨", "Conversation", buckets[3]),
+        ];
+        let total: u64 = buckets.iter().sum();
+        let limit = self.compaction.as_ref().map_or(0, |p| p.context_length);
+        let mut grid = Vec::with_capacity(100);
+        if limit > 0 {
+            for (glyph, _, tokens) in categories {
+                let cells = ((tokens as f64 / limit as f64 * 100.0).round() as usize)
+                    .max(usize::from(tokens > 0));
+                grid.extend(std::iter::repeat_n(glyph, cells.min(100 - grid.len())));
+            }
+        }
+        grid.resize(100, "·");
+        say(self.json, "  Context window estimate");
+        for row in grid.chunks(20) {
+            say(self.json, &format!("  {}", row.join(" ")));
+        }
+        say(self.json, "  Estimated usage by category");
+        let denominator = if limit > 0 { limit } else { total };
+        for (glyph, label, tokens) in categories {
+            if tokens > 0 || label == "Conversation" {
+                let percent = if denominator == 0 {
+                    0.0
+                } else {
+                    tokens as f64 * 100.0 / denominator as f64
+                };
+                say(
+                    self.json,
+                    &format!("  {glyph} {label:<20} {tokens:>9} ({percent:>5.1}%)"),
+                );
+            }
+        }
+        if limit > 0 {
+            let used = total.min(limit);
+            say(
+                self.json,
+                &format!(
+                    "  Estimated context: {} / {} (~{}%)",
+                    crate::slash::thousands(i64::try_from(used).unwrap_or(i64::MAX)),
+                    crate::slash::thousands(i64::try_from(limit).unwrap_or(i64::MAX)),
+                    u128::from(used) * 100 / u128::from(limit)
+                ),
+            );
+        } else {
+            say(
+                self.json,
+                &format!(
+                    "  Estimated total: {} tokens (context limit unavailable)",
+                    crate::slash::thousands(i64::try_from(total).unwrap_or(i64::MAX))
+                ),
+            );
+        }
         Ok(())
     }
 
