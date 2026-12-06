@@ -295,6 +295,8 @@ Track the port against Nous Research Hermes Agent at
   media, execution backends, MCP, skills, and discovery catalogs. Verify
   permission and lifecycle behavior and the opt-in external Python bridge.
   - [x] List bounded profile-local skill metadata through the native CLI.
+  - [x] Inspect installed profile-local skill metadata and preview without executing it.
+    Upstream registry inspection remains open.
   - [x] Filter the local catalog by source and profile skill enablement.
   - [x] List configured MCP servers from the selected profile without contacting them.
 - [ ] **Client rewrites.** Port the TUI, dashboard, and desktop shell using the
