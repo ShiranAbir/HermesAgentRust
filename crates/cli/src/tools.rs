@@ -9,6 +9,7 @@ use hermes_runtime::{AdapterError, ApprovalDecision, ToolDispatcher, ToolEffect,
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::terminal::{self, Terminal};
 use crate::write_file::ApprovalContext;
 use crate::{patch, read_file, search_files, todo, workspace::Workspace, write_file};
 
@@ -16,6 +17,7 @@ use crate::{patch, read_file, search_files, todo, workspace::Workspace, write_fi
 pub enum Toolset {
     Todo,
     File,
+    Terminal,
 }
 
 enum Tool {
@@ -31,6 +33,7 @@ enum Tool {
         workspace: Arc<Workspace>,
         profile: PathBuf,
     },
+    Terminal(Terminal),
 }
 
 impl Tool {
@@ -42,11 +45,13 @@ impl Tool {
             Self::SearchFiles(_) => "search_files",
             Self::WriteFile { .. } => "write_file",
             Self::Patch { .. } => "patch",
+            Self::Terminal(_) => "terminal",
         }
     }
 
     fn definition(&self) -> Result<Value, serde_json::Error> {
         let function = match self {
+            Self::Terminal(_) => terminal::definition(),
             Self::FixtureEcho => json!({
                 "name": self.name(),
                 "description": "Return the supplied text unchanged.",
@@ -148,16 +153,24 @@ impl Tools {
         }
         if let Some(workspace) = workspace {
             let workspace = Arc::new(workspace);
-            tools.push(Tool::ReadFile(Arc::clone(&workspace)));
-            tools.push(Tool::SearchFiles(Arc::clone(&workspace)));
-            tools.push(Tool::WriteFile {
-                workspace: Arc::clone(&workspace),
-                profile: profile.to_owned(),
-            });
-            tools.push(Tool::Patch {
-                workspace,
-                profile: profile.to_owned(),
-            });
+            if toolsets.contains(&Toolset::File) {
+                tools.push(Tool::ReadFile(Arc::clone(&workspace)));
+                tools.push(Tool::SearchFiles(Arc::clone(&workspace)));
+                tools.push(Tool::WriteFile {
+                    workspace: Arc::clone(&workspace),
+                    profile: profile.to_owned(),
+                });
+                tools.push(Tool::Patch {
+                    workspace: Arc::clone(&workspace),
+                    profile: profile.to_owned(),
+                });
+            }
+            if toolsets.contains(&Toolset::Terminal) {
+                tools.push(Tool::Terminal(Terminal::new(
+                    workspace.root_path().to_owned(),
+                    profile.to_owned(),
+                )));
+            }
         }
         Self {
             tools,
@@ -185,6 +198,7 @@ impl Tools {
             Some(Tool::WriteFile { profile, .. } | Tool::Patch { profile, .. }) => {
                 Some(profile.clone())
             }
+            Some(Tool::Terminal(terminal)) => Some(terminal.profile.clone()),
             _ => None,
         }
     }
@@ -233,6 +247,29 @@ impl Tools {
         })
     }
 
+    /// Whether the call is a `terminal` call, which resolves its own approval.
+    pub fn is_terminal(&self, call: &ToolCall) -> bool {
+        matches!(self.selected(&call.name), Some(Tool::Terminal(_)))
+    }
+
+    /// Run the terminal guard, prompting through `prompt` when the surface can ask.
+    pub async fn approve_terminal(
+        &self,
+        session: &SessionId,
+        call: &ToolCall,
+        prompt: Option<(
+            &hermes_runtime::approval::SessionApprovals<'_>,
+            &dyn hermes_runtime::approval::ApprovalPrompt,
+        )>,
+    ) -> ApprovalDecision {
+        match self.selected(&call.name) {
+            Some(Tool::Terminal(terminal)) => {
+                terminal.approve(session, call, self.context, prompt).await
+            }
+            _ => ApprovalDecision::Unavailable,
+        }
+    }
+
     pub fn definitions(&self) -> Result<Vec<Value>, serde_json::Error> {
         self.tools.iter().map(|tool| tool.definition()).collect()
     }
@@ -272,6 +309,13 @@ impl ToolDispatcher for Tools {
                     Err(error) => ToolPreparation::Blocked(error.to_string()),
                 });
             }
+            Tool::Terminal(terminal) => {
+                // A rejected call returns its envelope from `invoke` without any effect.
+                return Ok(match terminal::request(&call.arguments, &terminal.cwd) {
+                    Ok(_) => ToolPreparation::Ready(ToolEffect::External),
+                    Err(_) => ToolPreparation::Ready(ToolEffect::ReplaySafe),
+                });
+            }
             Tool::TodoList => Ok(()),
         };
         if let Err(error) = path_result {
@@ -280,8 +324,9 @@ impl ToolDispatcher for Tools {
         Ok(ToolPreparation::Ready(ToolEffect::ReplaySafe))
     }
 
-    async fn approve_external(&self, _session: &SessionId, call: &ToolCall) -> ApprovalDecision {
+    async fn approve_external(&self, session: &SessionId, call: &ToolCall) -> ApprovalDecision {
         match self.selected(&call.name) {
+            Some(Tool::Terminal(_)) => self.approve_terminal(session, call, None).await,
             Some(Tool::WriteFile { profile, .. } | Tool::Patch { profile, .. }) => {
                 write_file::approval(profile.clone(), self.context).await
             }
@@ -310,6 +355,7 @@ impl ToolDispatcher for Tools {
             Some(Tool::Patch { workspace, .. }) => {
                 patch::invoke(Arc::clone(workspace), &call.arguments).await
             }
+            Some(Tool::Terminal(terminal)) => Ok(terminal.invoke(call).await),
             None => Err(io::Error::other("cannot dispatch an unavailable tool").into()),
         }
     }
