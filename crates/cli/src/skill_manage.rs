@@ -869,6 +869,7 @@ impl SkillManage {
 
     /// Replay a staged payload through the normal validated write path with the gate bypassed
     /// (upstream `apply_skill_pending`). Returns the tool's JSON result.
+    #[cfg(test)]
     pub fn apply_pending(profile: &Path, payload: &Value) -> String {
         Self::apply_pending_from(profile, payload, false)
     }
@@ -905,9 +906,7 @@ impl SkillManage {
             let parts = Self::supporting_parts(file_path.unwrap_or(""), &rel, name).ok()?;
             let (file, parents) = parts.split_last()?;
             let parent = walk(&skill, parents, false).ok()?;
-            if read_text(&parent, file).ok()?.is_none() {
-                return None;
-            }
+            read_text(&parent, file).ok().flatten()?;
         }
         let marked = reads
             .lock()
