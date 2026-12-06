@@ -229,14 +229,14 @@ fn imports_native_archive_and_pin_flags_as_profile_metadata() {
     assert_eq!(import_python_session(&source, &root, &id).unwrap(), 1);
 
     let connection = Connection::open(root.join("sessions.sqlite3")).unwrap();
-    let flags: (i64, i64) = connection
+    let flags: (i64, i64, i64) = connection
         .query_row(
-            "SELECT archived, pinned FROM session_metadata WHERE session_id = ?1",
+            "SELECT archived, auto_archived, pinned FROM session_metadata WHERE session_id = ?1",
             [id.as_str()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .unwrap();
-    assert_eq!(flags, (1, 1));
+    assert_eq!(flags, (1, 1, 1));
 }
 
 #[test]

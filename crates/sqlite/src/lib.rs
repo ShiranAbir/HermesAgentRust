@@ -73,6 +73,8 @@ pub struct SessionMetadata {
     pub system_prompt: Option<String>,
     /// Native Python session archive state, retained as imported profile metadata.
     pub archived: bool,
+    /// Whether native Python's idle sweep archived the session.
+    pub auto_archived: bool,
     /// Native Python session pin state, retained as imported profile metadata.
     pub pinned: bool,
 }
@@ -380,7 +382,7 @@ type ImportedSession = (
 );
 
 /// Columns added to `session_metadata` after the lineage slice: (name, SQL type).
-const EXTRA_METADATA_COLUMNS: [(&str, &str); 35] = [
+const EXTRA_METADATA_COLUMNS: [(&str, &str); 36] = [
     ("source", "TEXT"),
     ("title", "TEXT"),
     ("model", "TEXT"),
@@ -415,6 +417,7 @@ const EXTRA_METADATA_COLUMNS: [(&str, &str); 35] = [
     ("system_prompt", "TEXT"),
     ("model_config", "TEXT"),
     ("archived", "INTEGER NOT NULL DEFAULT 0"),
+    ("auto_archived", "INTEGER NOT NULL DEFAULT 0"),
     ("pinned", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
@@ -600,7 +603,7 @@ enum SessionColumn {
 }
 
 /// Python `sessions` columns read for import, in selection order.
-const PYTHON_SESSION_COLUMNS: [(&str, SessionColumn); 35] = [
+const PYTHON_SESSION_COLUMNS: [(&str, SessionColumn); 36] = [
     ("source", SessionColumn::Text),
     ("parent_session_id", SessionColumn::Text),
     ("started_at", SessionColumn::Real),
@@ -635,6 +638,7 @@ const PYTHON_SESSION_COLUMNS: [(&str, SessionColumn); 35] = [
     ("system_prompt", SessionColumn::Text),
     ("model_config", SessionColumn::JsonObject),
     ("archived", SessionColumn::Flag),
+    ("auto_archived", SessionColumn::Flag),
     ("pinned", SessionColumn::Flag),
 ];
 
@@ -733,6 +737,7 @@ fn python_session_metadata(
         system_prompt: text.remove("system_prompt"),
         model_config_json: text.remove("model_config"),
         archived: flags.get("archived").copied().unwrap_or(false),
+        auto_archived: flags.get("auto_archived").copied().unwrap_or(false),
         pinned: flags.get("pinned").copied().unwrap_or(false),
     })
 }
@@ -1077,9 +1082,9 @@ fn import_python_sessions_impl(
              cost_status, cost_source, pricing_version, billing_provider, billing_base_url, \
              billing_mode, api_call_count, cwd, git_branch, git_repo_root, user_id, session_key, \
              chat_id, chat_type, thread_id, display_name, origin_json, message_count, \
-             tool_call_count, system_prompt, model_config, archived, pinned) \
+             tool_call_count, system_prompt, model_config, archived, auto_archived, pinned) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-             ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38)",
+             ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39)",
         )?;
         for (id, metadata, messages, _) in &sessions {
             let tool_calls: usize = messages
@@ -1127,6 +1132,7 @@ fn import_python_sessions_impl(
                 metadata.system_prompt.as_deref(),
                 metadata.model_config_json.as_deref(),
                 metadata.archived,
+                metadata.auto_archived,
                 metadata.pinned,
             ])?;
         }
