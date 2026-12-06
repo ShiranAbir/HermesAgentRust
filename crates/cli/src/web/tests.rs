@@ -88,6 +88,10 @@ async fn mock() -> (String, Seen) {
                 format!("token ghp_{} here", "Ab1c".repeat(5)),
                 json!({"url": url}),
             ),
+            "hop" => payload(
+                "moved".to_owned(),
+                json!({"title": "Hop", "url": "https://93.184.216.35/final"}),
+            ),
             "redirect" => payload("moved".to_owned(), json!({"url": "http://127.0.0.1/admin"})),
             _ => (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -521,4 +525,61 @@ fn settings_come_from_the_environment_names_upstream_uses() {
         ..Settings::default()
     };
     assert_eq!(hosted.base().unwrap(), "http://fc.internal:3002");
+}
+
+fn with_policy(api_url: String, rules: &[&str]) -> Web {
+    Web::with_settings(Settings {
+        api_key: Some("k".to_owned()),
+        api_url: Some(api_url),
+        policy: Some(policy::Policy {
+            rules: rules
+                .iter()
+                .map(|rule| policy::Rule {
+                    pattern: (*rule).to_owned(),
+                    source: "config".to_owned(),
+                })
+                .collect(),
+        }),
+        ..Settings::default()
+    })
+}
+
+#[tokio::test]
+async fn extract_refuses_blocklisted_hosts_before_the_backend_is_called() {
+    let (url, seen) = mock().await;
+    let output = with_policy(url, &["93.184.216.34"])
+        .extract(&json!({"urls": ["https://93.184.216.34/ok", "https://93.184.216.40/ok"]}))
+        .await;
+    let results = &parse(&output)["results"];
+    assert_eq!(results[0]["content"], "");
+    assert_eq!(
+        results[0]["error"],
+        "Blocked by website policy: '93.184.216.34' matched rule '93.184.216.34' from config"
+    );
+    assert_eq!(
+        results[0]["blocked_by_policy"],
+        json!({"host": "93.184.216.34", "rule": "93.184.216.34", "source": "config"})
+    );
+    assert!(results[1].get("blocked_by_policy").is_none());
+    assert!(results[1]["content"].as_str().unwrap().contains("Hello"));
+    let scraped: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, _, body)| body["url"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    assert_eq!(scraped, ["https://93.184.216.40/ok"]);
+}
+
+#[tokio::test]
+async fn extract_refuses_a_redirect_target_on_the_blocklist() {
+    let (url, _) = mock().await;
+    let output = with_policy(url, &["93.184.216.35"])
+        .extract(&json!({"urls": ["https://93.184.216.34/hop"]}))
+        .await;
+    let entry = &parse(&output)["results"][0];
+    assert_eq!(entry["url"], "https://93.184.216.35/final");
+    assert_eq!(entry["title"], "Hop");
+    assert_eq!(entry["content"], "");
+    assert_eq!(entry["blocked_by_policy"]["rule"], "93.184.216.35");
 }

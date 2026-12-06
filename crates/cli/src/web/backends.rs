@@ -672,6 +672,7 @@ fn document(url: &str, title: &str, content: &str) -> Entry {
         content: content.to_owned(),
         raw: content.to_owned(),
         error: None,
+        blocked: None,
     }
 }
 

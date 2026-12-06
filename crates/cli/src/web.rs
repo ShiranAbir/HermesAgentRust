@@ -5,6 +5,7 @@
 //! `utils/url_safety.py` at the pinned upstream commit.
 
 mod backends;
+mod policy;
 mod safety;
 mod text;
 
@@ -110,6 +111,8 @@ pub struct Settings {
     pub brave_url: Option<String>,
     /// `HERMES_ALLOW_PRIVATE_URLS`: lifts private-address blocking (never the metadata floor).
     pub allow_private: bool,
+    /// The enabled `security.website_blocklist` policy; `None` when off or unreadable.
+    pub policy: Option<policy::Policy>,
 }
 
 impl Settings {
@@ -137,6 +140,7 @@ impl Settings {
             parallel_url: None,
             keenable_url: None,
             brave_url: None,
+            policy: profile.and_then(policy::Policy::load),
             allow_private: matches!(
                 read("HERMES_ALLOW_PRIVATE_URLS")
                     .map(|value| value.to_ascii_lowercase())
@@ -273,6 +277,10 @@ impl Web {
                 fixed[index] = Some(Entry::failure(&url, BLOCKED_PRIVATE.to_owned()));
                 continue;
             }
+            if let Some(block) = settings.policy.as_ref().and_then(|p| p.check(&url)) {
+                fixed[index] = Some(Entry::policy_refusal(&url, "", &block));
+                continue;
+            }
             fetch.push((index, url));
         }
         if !fetch.is_empty() {
@@ -321,6 +329,8 @@ struct Entry {
     content: String,
     raw: String,
     error: Option<String>,
+    /// `blocked_by_policy` metadata of a website-policy refusal.
+    blocked: Option<Value>,
 }
 
 impl Entry {
@@ -331,7 +341,16 @@ impl Entry {
             content: String::new(),
             raw: String::new(),
             error: Some(redacted(&bounded(&error))),
+            blocked: None,
         }
+    }
+
+    /// A website-policy refusal: no content, the rule's message and `blocked_by_policy`.
+    fn policy_refusal(url: &str, title: &str, block: &policy::Block) -> Self {
+        let mut entry = Self::failure(url, block.message.clone());
+        entry.title = title.to_owned();
+        entry.blocked = Some(block.json());
+        entry
     }
 
     /// Apply the budget: binary payloads become errors, pages over `limit` are windowed.
@@ -358,12 +377,16 @@ impl Entry {
     }
 
     fn json(&self) -> Value {
-        json!({
+        let mut entry = json!({
             "url": self.url,
             "title": self.title,
             "content": self.content,
             "error": self.error,
-        })
+        });
+        if let (Some(blocked), Some(map)) = (&self.blocked, entry.as_object_mut()) {
+            map.insert("blocked_by_policy".to_owned(), blocked.clone());
+        }
+        entry
     }
 }
 
@@ -547,6 +570,9 @@ async fn scrape(settings: &Settings, requested: &str) -> Entry {
         entry.title = title;
         return entry;
     }
+    if let Some(block) = settings.policy.as_ref().and_then(|p| p.check(&final_url)) {
+        return Entry::policy_refusal(&final_url, &title, &block);
+    }
     let content = payload
         .get("markdown")
         .and_then(Value::as_str)
@@ -569,17 +595,20 @@ async fn scrape(settings: &Settings, requested: &str) -> Entry {
         raw: content.clone(),
         content,
         error,
+        blocked: None,
     }
 }
 
 /// Re-check a page a vendor reports under a URL other than the one requested (a redirect
 /// target), which the pre-flight gate never saw.
 async fn gate_final_url(settings: &Settings, requested: &[String], mut entry: Entry) -> Entry {
-    if entry.error.is_some()
-        || entry.url.is_empty()
-        || requested.contains(&entry.url)
-        || safety::is_safe_url(&entry.url, settings.allow_private).await
-    {
+    if entry.error.is_some() || entry.url.is_empty() || requested.contains(&entry.url) {
+        return entry;
+    }
+    if let Some(block) = settings.policy.as_ref().and_then(|p| p.check(&entry.url)) {
+        return Entry::policy_refusal(&entry.url, &entry.title, &block);
+    }
+    if safety::is_safe_url(&entry.url, settings.allow_private).await {
         return entry;
     }
     entry.content.clear();
