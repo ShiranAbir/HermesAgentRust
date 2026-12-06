@@ -136,7 +136,7 @@ fn resolve_allow_private(env: Option<&str>, configured: bool) -> bool {
 
 impl Settings {
     pub fn from_env(profile: Option<&std::path::Path>) -> Self {
-        let read = |name: &str| crate::credentials::secret(name);
+        let read = |name: &str| hermes_config::credentials::secret(name);
         let config = profile
             .and_then(|root| crate::profiles::read_config(root).ok())
             .and_then(|source| WebConfig::parse(&source).ok())

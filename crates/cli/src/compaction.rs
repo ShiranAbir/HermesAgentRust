@@ -66,7 +66,7 @@ pub fn plan(args: PlanArgs) -> Result<()> {
         .transpose()
         .map_err(|error| anyhow::anyhow!("summary request: {error:?}"))?;
     let wire_body = match (&args.wire_api, &request) {
-        (Some(mode), Some(request)) => Some(crate::model::summary_wire_body(
+        (Some(mode), Some(request)) => Some(hermes_providers::summary_wire_body(
             mode,
             &args.wire_model,
             request,

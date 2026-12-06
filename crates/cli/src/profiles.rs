@@ -358,7 +358,7 @@ impl Profiles {
         } else {
             self.resolve(&self.active()?)?
         };
-        crate::credentials::activate(&root);
+        hermes_config::credentials::activate(&root);
         Ok(root)
     }
 

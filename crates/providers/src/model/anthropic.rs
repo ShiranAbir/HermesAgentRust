@@ -65,11 +65,11 @@ impl Messages {
         // The standard Anthropic key is an ambient credential. Only send it to the
         // official API origin; custom Anthropic-compatible endpoints must opt in via
         // the Hermes-specific key so an arbitrary base URL cannot receive it.
-        let key = crate::credentials::get("HERMES_ANTHROPIC_MESSAGES_API_KEY")
+        let key = hermes_config::credentials::get("HERMES_ANTHROPIC_MESSAGES_API_KEY")
             .filter(|key| !key.is_empty())
             .or_else(|| {
                 is_official_api_endpoint(&endpoint)
-                    .then(|| crate::credentials::get("ANTHROPIC_API_KEY"))
+                    .then(|| hermes_config::credentials::get("ANTHROPIC_API_KEY"))
                     .flatten()
                     .filter(|key| !key.is_empty())
             })

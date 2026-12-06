@@ -14,9 +14,7 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::{
-    ApiMode, ChatModel, Completions, FixtureModel, Messages, Responses, Tools, cron_list, profiles,
-};
+use crate::{ApiMode, ChatModel, FixtureModel, Tools, cron_list, profiles};
 
 #[derive(Clone, Copy, ValueEnum)]
 pub enum Resolution {
@@ -311,24 +309,17 @@ pub(crate) fn build_model(
     let definitions = tools.definitions()?;
     let system = tools.system_prompt(profiles::read_soul(root)?);
     let main_model_name = model.clone();
-    let built = match mode {
-        ApiMode::ChatCompletions => ChatModel::Completions(Completions::with_system_prompt(
-            base_url,
-            model,
-            false,
-            definitions,
-            system,
-        )?),
-        ApiMode::AnthropicMessages => ChatModel::Messages(
-            Messages::with_system_prompt(base_url, model, false, definitions, system)?
-                .with_prompt_caching(config.cache_ttl, &config.route_ttl_ceilings)
-                .with_reasoning(reasoning.clone()),
-        ),
-        ApiMode::CodexResponses => ChatModel::Responses(
-            Responses::with_system_prompt(base_url, model, false, definitions, system)?
-                .with_reasoning(reasoning),
-        ),
-    };
+    let built = crate::providers::build(crate::providers::Build {
+        base_url,
+        model,
+        mode,
+        stream: false,
+        definitions,
+        system_prompt: system,
+        cache_ttl: config.cache_ttl,
+        route_ttl_ceilings: &config.route_ttl_ceilings,
+        reasoning,
+    })?;
     let built = match &custom {
         Some(route) => crate::providers::finish(built, route)?,
         None => built,

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod approval;
+pub mod credentials;
 pub mod gateway;
 pub mod memory;
 pub mod model;

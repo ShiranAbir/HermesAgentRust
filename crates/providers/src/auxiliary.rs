@@ -9,24 +9,9 @@
 use hermes_config::model::{AuxiliaryRoute, CompressionConfig};
 use hermes_config::providers::{CustomProvider, CustomProviders};
 
-use crate::ApiMode;
-use crate::credentials;
-use crate::model::{ChatModel, Completions, Messages, Responses};
-
-/// Direct-API providers with a known endpoint: (name, base URL, key variable).
-pub(crate) const NAMED_PROVIDERS: [(&str, &str, &str); 3] = [
-    ("openai", "https://api.openai.com/v1", "OPENAI_API_KEY"),
-    (
-        "anthropic",
-        "https://api.anthropic.com",
-        "ANTHROPIC_API_KEY",
-    ),
-    (
-        "openrouter",
-        "https://openrouter.ai/api/v1",
-        "OPENROUTER_API_KEY",
-    ),
-];
+use crate::api_mode::ApiMode;
+use crate::model::ChatModel;
+use hermes_config::credentials;
 
 /// Apply the profile's `auxiliary.compression` to `model`: the main-route summary model, or the
 /// task's own endpoint.
@@ -59,19 +44,18 @@ pub fn resolve(
     system_prompt: Option<String>,
 ) -> Option<(ChatModel, String)> {
     let provider = route.provider.as_deref();
-    if let Some(entry) = provider.and_then(|name| crate::providers::find(providers, name)) {
+    if let Some(entry) = provider.and_then(|name| crate::custom::find(providers, name)) {
         return resolve_custom(route, main_model, entry, definitions, system_prompt);
     }
-    let named = provider.and_then(|name| NAMED_PROVIDERS.iter().find(|entry| entry.0 == name));
+    let named = provider.and_then(crate::registry::profile);
     let base_url = match (&route.base_url, named) {
         (Some(url), _) => url.clone(),
-        (None, Some((name, default, _))) => match *name {
-            "openai" => credentials::secret("OPENAI_BASE_URL")
-                .map(|url| url.trim_end_matches('/').to_owned())
-                .filter(|url| !url.is_empty())
-                .unwrap_or_else(|| (*default).to_owned()),
-            _ => (*default).to_owned(),
-        },
+        (None, Some(profile)) => profile
+            .aux_base_url_env
+            .and_then(credentials::secret)
+            .map(|url| url.trim_end_matches('/').to_owned())
+            .filter(|url| !url.is_empty())
+            .unwrap_or_else(|| profile.base_url.to_owned()),
         (None, None) => return None,
     };
     let model = route.model.clone().unwrap_or_else(|| main_model.to_owned());
@@ -80,41 +64,14 @@ pub fn resolve(
         .api_key
         .clone()
         .or_else(|| route.key_env.as_deref().and_then(credentials::secret))
-        .or_else(|| named.and_then(|(_, _, variable)| credentials::secret(variable)));
-    let chat = match mode {
-        ApiMode::ChatCompletions => {
-            let model = Completions::with_system_prompt(
-                &base_url,
-                model,
-                false,
-                definitions,
-                system_prompt,
-            )
-            .ok()?;
-            ChatModel::Completions(match key {
-                Some(key) => model.with_api_key(key),
-                None => model,
-            })
-        }
-        ApiMode::AnthropicMessages => {
-            let model =
-                Messages::with_system_prompt(&base_url, model, false, definitions, system_prompt)
-                    .ok()?;
-            ChatModel::Messages(match key {
-                Some(key) => model.with_api_key(&key).ok()?,
-                None => model,
-            })
-        }
-        ApiMode::CodexResponses => {
-            let model =
-                Responses::with_system_prompt(&base_url, model, false, definitions, system_prompt)
-                    .ok()?;
-            ChatModel::Responses(match key {
-                Some(key) => model.with_api_key(key),
-                None => model,
-            })
-        }
-    };
+        .or_else(|| named.and_then(|profile| credentials::secret(profile.key_env)));
+    let transport = crate::registry::transport(mode);
+    let mut chat = transport
+        .plain(&base_url, model, definitions, system_prompt)
+        .ok()?;
+    if let Some(key) = key {
+        chat = transport.with_key(chat, key).ok()?;
+    }
     let label = provider.map_or_else(|| "custom".to_owned(), str::to_owned);
     Some((chat, label))
 }
@@ -133,7 +90,7 @@ fn resolve_custom(
         .api_key
         .clone()
         .or_else(|| route.key_env.as_deref().and_then(credentials::secret));
-    let resolved = crate::providers::route(
+    let resolved = crate::custom::route(
         entry,
         route.base_url.as_deref(),
         key,
@@ -146,20 +103,9 @@ fn resolve_custom(
         .or_else(|| resolved.model.clone())
         .unwrap_or_else(|| main_model.to_owned());
     let base_url = &resolved.base_url;
-    let chat = match resolved.mode {
-        ApiMode::ChatCompletions => ChatModel::Completions(
-            Completions::with_system_prompt(base_url, model, false, definitions, system_prompt)
-                .ok()?,
-        ),
-        ApiMode::AnthropicMessages => ChatModel::Messages(
-            Messages::with_system_prompt(base_url, model, false, definitions, system_prompt)
-                .ok()?,
-        ),
-        ApiMode::CodexResponses => ChatModel::Responses(
-            Responses::with_system_prompt(base_url, model, false, definitions, system_prompt)
-                .ok()?,
-        ),
-    };
-    let chat = crate::providers::finish(chat, &resolved).ok()?;
+    let chat = crate::registry::transport(resolved.mode)
+        .plain(base_url, model, definitions, system_prompt)
+        .ok()?;
+    let chat = crate::custom::finish(chat, &resolved).ok()?;
     Some((chat, resolved.provider))
 }

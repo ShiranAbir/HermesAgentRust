@@ -27,8 +27,8 @@ use hermes_sqlite::{
 };
 use tokio::sync::{Mutex, mpsc};
 
-use crate::model::ChatModel;
 use crate::tools::Tools;
+use hermes_providers::ChatModel;
 
 /// Human waits do not count against the turn deadline upstream; this port has no
 /// pause for them, so an interactive turn gets a deadline no approval can reach.

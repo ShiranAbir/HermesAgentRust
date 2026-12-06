@@ -660,6 +660,7 @@ dependencies = [
  "globset",
  "hermes-config",
  "hermes-contracts",
+ "hermes-providers",
  "hermes-runtime",
  "hermes-sqlite",
  "libc",
@@ -690,6 +691,7 @@ dependencies = [
  "saphyr",
  "saphyr-parser",
  "serde",
+ "tempfile",
 ]
 
 [[package]]
@@ -701,6 +703,25 @@ dependencies = [
  "serde_json",
  "thiserror",
  "uuid",
+]
+
+[[package]]
+name = "hermes-providers"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "eventsource-stream",
+ "futures-util",
+ "hermes-config",
+ "hermes-contracts",
+ "hermes-runtime",
+ "hermes-sqlite",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

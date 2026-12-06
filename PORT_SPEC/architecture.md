@@ -14,6 +14,17 @@ commands over the appropriate transport.
   results, and finalization. Providers own wire conversion and error
   classification. The tool dispatcher validates schemas and checks authorization
   immediately before invoking effects.
+- `hermes-providers` (`crates/providers`) owns the model provider layer and no
+  CLI or terminal concerns: the chat-completions, Anthropic messages and
+  Responses wire clients (`model/`, including thinking, streaming, truncation
+  and repetition handling), `ApiMode` resolution, named custom providers
+  (`custom`), `auxiliary.<task>` routing, and the fixture model. Provider
+  selection goes through the registry (`registry`): a `ProviderProfile` per
+  built-in direct provider (`profiles/`, one module each, listed in
+  `profiles::ALL`) and a `Transport` per `ApiMode` (`transports/`, listed in
+  `transports::ALL`). Adding a provider plugin means adding a module and a table
+  entry. `hermes-config` owns profile credential lookup (`credentials`). The
+  `cli` crate only wires these into the gateway, cron and interactive paths.
 - Persistence is profile-scoped behind typed repository methods, with SQLite via
   the safe rusqlite interface. Separate blocking SQLite work from Tokio's async
   executor. Define the durable outcome and retry behavior for each effect before

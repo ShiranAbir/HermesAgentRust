@@ -195,7 +195,7 @@ pub fn lint_result(resolved: &Path, pre: Option<&str>, post: Option<&str>) -> Va
 
 /// `HERMES_YOLO_MODE` through the profile `.env` and process environment.
 pub fn process_yolo() -> bool {
-    crate::credentials::get("HERMES_YOLO_MODE").is_some_and(|value| {
+    hermes_config::credentials::get("HERMES_YOLO_MODE").is_some_and(|value| {
         matches!(
             value.trim().to_lowercase().as_str(),
             "1" | "true" | "yes" | "on"

@@ -8,7 +8,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::ApiMode;
-use crate::model::{ChatModel, Completions, Messages, Responses};
 use crate::profiles;
 use crate::tools::{Tools, Toolset};
 use crate::workspace::Workspace;
@@ -26,6 +25,7 @@ use hermes_config::model::ModelConfig;
 use hermes_config::toolsets::platform_toolsets;
 use hermes_contracts::ToolCall;
 use hermes_contracts::{Message, TokenUsage, TurnEvent};
+use hermes_providers::ChatModel;
 use hermes_runtime::approval::{ApprovalRequest, ApprovalScope, SessionApprovals};
 use hermes_runtime::{
     AdapterError, ApprovalDecision, CommittedTurn, Session, ToolDispatcher, ToolPreparation,
@@ -133,14 +133,14 @@ struct GatewayState {
 
 impl GatewayState {
     fn from_environment(profile_name: Option<&str>, profile_root: PathBuf) -> Result<Self> {
-        let api_key = crate::credentials::get("API_SERVER_KEY").unwrap_or_default();
+        let api_key = hermes_config::credentials::get("API_SERVER_KEY").unwrap_or_default();
         ensure!(
             has_usable_api_key(&api_key),
             "API_SERVER_KEY is required and must be a non-placeholder secret of at least 16 characters"
         );
         let model_name = resolve_model_name(
             profile_name,
-            crate::credentials::get("API_SERVER_MODEL_NAME").as_deref(),
+            hermes_config::credentials::get("API_SERVER_MODEL_NAME").as_deref(),
         );
         let idempotency_scope = idempotency::scope(profile_name, api_key.trim());
         // Unreadable config keeps upstream's default cap, as `_resolve_api_server_int` does.
@@ -185,10 +185,10 @@ pub async fn run(profile_name: Option<&str>, profile_root: PathBuf) -> Result<()
         GatewayState::from_environment(profile.as_deref(), profile_root)
     })
     .await??;
-    let host = crate::credentials::get("API_SERVER_HOST")
+    let host = hermes_config::credentials::get("API_SERVER_HOST")
         .filter(|host| !host.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_HOST.to_owned());
-    let port = crate::credentials::get("API_SERVER_PORT")
+    let port = hermes_config::credentials::get("API_SERVER_PORT")
         .and_then(|port| port.parse::<u16>().ok())
         .unwrap_or(DEFAULT_PORT);
     let listener = TcpListener::bind((host.as_str(), port))
@@ -947,36 +947,17 @@ async fn prepare_gateway_turn(
     };
     let reasoning = config.reasoning_for_model(&model_name);
     let main_model_name = model_name.clone();
-    let model = match mode {
-        ApiMode::ChatCompletions => ChatModel::Completions(Completions::with_system_prompt(
-            &base_url,
-            model_name,
-            streaming,
-            definitions,
-            system_prompt,
-        )?),
-        ApiMode::AnthropicMessages => ChatModel::Messages(
-            Messages::with_system_prompt(
-                &base_url,
-                model_name,
-                streaming,
-                definitions,
-                system_prompt,
-            )?
-            .with_prompt_caching(config.cache_ttl, &config.route_ttl_ceilings)
-            .with_reasoning(reasoning.clone()),
-        ),
-        ApiMode::CodexResponses => ChatModel::Responses(
-            Responses::with_system_prompt(
-                &base_url,
-                model_name,
-                streaming,
-                definitions,
-                system_prompt,
-            )?
-            .with_reasoning(reasoning),
-        ),
-    };
+    let model = crate::providers::build(crate::providers::Build {
+        base_url: &base_url,
+        model: model_name,
+        mode,
+        stream: streaming,
+        definitions,
+        system_prompt,
+        cache_ttl: config.cache_ttl,
+        route_ttl_ceilings: &config.route_ttl_ceilings,
+        reasoning,
+    })?;
     let model = match &custom {
         Some(route) => crate::providers::finish(model, route)?,
         None => model,
