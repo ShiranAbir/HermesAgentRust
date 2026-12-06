@@ -1484,6 +1484,12 @@ claims with no timestamp (written before this column existed), block the job and
 need `cron resolve`. Liveness of the old owner is not checked, so keep the TTL above
 the longest run.
 
+Interop with `cron run`: the explicit run accepts every field the tick writes
+(`last_dispatch`, `last_error`, `last_failure`, any `failure_streak`, `last_status`
+of `ok`, `error` or `missed`, `grace_minutes`, `repeat` with a positive `times` not yet
+reached). A `completed` job (retired one-shot or exhausted repeat) is refused with
+"job is completed"; a one-shot with `last_run_at` is refused as already run.
+
 Open: Python ledger rows (`missed xN`, executions, incidents), `cron.catch_up_missed`
 config, dispatch-hold and outage grace extension, timezone-migration repair,
 unreachable-model and quota retry ladders, `manual_run_at`/extra fires, claim

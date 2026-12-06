@@ -68,6 +68,11 @@ fn job(root: &std::path::Path, id: &str, profile_timezone: Option<&str>) -> Resu
         "created_at",
         "updated_at",
         "catch_up",
+        "grace_minutes",
+        "paused_reason",
+        "last_error",
+        "last_failure",
+        "last_dispatch",
         "skills",
         "no_agent",
         "repeat",
@@ -98,8 +103,8 @@ fn job(root: &std::path::Path, id: &str, profile_timezone: Option<&str>) -> Resu
     ensure!(
         object
             .get("failure_streak")
-            .is_none_or(|v| v.is_null() || v.as_u64() == Some(0)),
-        "unsupported job field: failure_streak"
+            .is_none_or(|v| v.is_null() || v.is_u64()),
+        "invalid failure_streak"
     );
     ensure!(
         object
@@ -110,7 +115,7 @@ fn job(root: &std::path::Path, id: &str, profile_timezone: Option<&str>) -> Resu
     ensure!(
         object
             .get("last_status")
-            .is_none_or(|v| v.is_null() || v.as_str() == Some("ok")),
+            .is_none_or(|v| v.is_null() || matches!(v.as_str(), Some("ok" | "error" | "missed"))),
         "unsupported job field: last_status"
     );
     ensure!(
@@ -118,6 +123,10 @@ fn job(root: &std::path::Path, id: &str, profile_timezone: Option<&str>) -> Resu
             .get("last_run_silent")
             .is_none_or(|v| v.is_null() || v == false),
         "unsupported job field: last_run_silent"
+    );
+    ensure!(
+        object.get("state").and_then(Value::as_str) != Some("completed"),
+        "job is completed (retired one-shot or exhausted repeat); it has no occurrence to run"
     );
     ensure!(
         match object.get("enabled") {
@@ -237,9 +246,12 @@ fn job(root: &std::path::Path, id: &str, profile_timezone: Option<&str>) -> Resu
         );
         let times = repeat.get("times").context("invalid repeat times")?;
         ensure!(
-            times.is_null() || (kind == "once" && times.as_u64() == Some(1)),
+            times.is_null() || times.as_u64().is_some_and(|t| t > 0),
             "unsupported repeat limit"
         );
+        if let Some(times) = times.as_u64() {
+            ensure!(completed < times, "repeat limit already reached");
+        }
     }
     if let Some(display) = schedule.get("display") {
         ensure!(display.is_string(), "invalid schedule display");

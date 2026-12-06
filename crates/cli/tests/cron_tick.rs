@@ -236,3 +236,55 @@ fn unsupported_job_is_contained_and_siblings_still_run() {
     );
     assert!(out.contains("j: ran"), "{out}");
 }
+
+fn manual_run(root: &Path, fixture: &str, id: &str) -> Output {
+    cli(
+        root,
+        &[
+            "cron",
+            "run",
+            id,
+            "--fixture",
+            fixture,
+            "--confirm-python-scheduler-stopped",
+        ],
+    )
+}
+
+#[test]
+fn manual_run_accepts_tick_written_fields_and_refuses_retired_one_shot() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut failing = interval("2030-01-01T10:00:00+00:00");
+    failing["id"] = json!("f");
+    failing["repeat"] = json!({"times": 5, "completed": 0});
+    let once = json!({"id":"o","prompt":"hi","enabled":true,
+        "schedule":{"kind":"once","run_at":"2030-01-01T10:00:00+00:00"},
+        "next_run_at":"2030-01-01T10:00:00+00:00"});
+    let f = prepare(
+        root,
+        vec![interval("2030-01-01T10:00:00+00:00"), failing, once],
+    );
+    let good = root.join("good.json");
+    fs::copy(&f, &good).unwrap();
+    // A failing tick (empty script) leaves failure fields on the jobs.
+    fs::write(&f, "[]").unwrap();
+    tick(root, &f, "2030-01-01T10:00:00Z");
+    let stored = jobs(root);
+    assert_eq!(stored[0]["last_status"], "error");
+    assert_eq!(stored[2]["state"], "completed");
+    assert!(stored[0]["last_failure"].is_object());
+    assert!(stored[0]["last_dispatch"].is_object());
+    for id in ["j", "f"] {
+        let out = manual_run(root, good.to_str().unwrap(), id);
+        assert!(
+            out.status.success(),
+            "{id}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "done\n");
+    }
+    let out = manual_run(root, good.to_str().unwrap(), "o");
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("job is completed"));
+}
