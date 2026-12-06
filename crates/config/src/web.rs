@@ -8,11 +8,30 @@ use crate::yaml::{document_for, field, scalar};
 /// The backend selections of the `web` section: `backend` serves both tools unless
 /// `search_backend` or `extract_backend` pins one capability. Values are trimmed and
 /// lower-cased; an empty string means unset, as upstream's `_configured_backend` reads them.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WebConfig {
     pub backend: String,
     pub search_backend: String,
     pub extract_backend: String,
+    /// `web.cache_enabled` (default on): both the search memo and the extract disk cache.
+    pub cache_enabled: bool,
+    /// `web.cache_ttl_minutes` in seconds (default 20 minutes, clamped 1 to 1440 minutes).
+    pub cache_ttl_secs: u64,
+    /// `web.cache_exempt_hosts`: hosts that always fetch live (exact, `*.` or parent domain).
+    pub cache_exempt_hosts: Vec<String>,
+}
+
+impl Default for WebConfig {
+    fn default() -> Self {
+        Self {
+            backend: String::new(),
+            search_backend: String::new(),
+            extract_backend: String::new(),
+            cache_enabled: true,
+            cache_ttl_secs: 20 * 60,
+            cache_exempt_hosts: Vec::new(),
+        }
+    }
 }
 
 impl WebConfig {
@@ -33,10 +52,42 @@ impl WebConfig {
                 })
                 .unwrap_or_default()
         };
+        // Python truthiness: `bool(value)` of whatever YAML produced, unset meaning on.
+        let cache_enabled = match field(section, "cache_enabled").and_then(scalar) {
+            None | Some(Scalar::Null) => true,
+            Some(Scalar::Boolean(flag)) => flag,
+            Some(Scalar::Integer(number)) => number != 0,
+            Some(Scalar::FloatingPoint(number)) => f64::from(number) != 0.0,
+            Some(Scalar::String(text)) => !text.is_empty(),
+        };
+        let minutes = match field(section, "cache_ttl_minutes").and_then(scalar) {
+            Some(Scalar::Integer(number)) => number as f64,
+            Some(Scalar::FloatingPoint(number)) => f64::from(number),
+            Some(Scalar::String(text)) => text.trim().parse::<f64>().unwrap_or(20.0),
+            Some(Scalar::Boolean(flag)) => f64::from(u8::from(flag)),
+            _ => 20.0,
+        };
+        let minutes = if minutes.is_nan() { 20.0 } else { minutes };
+        let cache_exempt_hosts = field(section, "cache_exempt_hosts")
+            .and_then(|node| node.as_sequence())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| match scalar(item) {
+                        Some(Scalar::String(text)) => Some(text.to_string()),
+                        Some(Scalar::Integer(number)) => Some(number.to_string()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         Ok(Self {
             backend: read("backend"),
             search_backend: read("search_backend"),
             extract_backend: read("extract_backend"),
+            cache_enabled,
+            cache_ttl_secs: (minutes.clamp(1.0, 1440.0) * 60.0) as u64,
+            cache_exempt_hosts,
         })
     }
 }
@@ -354,6 +405,25 @@ mod tests {
         assert_eq!(config.backend, "tavily");
         assert_eq!(config.search_backend, "brave-free");
         assert_eq!(config.extract_backend, "");
+    }
+
+    #[test]
+    fn reads_the_cache_settings_with_upstream_defaults_and_clamps() {
+        let defaults = WebConfig::parse("web:\n  backend: exa\n").unwrap();
+        assert!(defaults.cache_enabled);
+        assert_eq!(defaults.cache_ttl_secs, 20 * 60);
+        assert!(defaults.cache_exempt_hosts.is_empty());
+        let config = WebConfig::parse(
+            "web:\n  cache_enabled: false\n  cache_ttl_minutes: 5000\n  cache_exempt_hosts: [a.dev, '*.b.dev', 7, null]\n",
+        )
+        .unwrap();
+        assert!(!config.cache_enabled);
+        assert_eq!(config.cache_ttl_secs, 1440 * 60);
+        assert_eq!(config.cache_exempt_hosts, ["a.dev", "*.b.dev", "7"]);
+        let low = WebConfig::parse("web:\n  cache_ttl_minutes: 0.2\n").unwrap();
+        assert_eq!(low.cache_ttl_secs, 60);
+        let junk = WebConfig::parse("web:\n  cache_ttl_minutes: soon\n").unwrap();
+        assert_eq!(junk.cache_ttl_secs, 20 * 60);
     }
 
     #[test]

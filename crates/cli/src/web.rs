@@ -5,6 +5,7 @@
 //! `utils/url_safety.py` at the pinned upstream commit.
 
 mod backends;
+mod cache;
 mod policy;
 mod safety;
 mod text;
@@ -116,6 +117,8 @@ pub struct Settings {
     pub fake_ip_ranges: Vec<hermes_config::web::Cidr>,
     /// The enabled `security.website_blocklist` policy; `None` when off or unreadable.
     pub policy: Option<policy::Policy>,
+    /// The profile's `cache/web` directory; `None` disables the extract disk cache.
+    pub cache_dir: Option<PathBuf>,
 }
 
 /// Upstream's `_resolve_allow_private_urls`: a truthy env value opts in, an explicit false one
@@ -161,6 +164,7 @@ impl Settings {
             keenable_url: None,
             brave_url: None,
             policy: profile.and_then(policy::Policy::load),
+            cache_dir: profile.map(cache::cache_dir),
             allow_private: resolve_allow_private(
                 read("HERMES_ALLOW_PRIVATE_URLS").as_deref(),
                 url_policy.allow_private,
@@ -234,37 +238,14 @@ impl Web {
                 &backends::strict_selection_error("search", &name),
             ));
         };
-        if backend != Backend::Firecrawl {
-            let mut response = backends::search(&settings, backend, query, limit).await;
-            if let Some(Value::Array(rows)) = response.pointer_mut("/data/web") {
-                rows.truncate(limit);
-            }
-            return pretty(&response);
+        let result = cache::memoized_search(&settings.config, &name, query, limit, |fetch| {
+            paid_search(&settings, backend, query, fetch)
+        })
+        .await;
+        match result {
+            Ok(response) => pretty(&response),
+            Err(error) => error,
         }
-        let base = match settings.base() {
-            Ok(base) => base,
-            Err(error) => return tool_error(&format!("Error searching web: {error}")),
-        };
-        let response = match post(
-            &settings,
-            &base,
-            "/v2/search",
-            &json!({"query": query, "limit": limit}),
-            SEARCH_TIMEOUT,
-        )
-        .await
-        {
-            Ok(response) => response,
-            Err(error) => {
-                return pretty(&json!({
-                    "success": false,
-                    "error": bounded(&format!("Firecrawl search failed: {error}")),
-                }));
-            }
-        };
-        let mut results = search_results(&response);
-        results.truncate(limit);
-        pretty(&json!({"success": true, "data": {"web": results}}))
     }
 
     pub async fn extract(&self, arguments: &Value) -> String {
@@ -316,16 +297,40 @@ impl Web {
                 )})
                 .to_string();
             }
-            if backend == Backend::Firecrawl {
-                for (index, url) in fetch {
-                    fixed[index] = Some(scrape(&settings, &url).await);
+            let mut live = Vec::new();
+            for (index, url) in fetch {
+                match self.cached_entry(&settings, &name, &url).await {
+                    Some(entry) => fixed[index] = Some(entry),
+                    None => live.push((index, url)),
                 }
-            } else {
+            }
+            let fetch = live;
+            if backend == Backend::Firecrawl {
+                for (index, url) in &fetch {
+                    fixed[*index] = Some(scrape(&settings, url).await);
+                }
+            } else if !fetch.is_empty() {
                 let urls: Vec<String> = fetch.iter().map(|(_, url)| url.clone()).collect();
                 let found =
                     backends::align(&urls, backends::extract(&settings, backend, &urls).await);
                 for ((index, _), entry) in fetch.iter().zip(found) {
                     fixed[*index] = Some(gate_final_url(&settings, &urls, entry).await);
+                }
+            }
+            if let Some(dir) = &settings.cache_dir {
+                for (index, url) in &fetch {
+                    let Some(entry) = fixed[*index].as_ref() else {
+                        continue;
+                    };
+                    if entry.error.is_some() || entry.raw.is_empty() {
+                        continue;
+                    }
+                    if cache::put(&settings.config, dir, url, &entry.raw, &entry.title, &name)
+                        && !entry.url.is_empty()
+                        && entry.url != *url
+                    {
+                        cache::record_final_url(dir, url, &entry.url, &entry.raw, &name);
+                    }
                 }
             }
         }
@@ -338,6 +343,82 @@ impl Web {
         }
         let trimmed: Vec<Value> = entries.iter().map(Entry::json).collect();
         text::strip_base64_images(&pretty(&json!({"results": trimmed})))
+    }
+}
+
+/// The vendor call behind `web_search`, asked for the bucketed `limit`. `Err` carries a
+/// pre-formatted tool error.
+async fn paid_search(
+    settings: &Settings,
+    backend: Backend,
+    query: &str,
+    limit: usize,
+) -> Result<Value, String> {
+    if backend != Backend::Firecrawl {
+        let mut response = backends::search(settings, backend, query, limit).await;
+        if let Some(Value::Array(rows)) = response.pointer_mut("/data/web") {
+            rows.truncate(limit);
+        }
+        return Ok(response);
+    }
+    let base = settings
+        .base()
+        .map_err(|error| tool_error(&format!("Error searching web: {error}")))?;
+    let response = match post(
+        settings,
+        &base,
+        "/v2/search",
+        &json!({"query": query, "limit": limit}),
+        SEARCH_TIMEOUT,
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(error) => {
+            return Ok(json!({
+                "success": false,
+                "error": bounded(&format!("Firecrawl search failed: {error}")),
+            }));
+        }
+    };
+    let mut results = search_results(&response);
+    results.truncate(limit);
+    Ok(json!({"success": true, "data": {"web": results}}))
+}
+
+impl Web {
+    /// A fresh disk-cache hit whose recorded final URL still passes the website policy and
+    /// the private-address gate; a failing hit is a miss and the live fetch re-checks.
+    async fn cached_entry(&self, settings: &Settings, provider: &str, url: &str) -> Option<Entry> {
+        let dir = settings.cache_dir.as_deref()?;
+        let hit = cache::get(&settings.config, dir, url, provider)?;
+        if hit.final_url != url {
+            if settings
+                .policy
+                .as_ref()
+                .and_then(|policy| policy.check(&hit.final_url))
+                .is_some()
+            {
+                return None;
+            }
+            if !safety::is_safe_url(
+                &hit.final_url,
+                settings.allow_private,
+                &settings.fake_ip_ranges,
+            )
+            .await
+            {
+                return None;
+            }
+        }
+        Some(Entry {
+            url: url.to_owned(),
+            title: hit.title,
+            raw: hit.content.clone(),
+            content: hit.content,
+            error: None,
+            blocked: None,
+        })
     }
 }
 
