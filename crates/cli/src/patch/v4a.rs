@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    NO_MATCH, Replacement, boundary_note, diff_between, is_already_applied, is_python_whitespace,
-    no_match_hint, redact, replace_text,
+    GUTTER_STRIPPED_NOTE, NO_MATCH, Replacement, boundary_note, diff_between, is_already_applied,
+    is_python_whitespace, miss_suffix, no_match_hint, redact, replace_text,
 };
 use crate::read_file::MAX_FILE_BYTES;
 use crate::workspace::{Workspace, WorkspaceRead, WorkspaceWrite};
@@ -341,7 +341,7 @@ fn locate(
     content: &str,
     pattern: &str,
     replacement: &str,
-) -> Result<(String, Option<&'static str>), String> {
+) -> Result<(String, Option<&'static str>, bool), String> {
     if pattern.is_empty() {
         return Err(EMPTY_ANCHOR.to_owned());
     }
@@ -355,8 +355,8 @@ fn locate(
         all: false,
     };
     match replace_text(content, &edit) {
-        Ok(Some(replaced)) => Ok((replaced.text, replaced.similarity)),
-        Ok(None) => Err(NO_MATCH.to_owned()),
+        Ok(Some(replaced)) => Ok((replaced.text, replaced.similarity, replaced.gutter_stripped)),
+        Ok(None) => Err(format!("{NO_MATCH}{}", miss_suffix(content, pattern))),
         Err(error) => Err(error.to_string()),
     }
 }
@@ -450,7 +450,7 @@ fn validate(workspace: &Workspace, planned: &[Planned]) -> Vec<String> {
                     }
                     let (pattern, replacement) = (search.join("\n"), replace.join("\n"));
                     match locate(&simulated, &pattern, &replacement) {
-                        Ok((changed, _)) => simulated = changed,
+                        Ok((changed, ..)) => simulated = changed,
                         Err(_) if is_already_applied(&simulated, &pattern, &replacement) => {}
                         Err(error) => {
                             let hint = no_match_hint(&error, &pattern, &simulated);
@@ -597,9 +597,13 @@ fn byte_of_char(text: &str, index: usize) -> usize {
         .map_or(text.len(), |(offset, _)| offset)
 }
 
-fn apply_hunks(content: &str, hunks: &[Hunk]) -> Result<(String, Vec<&'static str>), String> {
+fn apply_hunks(
+    content: &str,
+    hunks: &[Hunk],
+) -> Result<(String, Vec<&'static str>, Vec<String>), String> {
     let mut current = content.to_owned();
     let mut strategies = Vec::new();
+    let mut notes = Vec::new();
     for hunk in hunks {
         let (search, replace) = split_hunk(hunk);
         if !search.is_empty() && search == replace {
@@ -611,9 +615,12 @@ fn apply_hunks(content: &str, hunks: &[Hunk]) -> Result<(String, Vec<&'static st
             continue;
         }
         let mut error = match locate(&current, &pattern, &replacement) {
-            Ok((changed, strategy)) => {
+            Ok((changed, strategy, gutter)) => {
                 current = changed;
                 strategies.extend(strategy);
+                if gutter {
+                    notes.push(GUTTER_STRIPPED_NOTE.to_owned());
+                }
                 continue;
             }
             Err(error) => error,
@@ -625,9 +632,12 @@ fn apply_hunks(content: &str, hunks: &[Hunk]) -> Result<(String, Vec<&'static st
             let start = byte_of_char(&current, center.saturating_sub(500));
             let end = byte_of_char(&current, (center + 2000).min(total));
             match locate(&current[start..end], &pattern, &replacement) {
-                Ok((window, strategy)) => {
+                Ok((window, strategy, gutter)) => {
                     current = format!("{}{window}{}", &current[..start], &current[end..]);
                     strategies.extend(strategy);
+                    if gutter {
+                        notes.push(GUTTER_STRIPPED_NOTE.to_owned());
+                    }
                     continue;
                 }
                 Err(window_error) => error = window_error,
@@ -639,7 +649,7 @@ fn apply_hunks(content: &str, hunks: &[Hunk]) -> Result<(String, Vec<&'static st
         let hint = no_match_hint(&error, &pattern, &current);
         return Err(format!("Could not apply hunk: {error}{hint}"));
     }
-    Ok((current, strategies))
+    Ok((current, strategies, notes))
 }
 
 enum Outcome {
@@ -768,7 +778,7 @@ fn apply_op(
                 Ok(text) => text.strip_prefix('\u{feff}').unwrap_or(text),
                 Err(error) => return failed(format!("Cannot read file: {error}")),
             };
-            let (changed, strategies) = match apply_hunks(content, &op.hunks) {
+            let (changed, strategies, mut notes) = match apply_hunks(content, &op.hunks) {
                 Ok(done) => done,
                 Err(error) => return failed(error),
             };
@@ -798,10 +808,15 @@ fn apply_op(
                 &format!("a/{}", op.shown),
                 &format!("b/{}", op.shown),
             );
-            let note = boundary_note(&strategies, "the hunk's", &format!(" in {}", op.shown));
-            Ok(match note {
-                Some(note) => Outcome::Noted(diff, note),
-                None => Outcome::Applied(diff),
+            notes.extend(boundary_note(
+                &strategies,
+                "the hunk's",
+                &format!(" in {}", op.shown),
+            ));
+            Ok(if notes.is_empty() {
+                Outcome::Applied(diff)
+            } else {
+                Outcome::Noted(diff, notes.join("\n"))
             })
         }
     }
@@ -927,6 +942,7 @@ pub(super) fn apply(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::patch::GUTTER_MISS_SUFFIX;
 
     fn parsed(text: &str) -> Vec<Op> {
         parse(text, &str::to_owned).unwrap()
@@ -1224,5 +1240,28 @@ mod tests {
         );
         assert!(!note.contains("b.txt"), "{note}");
         assert!(!note.contains('\n'), "{note}");
+    }
+
+    #[test]
+    fn gutter_hunk_is_stripped_noted_and_misses_get_the_suffix() {
+        let (temporary, workspace) = workspace(&[("a.txt", "alpha\nbeta\ngamma\n")]);
+        let result = run(
+            &workspace,
+            "*** Begin Patch\n*** Update File: a.txt\n-1|alpha\n-2|beta\n+1|alpha\n+2|BETA\n*** End Patch",
+        );
+        assert_eq!(result["success"], true, "{result}");
+        assert_eq!(text(&temporary, "a.txt").unwrap(), "alpha\nBETA\ngamma\n");
+        assert_eq!(result["note"], GUTTER_STRIPPED_NOTE);
+
+        let result = run(
+            &workspace,
+            "*** Begin Patch\n*** Update File: a.txt\n-1|nope\n-2|zip\n+x\n*** End Patch",
+        );
+        assert_eq!(result["success"], false, "{result}");
+        let error = result["error"].as_str().unwrap();
+        assert!(
+            error.contains(&format!("{NO_MATCH}{GUTTER_MISS_SUFFIX}")),
+            "{error}"
+        );
     }
 }

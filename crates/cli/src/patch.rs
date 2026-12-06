@@ -151,7 +151,8 @@ fn apply(
                 return Ok(result);
             }
             return Err(io::Error::other(format!(
-                "{NO_MATCH}{}",
+                "{NO_MATCH}{}{}",
+                miss_suffix(content, edit.old),
                 no_match_hint(NO_MATCH, edit.old, content)
             )));
         }
@@ -170,6 +171,7 @@ fn apply(
     let Replaced {
         text: changed,
         similarity,
+        gutter_stripped,
     } = changed;
     write_file::validate_text(&changed)?;
     write_file::validate_syntax(&edit.path, &changed)?;
@@ -191,10 +193,13 @@ fn apply(
         "files_modified": [path],
         "resolved_path": path,
     });
-    if let Some(note) = boundary_note(
-        &similarity.into_iter().collect::<Vec<_>>(),
-        "old_string's",
-        "",
+    if let Some(note) = combined_note(
+        gutter_stripped,
+        boundary_note(
+            &similarity.into_iter().collect::<Vec<_>>(),
+            "old_string's",
+            "",
+        ),
     ) {
         result["note"] = json!(note);
     }
@@ -209,6 +214,8 @@ const NO_MATCH: &str = "Could not find a match for old_string in the file";
 struct Replaced {
     text: String,
     similarity: Option<&'static str>,
+    /// The match came from `old_string` after its pasted `N|` gutter was stripped.
+    gutter_stripped: bool,
 }
 
 impl Replaced {
@@ -216,18 +223,77 @@ impl Replaced {
         Self {
             text,
             similarity: None,
+            gutter_stripped: false,
         }
     }
 }
 
-/// Locate `edit.old` in `content` (literal first, then the fuzzy chain) and
-/// return the replaced text; `Ok(None)` means no strategy matched.
+const IDENTICAL_STRINGS_ERROR: &str = "No edit was applied because old_string and new_string are identical. Provide the existing text to replace in old_string and the changed replacement text in new_string.";
+const GUTTER_STRIPPED_NOTE: &str = "old_string carried read_file's line-number prefixes (`N|`); they were stripped before matching. Send file text without the `N|` gutter next time.";
+const GUTTER_NEW_STRING_ERROR: &str = "old_string looks like read_file output with its `N|` line-number prefixes, but new_string's `N|` prefixes are not a clean read_file gutter (missing on some non-blank lines, or not numbered consecutively), so the intended replacement text is ambiguous. Resend both strings without any `N|` prefixes.";
+const GUTTER_MISS_SUFFIX: &str = " (its read_file `N|` line-number prefixes were stripped first; only an exact or whitespace-tolerant match of the remaining text is accepted)";
+
+/// Suffix for a no-match error: upstream appends `GUTTER_MISS_SUFFIX` when the
+/// miss followed a gutter strip.
+fn miss_suffix(content: &str, old: &str) -> &'static str {
+    if gutter_stripped_old(content, old).is_some() {
+        GUTTER_MISS_SUFFIX
+    } else {
+        ""
+    }
+}
+
+/// The note for a match that needed the gutter strip, joined with any
+/// similarity boundary note as upstream does (`"\n".join(...)`).
+fn combined_note(gutter_stripped: bool, boundary: Option<String>) -> Option<String> {
+    let notes: Vec<String> = gutter_stripped
+        .then(|| GUTTER_STRIPPED_NOTE.to_owned())
+        .into_iter()
+        .chain(boundary)
+        .collect();
+    (!notes.is_empty()).then(|| notes.join("\n"))
+}
+
+/// Locate `edit.old` in `content` (precise chain, then gutter recovery or the
+/// similarity tier) and return the replaced text; `Ok(None)` means no strategy
+/// matched.
 fn replace_text(content: &str, edit: &Replacement<'_>) -> io::Result<Option<Replaced>> {
-    // Keep literal matching first and avoid collecting spans on this common path.
+    if let Some(replaced) = replace_precise(content, edit, false)? {
+        return Ok(Some(replaced));
+    }
+    // A raw precise match wins (the file may really hold `N|` text). Otherwise a
+    // read_file gutter paste is stripped before any similarity strategy sees it.
+    match gutter_stripped_old(content, edit.old) {
+        Some((stripped_old, whole_line)) => {
+            gutter_recovery(content, edit, &stripped_old, whole_line)
+        }
+        None => build_similarity_result(content, edit.old, edit.new, edit.all),
+    }
+}
+
+/// Upstream `_PRECISE_STRATEGIES` (or only `line_trimmed` for `whole_line`).
+fn replace_precise(
+    content: &str,
+    edit: &Replacement<'_>,
+    whole_line: bool,
+) -> io::Result<Option<Replaced>> {
+    if !whole_line && let Some(replaced) = replace_exact(content, edit)? {
+        return Ok(Some(replaced));
+    }
+    if let Some(replaced) = replace_line_trimmed(content, edit)? {
+        return Ok(Some(replaced));
+    }
+    if whole_line {
+        return Ok(None);
+    }
+    replace_fuzzy_precise(content, edit)
+}
+
+fn replace_exact(content: &str, edit: &Replacement<'_>) -> io::Result<Option<Replaced>> {
     // `match_indices` has Python `re.finditer`'s non-overlapping behavior.
     let mut exact = content.match_indices(edit.old);
     if exact.next().is_none() {
-        return fuzzy_replacement(content, edit);
+        return Ok(None);
     }
     let count = if edit.all {
         1 + exact.count()
@@ -251,20 +317,25 @@ fn replace_text(content: &str, edit: &Replacement<'_>) -> io::Result<Option<Repl
     )))
 }
 
-fn fuzzy_replacement(content: &str, edit: &Replacement<'_>) -> io::Result<Option<Replaced>> {
+fn replace_line_trimmed(content: &str, edit: &Replacement<'_>) -> io::Result<Option<Replaced>> {
     let spans = line_trimmed_matches(content, edit.old)?;
-    if !spans.is_empty() {
-        if spans_overlap(&spans) {
-            return Err(io::Error::other(
-                "line_trimmed matches overlap; provide more context to identify a safe edit",
-            ));
-        }
-        if spans.len() > 1 && !edit.all {
-            return Err(ambiguous_spans_error(content, &spans));
-        }
-        return build_line_trimmed_result(content, edit.old, edit.new, &spans)
-            .map(|text| Some(Replaced::exact(text)));
+    if spans.is_empty() {
+        return Ok(None);
     }
+    if spans_overlap(&spans) {
+        return Err(io::Error::other(
+            "line_trimmed matches overlap; provide more context to identify a safe edit",
+        ));
+    }
+    if spans.len() > 1 && !edit.all {
+        return Err(ambiguous_spans_error(content, &spans));
+    }
+    build_line_trimmed_result(content, edit.old, edit.new, &spans)
+        .map(|text| Some(Replaced::exact(text)))
+}
+
+/// The normalizing strategies after `line_trimmed`, up to the hard-wrap one.
+fn replace_fuzzy_precise(content: &str, edit: &Replacement<'_>) -> io::Result<Option<Replaced>> {
     if let Some(changed) =
         build_whitespace_normalized_result(content, edit.old, edit.new, edit.all)?
     {
@@ -276,11 +347,48 @@ fn fuzzy_replacement(content: &str, edit: &Replacement<'_>) -> io::Result<Option
     if let Some(changed) = build_unicode_normalized_result(content, edit.old, edit.new, edit.all)? {
         return Ok(Some(Replaced::exact(changed)));
     }
-    if let Some(changed) = build_whitespace_collapsed_result(content, edit.old, edit.new, edit.all)?
-    {
-        return Ok(Some(Replaced::exact(changed)));
+    Ok(
+        build_whitespace_collapsed_result(content, edit.old, edit.new, edit.all)?
+            .map(Replaced::exact),
+    )
+}
+
+/// Upstream `_gutter_recovery`: match the gutter-stripped `old` with precise
+/// strategies only (a similarity match of a guessed anchor lands on the wrong
+/// region).
+fn gutter_recovery(
+    content: &str,
+    edit: &Replacement<'_>,
+    stripped_old: &str,
+    whole_line: bool,
+) -> io::Result<Option<Replaced>> {
+    // old_string already qualified, so one numbered line is enough for new_string.
+    let stripped_new = match strip_line_number_gutter(edit.new, 1) {
+        Some(stripped) => stripped,
+        None if edit
+            .new
+            .split('\n')
+            .any(|line| gutter_digits(line).is_some()) =>
+        {
+            return Err(io::Error::other(GUTTER_NEW_STRING_ERROR));
+        }
+        None => edit.new.to_owned(),
+    };
+    if stripped_old == stripped_new {
+        return Err(io::Error::other(IDENTICAL_STRINGS_ERROR));
     }
-    build_similarity_result(content, edit.old, edit.new, edit.all)
+    let stripped = Replacement {
+        path: PathBuf::new(),
+        old: stripped_old,
+        new: &stripped_new,
+        all: edit.all,
+    };
+    Ok(
+        replace_precise(content, &stripped, whole_line)?.map(|mut replaced| {
+            replaced.gutter_stripped = true;
+            replaced
+        }),
+    )
 }
 
 /// Upstream `SIMILARITY_STRATEGIES` boundary note, or `None` when no similarity
@@ -549,10 +657,6 @@ fn is_horizontal_whitespace(ch: char) -> bool {
     matches!(ch, ' ' | '\t')
 }
 
-fn is_ascii_whitespace(ch: char) -> bool {
-    ch.is_ascii_whitespace() || ch == '\u{000b}'
-}
-
 fn collapse_whitespace(
     text: &str,
     limit: usize,
@@ -722,13 +826,8 @@ fn is_python_whitespace(ch: char) -> bool {
     ch.is_whitespace() || matches!(ch, '\u{001c}'..='\u{001f}')
 }
 
-fn contains_unsupported_python_whitespace(text: &str) -> bool {
-    text.chars()
-        .any(|ch| is_python_whitespace(ch) && !is_ascii_whitespace(ch))
-}
-
-/// Bounded ASCII-whitespace subset of Python's hard-wrap strategy. Unicode
-/// whitespace remains literal so this matcher cannot merge unsupported text.
+/// Python's hard-wrap strategy: every `\\s+` run (Unicode whitespace included)
+/// equals one space and every other character must match exactly.
 fn build_whitespace_collapsed_result(
     content: &str,
     old: &str,
@@ -737,16 +836,14 @@ fn build_whitespace_collapsed_result(
 ) -> io::Result<Option<String>> {
     if old.chars().next().is_some_and(is_python_whitespace)
         || old.chars().last().is_some_and(is_python_whitespace)
-        || contains_unsupported_python_whitespace(old)
-        || contains_unsupported_python_whitespace(content)
     {
         return Ok(None);
     }
     let limit = usize::try_from(MAX_FILE_BYTES).unwrap_or(usize::MAX);
-    let Some(normalized) = collapse_whitespace(content, limit, is_ascii_whitespace) else {
+    let Some(normalized) = collapse_whitespace(content, limit, is_python_whitespace) else {
         return Ok(None);
     };
-    let Some(normalized_pattern) = collapse_whitespace(old, limit, is_ascii_whitespace) else {
+    let Some(normalized_pattern) = collapse_whitespace(old, limit, is_python_whitespace) else {
         return Ok(None);
     };
     let new_has_newline_literal = new.contains("\\n");
@@ -763,7 +860,7 @@ fn build_whitespace_collapsed_result(
         content,
         &normalized,
         &normalized_pattern,
-        is_ascii_whitespace,
+        is_python_whitespace,
         |(start, end)| {
             if !replace_all && first.is_some() {
                 return Ok(false);
@@ -789,7 +886,7 @@ fn build_whitespace_collapsed_result(
             content,
             &normalized,
             &normalized_pattern,
-            is_ascii_whitespace,
+            is_python_whitespace,
         ));
     }
     let effective_new = maybe_unescape_new_string(new, old, has_matched_tab, has_matched_cr);
@@ -798,7 +895,7 @@ fn build_whitespace_collapsed_result(
         content,
         &normalized,
         &normalized_pattern,
-        is_ascii_whitespace,
+        is_python_whitespace,
         |(start, end)| {
             let allow_reindent = !match_starts_mid_line(content, start, end);
             added = added
@@ -826,7 +923,7 @@ fn build_whitespace_collapsed_result(
             content,
             &normalized,
             &normalized_pattern,
-            is_ascii_whitespace,
+            is_python_whitespace,
             |(start, end)| {
                 output.push_str(&content[cursor..start]);
                 let allow_reindent = !match_starts_mid_line(content, start, end);
@@ -1270,18 +1367,21 @@ fn strip_line_number_gutter(text: &str, min_numbered: usize) -> Option<String> {
     (numbered >= min_numbered).then(|| stripped.join("\n"))
 }
 
-/// Upstream strips a pasted read_file gutter before any similarity strategy
-/// can see it. Gutter recovery is not ported, so such an `old` is not matched
-/// approximately (a `41|` prefix barely moves per-line similarity and would
-/// be written into the file).
-fn old_has_read_file_gutter(content: &str, old: &str) -> bool {
-    let Some(stripped) = strip_line_number_gutter(old, 1) else {
-        return false;
-    };
-    !py_strip(&stripped).is_empty()
-        && !content
+/// Upstream `_gutter_stripped_old`: `old` minus a read_file gutter and whether
+/// only whole-line matching is allowed (a single numbered line, so a bare `2|4`
+/// stripped to `4` cannot land inside `a = 4`). `None` when `old` has no gutter,
+/// strips to whitespace, or the file itself has gutter-shaped lines.
+fn gutter_stripped_old(content: &str, old: &str) -> Option<(String, bool)> {
+    let stripped = strip_line_number_gutter(old, 1)?;
+    if py_strip(&stripped).is_empty()
+        || content
             .split('\n')
             .any(|line| gutter_digits(line).is_some())
+    {
+        return None;
+    }
+    let whole_line = strip_line_number_gutter(old, 2).is_none();
+    Some((stripped, whole_line))
 }
 
 type SimilarityFinder = fn(&str, &str) -> Vec<(usize, usize)>;
@@ -1295,9 +1395,6 @@ fn build_similarity_result(
     new: &str,
     replace_all: bool,
 ) -> io::Result<Option<Replaced>> {
-    if old_has_read_file_gutter(content, old) {
-        return Ok(None);
-    }
     let strategies: [(&str, SimilarityFinder); 2] = [
         ("block_anchor", block_anchor_matches),
         ("context_aware", context_aware_matches),
@@ -1339,6 +1436,7 @@ fn build_similarity_result(
         return Ok(Some(Replaced {
             text: output,
             similarity: Some(name),
+            gutter_stripped: false,
         }));
     }
     Ok(None)
@@ -1767,11 +1865,13 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        Replacement, build_escape_normalized_result, build_line_trimmed_result,
+        GUTTER_MISS_SUFFIX, GUTTER_NEW_STRING_ERROR, GUTTER_STRIPPED_NOTE, IDENTICAL_STRINGS_ERROR,
+        NO_MATCH, Replaced, Replacement, build_escape_normalized_result, build_line_trimmed_result,
         build_unicode_normalized_result, build_whitespace_collapsed_result,
         build_whitespace_normalized_result, collapse_whitespace, file_size_error,
-        is_ascii_whitespace, is_file_size_error, line_trimmed_matches, maybe_unescape_new_string,
-        replace_text, sequence_opcodes, sequence_ratio, spans_overlap, unicode_normalized_matches,
+        gutter_stripped_old, is_file_size_error, is_python_whitespace, line_trimmed_matches,
+        maybe_unescape_new_string, miss_suffix, replace_text, sequence_opcodes, sequence_ratio,
+        spans_overlap, unicode_normalized_matches,
     };
     use crate::read_file::MAX_FILE_BYTES;
 
@@ -1917,34 +2017,76 @@ mod tests {
             Some("finished | finished".to_owned())
         );
         assert_eq!(
-            build_whitespace_collapsed_result("soft\u{00a0}wrap", "soft wrap", "joined", false)
+            build_whitespace_collapsed_result("hard\nwrap", "\u{001c}hard wrap", "x", false)
                 .unwrap(),
             None
         );
         assert_eq!(
-            build_whitespace_collapsed_result(
-                "hard\nwrap | hard\n\u{00a0}wrap",
-                "hard wrap",
-                "joined",
-                false,
-            )
-            .unwrap(),
-            None
-        );
-        assert_eq!(
-            build_whitespace_collapsed_result("hard\nwrap", "\u{001c}hard wrap", "x", false)
+            build_whitespace_collapsed_result("hard\nwrap", "hard wrap\u{2003}", "x", false)
                 .unwrap(),
             None
         );
     }
 
     #[test]
+    fn whitespace_collapsed_treats_unicode_whitespace_as_one_run() {
+        assert_eq!(
+            build_whitespace_collapsed_result("soft\u{00a0}wrap", "soft wrap", "joined", false)
+                .unwrap(),
+            Some("joined".to_owned())
+        );
+        // A mixed run (newline, NBSP, ideographic space, U+0085) collapses whole.
+        assert_eq!(
+            build_whitespace_collapsed_result(
+                "pre\nhard\n\u{00a0}\u{3000}\u{0085}wrap\npost",
+                "hard wrap",
+                "joined",
+                false,
+            )
+            .unwrap(),
+            Some("pre\njoined\npost".to_owned())
+        );
+        // The pattern may carry Unicode whitespace too.
+        assert_eq!(
+            build_whitespace_collapsed_result("hard\n  wrap", "hard\u{2009}wrap", "x", false)
+                .unwrap(),
+            Some("x".to_owned())
+        );
+        // Multi-byte whitespace and text keep original byte offsets valid.
+        assert_eq!(
+            build_whitespace_collapsed_result("\u{e9}a\u{2003}\u{2003}b\u{e9}", "a b", "-", false,)
+                .unwrap(),
+            Some("\u{e9}-\u{e9}".to_owned())
+        );
+        // Unicode-whitespace occurrences now count toward ambiguity.
+        assert!(
+            build_whitespace_collapsed_result(
+                "hard\nwrap | hard\n\u{00a0}wrap",
+                "hard wrap",
+                "joined",
+                false,
+            )
+            .is_err()
+        );
+        assert_eq!(
+            build_whitespace_collapsed_result(
+                "hard\nwrap | hard\n\u{00a0}wrap",
+                "hard wrap",
+                "joined",
+                true,
+            )
+            .unwrap(),
+            Some("joined | joined".to_owned())
+        );
+    }
+
+    #[test]
     fn whitespace_collapse_bounds_normalized_working_text() {
         assert_eq!(
-            collapse_whitespace("a  \n b", 3, is_ascii_whitespace),
+            collapse_whitespace("a  \n b", 3, is_python_whitespace),
             Some("a b".to_owned())
         );
-        assert_eq!(collapse_whitespace("abc", 2, is_ascii_whitespace), None);
+        assert_eq!(collapse_whitespace("abc", 2, is_python_whitespace), None);
     }
 
     #[test]
@@ -2145,15 +2287,110 @@ mod tests {
         assert!(error.to_string().contains("Found 2 matches for old_string"));
     }
 
+    fn recover(content: &str, old: &str, new: &str, all: bool) -> io::Result<Option<Replaced>> {
+        replace_text(content, &edit(old, new, all))
+    }
+
     #[test]
-    fn similarity_skips_a_pasted_read_file_gutter() {
+    fn gutter_paste_is_stripped_and_noted_instead_of_similarity_matched() {
+        let content = "alpha one\nbeta two\ngamma three\n";
+        let replaced = recover(
+            content,
+            "1|alpha one\n2|beta two\n3|gamma three",
+            "1|alpha one\n2|beta TWO\n3|gamma three",
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(replaced.text, "alpha one\nbeta TWO\ngamma three\n");
+        assert!(replaced.gutter_stripped);
+        assert_eq!(replaced.similarity, None);
+        // new_string without any gutter is also accepted as-is.
+        let replaced = recover(content, "1|alpha one\n2|beta two", "x\ny", false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(replaced.text, "x\ny\ngamma three\n");
+    }
+
+    #[test]
+    fn gutter_miss_gets_no_similarity_match_and_the_suffix() {
         let content = "alpha one\nbeta two\ngamma three\n";
         let old = "1|alpha one\n2|beta 2\n3|gamma three";
+        assert!(recover(content, old, "x", false).unwrap().is_none());
+        assert_eq!(miss_suffix(content, old), GUTTER_MISS_SUFFIX);
+        assert_eq!(miss_suffix(content, "alpha one\nbeta 2"), "");
+        let error = patch_error(content, old, "x", false);
         assert!(
-            replace_text(content, &edit(old, "x", false))
-                .unwrap()
-                .is_none()
+            error.starts_with(&format!("{NO_MATCH}{GUTTER_MISS_SUFFIX}")),
+            "{error}"
         );
+    }
+
+    #[test]
+    fn single_numbered_line_only_matches_whole_lines() {
+        let content = "a = 4\n4\n";
+        let replaced = recover(content, "2|4", "5", false).unwrap().unwrap();
+        assert_eq!(replaced.text, "a = 4\n5\n");
+        assert!(replaced.gutter_stripped);
+        let content = "a = 4\n";
+        assert!(recover(content, "2|4", "5", false).unwrap().is_none());
+    }
+
+    #[test]
+    fn raw_precise_match_wins_and_gutter_in_file_disables_recovery() {
+        let content = "1|alpha\n2|beta\n";
+        let replaced = recover(content, "1|alpha\n2|beta", "x", false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(replaced.text, "x\n");
+        assert!(!replaced.gutter_stripped);
+        // The file holds gutter-shaped lines, so a miss is not a gutter miss.
+        assert_eq!(miss_suffix(content, "7|nope\n8|zip"), "");
+    }
+
+    #[test]
+    fn unclean_new_string_gutter_is_refused() {
+        let content = "alpha\nbeta\ngamma\n";
+        let error = recover(content, "1|alpha\n2|beta", "1|alpha\nbeta", false).unwrap_err();
+        assert_eq!(error.to_string(), GUTTER_NEW_STRING_ERROR);
+        let error = recover(content, "1|alpha\n2|beta", "1|a\n5|b", false).unwrap_err();
+        assert_eq!(error.to_string(), GUTTER_NEW_STRING_ERROR);
+    }
+
+    #[test]
+    fn identical_stripped_strings_are_refused() {
+        let content = "alpha\nbeta\n";
+        let error = recover(content, "1|alpha\n2|beta", "alpha\nbeta", false).unwrap_err();
+        assert_eq!(error.to_string(), IDENTICAL_STRINGS_ERROR);
+    }
+
+    #[test]
+    fn gutter_blank_lines_may_lose_their_prefix() {
+        let content = "alpha\n\nbeta\n";
+        let replaced = recover(content, "1|alpha\n\n3|beta", "1|alpha\n\n3|BETA", false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(replaced.text, "alpha\n\nBETA\n");
+        // Non-consecutive numbers are not a gutter.
+        assert!(gutter_stripped_old(content, "1|alpha\n\n9|beta").is_none());
+    }
+
+    #[test]
+    fn gutter_recovery_respects_ambiguity_and_replace_all() {
+        let content = "x = 1\ny\nx = 1\ny\n";
+        let error = recover(content, "1|x = 1\n2|y", "z", false).unwrap_err();
+        assert!(error.to_string().contains("Found 2 matches"), "{error}");
+        let replaced = recover(content, "1|x = 1\n2|y", "z", true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(replaced.text, "z\nz\n");
+    }
+
+    #[test]
+    fn gutter_note_is_reported_by_the_patch_result() {
+        let result = run_patch("alpha\nbeta\n", "1|alpha\n2|beta", "gamma", false).unwrap();
+        assert_eq!(result["success"], true, "{result}");
+        assert_eq!(result["note"], GUTTER_STRIPPED_NOTE);
     }
 
     #[test]
