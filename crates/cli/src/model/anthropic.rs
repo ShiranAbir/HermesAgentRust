@@ -20,7 +20,7 @@ pub struct Messages {
     cache: Option<cache::Plan>,
     client: Client,
     endpoint: Url,
-    model: String,
+    pub(super) model: String,
     key: Option<HeaderValue>,
     tools: Vec<Value>,
     stream: bool,
