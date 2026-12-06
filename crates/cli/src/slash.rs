@@ -44,6 +44,8 @@ const PORTED: &[&str] = &[
     "compress",
     "model",
     "approvals",
+    "yolo",
+    "memory",
     "status",
     "version",
     "quit",

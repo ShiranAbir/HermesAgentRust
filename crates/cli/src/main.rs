@@ -12,6 +12,7 @@ mod gateway;
 mod interactive;
 mod lint;
 mod mcp_list;
+mod memory_review;
 mod memory_tool;
 mod model;
 mod patch;

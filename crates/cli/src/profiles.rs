@@ -115,42 +115,55 @@ pub fn read_config(root: &Path) -> Result<String> {
 /// Edits the text in place so comments survive; a shape it cannot edit safely
 /// (`approvals: {}`, a non-mapping value) fails closed without writing.
 pub fn set_approval_mode(root: &Path, mode: &str) -> Result<()> {
+    set_config_value(root, "approvals", "mode", mode)
+}
+
+/// Persist `<section>.<key>: <value>` the same comment-preserving way.
+pub fn set_config_value(root: &Path, section: &str, key: &str, mode: &str) -> Result<()> {
     let text = read_config(root)?;
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
     let header = lines.iter().position(|line| {
-        line.strip_prefix("approvals:")
+        line.strip_prefix(&format!("{section}:")[..])
             .is_some_and(|rest| rest.trim().is_empty() || rest.trim_start().starts_with('#'))
     });
     let flow = lines.iter().position(|line| {
-        line.strip_prefix("approvals:").is_some_and(|rest| {
-            let rest = rest.trim();
-            rest.starts_with('{') && rest.ends_with('}') && !rest.contains('#')
-        })
+        line.strip_prefix(&format!("{section}:")[..])
+            .is_some_and(|rest| {
+                let rest = rest.trim();
+                rest.starts_with('{') && rest.ends_with('}') && !rest.contains('#')
+            })
     });
     if let Some(index) = flow {
-        let inner = lines[index]["approvals:".len()..].trim();
+        let inner = lines[index][section.len() + 1..].trim();
         let inner = &inner[1..inner.len() - 1];
         ensure!(
             !inner.contains(['{', '[', '"', '\'']),
-            "approvals is not a plain mapping in config.yaml"
+            format!("{section} is not a plain mapping in config.yaml")
         );
         let mut entries: Vec<String> = inner
             .split(',')
             .map(|entry| entry.trim().to_owned())
             .filter(|entry| !entry.is_empty())
             .collect();
-        match entries.iter().position(|entry| entry.starts_with("mode:")) {
-            Some(at) => entries[at] = format!("mode: {mode}"),
-            None => entries.push(format!("mode: {mode}")),
+        match entries
+            .iter()
+            .position(|entry| entry.starts_with(&format!("{key}:")))
+        {
+            Some(at) => entries[at] = format!("{key}: {mode}"),
+            None => entries.push(format!("{key}: {mode}")),
         }
-        lines[index] = format!("approvals: {{{}}}", entries.join(", "));
+        lines[index] = format!("{section}: {{{}}}", entries.join(", "));
     } else {
-        edit_block(&mut lines, header, mode)?;
+        edit_block(&mut lines, header, (section, key, mode))?;
     }
     write_config(root, &lines)
 }
 
-fn edit_block(lines: &mut Vec<String>, header: Option<usize>, mode: &str) -> Result<()> {
+fn edit_block(
+    lines: &mut Vec<String>,
+    header: Option<usize>,
+    (section, key, mode): (&str, &str, &str),
+) -> Result<()> {
     let top_level_key = |line: &str| {
         let trimmed = line.trim_start();
         !trimmed.is_empty() && !trimmed.starts_with('#') && line.len() == trimmed.len()
@@ -158,11 +171,13 @@ fn edit_block(lines: &mut Vec<String>, header: Option<usize>, mode: &str) -> Res
     match header {
         None => {
             ensure!(
-                !lines.iter().any(|line| line.starts_with("approvals:")),
-                "approvals is not a plain mapping in config.yaml"
+                !lines
+                    .iter()
+                    .any(|line| line.starts_with(&format!("{section}:"))),
+                format!("{section} is not a plain mapping in config.yaml")
             );
-            lines.push("approvals:".to_owned());
-            lines.push(format!("  mode: {mode}"));
+            lines.push(format!("{section}:"));
+            lines.push(format!("  {key}: {mode}"));
         }
         Some(start) => {
             let end = lines[start + 1..]
@@ -178,11 +193,11 @@ fn edit_block(lines: &mut Vec<String>, header: Option<usize>, mode: &str) -> Res
             );
             let existing = (start + 1..end).find(|&index| {
                 lines[index].len() - lines[index].trim_start().len() == indent.len()
-                    && lines[index].trim_start().starts_with("mode:")
+                    && lines[index].trim_start().starts_with(&format!("{key}:"))
             });
             match existing {
-                Some(index) => lines[index] = format!("{indent}mode: {mode}"),
-                None => lines.insert(start + 1, format!("{indent}mode: {mode}")),
+                Some(index) => lines[index] = format!("{indent}{key}: {mode}"),
+                None => lines.insert(start + 1, format!("{indent}{key}: {mode}")),
             }
         }
     }

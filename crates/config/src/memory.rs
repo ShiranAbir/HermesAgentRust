@@ -14,6 +14,8 @@ pub struct MemoryConfig {
     pub user_profile_enabled: bool,
     pub memory_char_limit: usize,
     pub user_char_limit: usize,
+    /// `memory.write_approval`: stage writes for `/memory approve` (default off).
+    pub write_approval: bool,
 }
 
 impl Default for MemoryConfig {
@@ -23,6 +25,7 @@ impl Default for MemoryConfig {
             user_profile_enabled: true,
             memory_char_limit: DEFAULT_MEMORY_LIMIT,
             user_char_limit: DEFAULT_USER_LIMIT,
+            write_approval: false,
         }
     }
 }
@@ -64,6 +67,16 @@ impl MemoryConfig {
         config.user_profile_enabled = flag("user_profile_enabled");
         config.memory_char_limit = limit("memory_char_limit", DEFAULT_MEMORY_LIMIT);
         config.user_char_limit = limit("user_char_limit", DEFAULT_USER_LIMIT);
+        // `_normalize_enabled`: a bool, or a string from the truthy set; anything else is off.
+        config.write_approval =
+            field(section, "write_approval").is_some_and(|node| match scalar(node) {
+                Some(Scalar::Boolean(value)) => value,
+                Some(Scalar::String(text)) => matches!(
+                    text.trim().to_lowercase().as_str(),
+                    "on" | "true" | "yes" | "1" | "approve" | "enabled"
+                ),
+                _ => false,
+            });
         Ok(config)
     }
 

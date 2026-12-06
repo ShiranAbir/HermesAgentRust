@@ -256,6 +256,15 @@ impl Tools {
         self
     }
 
+    /// Let the terminal guard honor the interactive session's `/yolo` flag.
+    pub fn use_session_yolo(&mut self, flag: Arc<std::sync::atomic::AtomicBool>) {
+        for tool in &mut self.tools {
+            if let Tool::Terminal(terminal) = tool {
+                terminal.use_session_yolo(Arc::clone(&flag));
+            }
+        }
+    }
+
     /// Resolve unanswerable approvals from `approvals.unattended_mode`, as upstream
     /// does on the API server, instead of `approvals.single_query_mode`.
     pub fn on_unattended_platform(mut self) -> Self {
