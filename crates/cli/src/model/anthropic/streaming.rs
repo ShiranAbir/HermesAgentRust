@@ -6,7 +6,8 @@ use hermes_runtime::{AdapterError, TextOutput};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use super::Block;
+use super::{Block, is_truncation, refusal_summary};
+use crate::model::truncation::Attempt;
 use crate::model::{UsageMode, report_normalized_usage, response_events};
 
 #[derive(Deserialize)]
@@ -45,6 +46,8 @@ struct Start {
 #[derive(Deserialize)]
 struct Stop {
     stop_reason: Option<String>,
+    #[serde(default)]
+    stop_details: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -67,12 +70,15 @@ pub async fn complete(
     response: reqwest::Response,
     output: &mut TextOutput<'_>,
     tools_enabled: bool,
-) -> Result<ModelReply, AdapterError> {
+) -> Result<Attempt, AdapterError> {
     let mut events = Box::pin(response_events(response));
     let mut started = false;
     let mut pending = None;
     let mut next = 0;
     let mut finish = None;
+    let mut details = None;
+    let mut text = String::new();
+    let mut broken_call = false;
     let mut usage = Map::new();
     let mut calls = Vec::new();
     let mut text_blocks = 0;
@@ -93,12 +99,14 @@ pub async fn complete(
                 content_block,
             } if started && pending.is_none() && finish.is_none() && index == next => {
                 pending = Some(match content_block {
-                    Block::Text { text } if calls.is_empty() => {
+                    Block::Text { text: first } if calls.is_empty() => {
                         if text_blocks > 0 {
+                            text.push('\n');
                             output.push("\n".into()).await?;
                         }
                         text_blocks += 1;
-                        output.push(text).await?;
+                        text.push_str(&first);
+                        output.push(first).await?;
                         Pending::Text
                     }
                     Block::ToolUse { id, name, input }
@@ -126,7 +134,10 @@ pub async fn complete(
             }
             Event::ContentBlockDelta { index, delta } if index == next => {
                 match (pending.as_mut(), delta) {
-                    (Some(Pending::Text), Delta::Text { text }) => output.push(text).await?,
+                    (Some(Pending::Text), Delta::Text { text: delta }) => {
+                        text.push_str(&delta);
+                        output.push(delta).await?;
+                    }
                     (Some(Pending::Tool { json, .. }), Delta::InputJson { partial_json }) => {
                         json.push_str(&partial_json);
                     }
@@ -145,13 +156,15 @@ pub async fn complete(
                                 io::Error::other("model sent conflicting tool inputs").into()
                             );
                         }
-                        call.arguments = serde_json::from_str(&json)
-                            .map_err(|_| io::Error::other("invalid streamed tool input"))?;
-                        if !call.arguments.is_object() {
-                            return Err(io::Error::other("invalid streamed tool input").into());
+                        match serde_json::from_str::<Value>(&json) {
+                            Ok(input) if input.is_object() => call.arguments = input,
+                            // A cut-off input is only recoverable when the stop reason says so.
+                            _ => broken_call = true,
                         }
                     }
-                    calls.push(call);
+                    if !broken_call {
+                        calls.push(call);
+                    }
                 }
                 next += 1;
             }
@@ -160,20 +173,32 @@ pub async fn complete(
                 usage: delta_usage,
             } if started && pending.is_none() && finish.is_none() => {
                 finish = delta.stop_reason;
+                details = delta.stop_details;
                 merge_usage(&mut usage, delta_usage);
             }
             Event::MessageStop if started && pending.is_none() => {
-                let reply = match finish.as_deref() {
-                    Some("tool_use") if !calls.is_empty() => ModelReply::ToolCalls {
-                        reasoning: Vec::new(),
-                        calls,
-                        content: None,
+                let usage = (!usage.is_empty()).then_some(Value::Object(usage));
+                let attempt = match finish.as_deref() {
+                    Some(reason) if is_truncation(reason) => Attempt::Truncated {
+                        text,
+                        has_call: !calls.is_empty() || broken_call,
                     },
+                    _ if broken_call => {
+                        return Err(io::Error::other("invalid streamed tool input").into());
+                    }
+                    Some("refusal") => Attempt::Refused(refusal_summary(&text, details.as_ref())),
+                    Some("tool_use") if !calls.is_empty() => {
+                        Attempt::Reply(ModelReply::ToolCalls {
+                            reasoning: Vec::new(),
+                            calls,
+                            content: None,
+                        })
+                    }
                     Some("end_turn" | "stop_sequence") if calls.is_empty() && text_blocks > 0 => {
-                        ModelReply::Text {
+                        Attempt::Reply(ModelReply::Text {
                             reasoning: Vec::new(),
                             chunks: Vec::new(),
-                        }
+                        })
                     }
                     _ => {
                         return Err(io::Error::other(
@@ -182,9 +207,8 @@ pub async fn complete(
                         .into());
                     }
                 };
-                let usage = (!usage.is_empty()).then_some(Value::Object(usage));
                 report_normalized_usage(output, usage.as_ref(), UsageMode::Anthropic).await?;
-                return Ok(reply);
+                return Ok(attempt);
             }
             Event::Error => return Err(io::Error::other("model returned a stream error").into()),
             Event::Other => {}

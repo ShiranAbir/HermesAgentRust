@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::reasoning_replay::ThinkingReplay;
+use super::truncation::{Attempt, Recovery, Step};
 use super::{UsageMode, model_endpoint, read_response, report_normalized_usage};
 
 mod cache;
@@ -248,13 +249,37 @@ impl Messages {
         Ok((text, usage))
     }
 
+    /// One logical turn: `max_tokens` stops are continued (text) or retried (tool calls),
+    /// and `refusal` stops become a policy reply.
     pub async fn complete(
         &self,
         history: &[Message],
         output: &mut TextOutput<'_>,
     ) -> Result<ModelReply, AdapterError> {
+        let limit = output_limit(&self.model);
+        let mut recovery = Recovery::new(self.stream, Some(limit), Some(limit));
+        loop {
+            let attempt = self
+                .attempt(&recovery.history(history), output, recovery.max_tokens())
+                .await?;
+            match recovery.handle(attempt, output).await? {
+                Step::Retry => {}
+                Step::Done(reply) => return Ok(reply),
+            }
+        }
+    }
+
+    async fn attempt(
+        &self,
+        history: &[Message],
+        output: &mut TextOutput<'_>,
+        max_tokens: Option<u32>,
+    ) -> Result<Attempt, AdapterError> {
         let tools_enabled = !self.tools.is_empty();
-        let body = self.request_body(history)?;
+        let mut body = self.request_body(history)?;
+        if let Some(cap) = max_tokens {
+            body["max_tokens"] = json!(cap);
+        }
         let mut request = self
             .client
             .post(self.endpoint.clone())
@@ -276,7 +301,7 @@ impl Messages {
         let reply: Reply = serde_json::from_slice(&bytes)
             .map_err(|_| io::Error::other("invalid model response"))?;
         let usage = reply.usage.clone();
-        let result = reply.into_reply(tools_enabled)?;
+        let result = reply.into_attempt(tools_enabled)?;
         report_normalized_usage(output, usage.as_ref(), UsageMode::Anthropic).await?;
         Ok(result)
     }
@@ -444,6 +469,8 @@ struct Reply {
     stop_reason: String,
     content: Vec<Block>,
     #[serde(default)]
+    stop_details: Option<Value>,
+    #[serde(default)]
     usage: Option<Value>,
 }
 
@@ -472,7 +499,7 @@ enum Block {
 }
 
 impl Reply {
-    fn into_reply(self, tools_enabled: bool) -> io::Result<ModelReply> {
+    fn into_attempt(self, tools_enabled: bool) -> io::Result<Attempt> {
         if self.role != "assistant" {
             return Err(io::Error::other("invalid assistant message"));
         }
@@ -498,25 +525,58 @@ impl Reply {
                 }
             }
         }
+        let text = chunks.join("\n");
         match self.stop_reason.as_str() {
+            reason if is_truncation(reason) => Ok(Attempt::Truncated {
+                text,
+                has_call: !calls.is_empty(),
+            }),
+            "refusal" => Ok(Attempt::Refused(refusal_summary(
+                &text,
+                self.stop_details.as_ref(),
+            ))),
             "tool_use" if tools_enabled && !calls.is_empty() => {
-                let content = (!chunks.is_empty()).then(|| chunks.join("\n"));
-                Ok(ModelReply::ToolCalls {
+                let content = (!chunks.is_empty()).then_some(text);
+                Ok(Attempt::Reply(ModelReply::ToolCalls {
                     reasoning: Vec::new(),
                     calls,
                     content,
-                })
+                }))
             }
             "end_turn" | "stop_sequence" if calls.is_empty() && !chunks.is_empty() => {
-                Ok(ModelReply::Text {
+                Ok(Attempt::Reply(ModelReply::Text {
                     reasoning: Vec::new(),
-                    chunks: vec![chunks.join("\n")],
-                })
+                    chunks: vec![text],
+                }))
             }
             _ => Err(io::Error::other(
                 "model did not return a completed supported reply",
             )),
         }
+    }
+}
+
+/// The `stop_reason` values upstream's Anthropic transport maps to `length`.
+fn is_truncation(reason: &str) -> bool {
+    matches!(reason, "max_tokens" | "model_context_window_exceeded")
+}
+
+/// A refusal's explanation: its text, else `stop_details` (explanation, then category).
+fn refusal_summary(text: &str, details: Option<&Value>) -> String {
+    let text = text.trim();
+    if !text.is_empty() {
+        return text.to_owned();
+    }
+    let Some(details) = details else {
+        return String::new();
+    };
+    match details["explanation"].as_str().map(str::trim) {
+        Some(explanation) if !explanation.is_empty() => explanation.to_owned(),
+        _ => details["category"]
+            .as_str()
+            .filter(|category| !category.is_empty())
+            .map(|category| format!("provider refusal category: {category}"))
+            .unwrap_or_default(),
     }
 }
 
