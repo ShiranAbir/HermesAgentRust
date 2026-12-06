@@ -186,7 +186,8 @@ Track the port against Nous Research Hermes Agent at
   - [x] Maintain `message_count`/`tool_call_count` atomically on every appended message (new and imported sessions), as upstream `_bump_session_counters` does.
   - [x] List bounded Rust profile sessions read-only, ordered by last activity, with default automated/empty filtering and `--all` / `--source` overrides.
   - [x] Map imported `reasoning`, `reasoning_content`, `reasoning_details` and `codex_reasoning_items` into replayed assistant messages per adapter (Chat Completions carriers and must-echo pad, Anthropic thinking blocks with per-route signature policy, Responses encrypted items).
-  - [ ] Import multimodal content, sidecar-backed snapshots, `anthropic_content_blocks`/`codex_message_items` sidecars, Bedrock issuer stamps, and the remaining session columns (system prompt, model config, archive/pin flags, activity and compression state); migrate profile and configuration state.
+  - [x] Import validated Python session model configuration as metadata.
+  - [ ] Import multimodal content, sidecar-backed snapshots, `anthropic_content_blocks`/`codex_message_items` sidecars, Bedrock issuer stamps, and the remaining session columns (archive/pin flags, activity and compression state); migrate profile and configuration state.
 - [ ] **Model providers and routing.** Inventory every bundled provider and
   port authentication, adapters, streaming, mixed text and tools, retry and
   fallback, limits, usage, and error behavior. Compare request and event traces.
