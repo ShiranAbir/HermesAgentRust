@@ -319,7 +319,8 @@ pub(crate) fn build_model(
             Responses::with_system_prompt(base_url, model, false, definitions, system)?
                 .with_reasoning(config.reasoning.clone()),
         ),
-    })
+    }
+    .with_summary_model(config.compression.summary_model.clone()))
 }
 
 /// Run one prompt turn under an already-held claim. The outer error means the turn never

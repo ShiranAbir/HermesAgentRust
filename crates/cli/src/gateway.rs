@@ -864,7 +864,8 @@ async fn prepare_gateway_turn(
             )?
             .with_reasoning(config.reasoning),
         ),
-    };
+    }
+    .with_summary_model(config.compression.summary_model.clone());
     if let Some(stream) = stream {
         let grants = hermes_sqlite::SqliteApprovalGrants::open(profile_root.to_path_buf())
             .await

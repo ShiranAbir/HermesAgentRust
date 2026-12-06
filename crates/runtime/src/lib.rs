@@ -46,6 +46,27 @@ pub trait Model: Send {
         Ok((self.summarize(messages).await?, None))
     }
 
+    /// Whether `summarize_counted` goes to a summary model distinct from the main model
+    /// (upstream's `summary_model`, `auxiliary.compression.model`).
+    fn has_distinct_summary_model(&self) -> bool {
+        false
+    }
+
+    /// `summarize_counted` on an explicit route: `Main` is the one-shot retry on the main model
+    /// after the distinct summary model failed. Models with a single route ignore it.
+    async fn summarize_counted_on(
+        &mut self,
+        _route: SummaryRoute,
+        messages: &[serde_json::Value],
+    ) -> Result<(String, Option<TokenUsage>), AdapterError> {
+        self.summarize_counted(messages).await
+    }
+
+    /// The route used to price a summary call on `route`.
+    fn summary_billing_route(&self, _route: SummaryRoute) -> Option<pricing::BillingRoute> {
+        self.billing_route()
+    }
+
     /// Swap the stored system prompt this model sends: `previous` is the prompt it was built
     /// with and `rebuilt` replaces it, keeping any request-level text layered after it.
     fn replace_system_prompt(&mut self, _previous: &str, _rebuilt: &str) {}
@@ -54,6 +75,43 @@ pub trait Model: Send {
     fn billing_route(&self) -> Option<pricing::BillingRoute> {
         None
     }
+}
+
+/// Which model answers a compaction summary request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SummaryRoute {
+    /// The configured summary route: the distinct summary model when there is one.
+    Configured,
+    /// The main model.
+    Main,
+}
+
+/// One summary call on `route`. Spend is recorded under the `compression` task whenever the
+/// provider answered, including a response that then failed validation (empty, refusal or
+/// truncated): upstream records the call as soon as the response arrives.
+async fn summarize_on_route(
+    session: &mut impl Session,
+    model: &mut impl Model,
+    route: SummaryRoute,
+    request: &[serde_json::Value],
+    cancel: &CancellationToken,
+    deadline: Pin<&mut Sleep>,
+) -> Result<Result<String, AdapterError>, TurnError> {
+    let result = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(TurnError::Cancelled),
+        () = deadline => return Err(TurnError::Deadline),
+        summary = model.summarize_counted_on(route, request) => summary,
+    };
+    let usage = match &result {
+        Ok((_, usage)) => *usage,
+        Err(error) => compaction::failure::failure_usage(&**error),
+    };
+    if let Some(usage) = usage {
+        let record = pricing::usage_record(model.summary_billing_route(route).as_ref(), usage);
+        let _ = session.record_auxiliary_usage("compression", &record).await;
+    }
+    Ok(result.map(|(summary, _)| summary))
 }
 
 /// Collects live text deltas while forwarding them to the turn renderer.
@@ -446,6 +504,8 @@ pub async fn run_turn_steered(
         }
     }
 
+    // A structural no-op is a verdict about one transcript shape: a grown one is new evidence.
+    guard.lift_structural_if_grown(transcript.len());
     for _ in 0..limits.max_model_calls {
         if let Some(policy) = &limits.compaction
             && !compaction_tried
@@ -453,53 +513,101 @@ pub async fn run_turn_steered(
         {
             // One attempt per turn: a failed or ineffective compaction must not repeat every call.
             compaction_tried = true;
-            // A live summary-failure cooldown or a tripped anti-thrash breaker skips the attempt.
+            // A live summary-failure cooldown, a structural no-op backoff or a tripped
+            // anti-thrash breaker skips the attempt.
             let blocked = guard.check(unix_now()).is_some();
             persist_guard(session, &guard, &mut saved_guard).await?;
-            if !blocked
-                && let Some(window) = compaction::plan_window(&transcript, policy)
-                && let Ok(request) = compaction::build_summary_request(&window, policy)
-            {
-                let result = tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => return Err(TurnError::Cancelled),
-                    () = &mut deadline => return Err(TurnError::Deadline),
-                    summary = model.summarize_counted(&request) => summary,
-                };
-                if let Ok((_, Some(usage))) = &result {
-                    // Upstream records auxiliary summary spend under the `compression` task.
-                    let record = pricing::usage_record(model.billing_route().as_ref(), *usage);
-                    let _ = session.record_auxiliary_usage("compression", &record).await;
+            let planned = if blocked {
+                None
+            } else {
+                let planned = compaction::plan_window(&transcript, policy);
+                if planned.is_none() {
+                    // `_record_structural_no_op`: nothing eligible, so back off without a strike.
+                    guard.record_structural_no_op(unix_now(), transcript.len());
                 }
-                let result = result.map(|(summary, _)| summary);
-                let failure = match result {
-                    Ok(summary) if !summary.trim().is_empty() => {
-                        guard.record_summary_success();
-                        let summary = compaction::ground_summary_task_snapshot(
-                            &summary,
-                            &window.turns,
-                            policy.redact,
-                        );
-                        let summary =
-                            compaction::append_anchor_index(&summary, &window.turns, policy.redact);
-                        Ok(summary)
-                    }
-                    Ok(_) => Err("LLM returned empty content".to_owned()),
-                    Err(error) => Err(error.to_string()),
+                planned
+            };
+            if let Some(window) = planned {
+                // Pre-LLM skips (`_fallback_streak_skip`, `_feasibility_skip`): compact with the
+                // deterministic summary and no model call.
+                let feasibility_skip = guard.fallback_streak_skip(unix_now())
+                    || guard.feasibility_skip(
+                        compaction::estimate_messages_tokens(&window.turns),
+                        policy.threshold_tokens(),
+                    );
+                let mut request_ready = true;
+                let request = if feasibility_skip {
+                    Vec::new()
+                } else if let Ok(request) = compaction::build_summary_request(&window, policy) {
+                    request
+                } else {
+                    request_ready = false;
+                    Vec::new()
                 };
-                let chosen = match failure {
-                    Ok(summary) => Some((summary, false)),
-                    Err(error) => match guard.record_summary_failure(
-                        &error,
-                        unix_now(),
-                        policy.abort_on_summary_failure,
-                    ) {
-                        compaction::guard::FailureAction::Abort => None,
-                        compaction::guard::FailureAction::Fallback => {
+                if request_ready {
+                    let mut failure: Option<compaction::SummaryFailure> = None;
+                    let mut access_carried = false;
+                    let mut summary = None;
+                    if !feasibility_skip {
+                        let mut result = summarize_on_route(
+                            session,
+                            model,
+                            SummaryRoute::Configured,
+                            &request,
+                            &cancel,
+                            deadline.as_mut(),
+                        )
+                        .await?;
+                        if let Err(error) = &result
+                            && model.has_distinct_summary_model()
+                        {
+                            let first = compaction::SummaryFailure::from_error(&**error);
+                            if !first.is_no_provider() {
+                                // One main-model retry at once, with the failure state cleared.
+                                access_carried =
+                                    compaction::guard::CompactionGuard::is_access_failure(&first);
+                                guard.clear_for_main_retry();
+                                result = summarize_on_route(
+                                    session,
+                                    model,
+                                    SummaryRoute::Main,
+                                    &request,
+                                    &cancel,
+                                    deadline.as_mut(),
+                                )
+                                .await?;
+                            }
+                        }
+                        match result {
+                            Ok(text) if !text.trim().is_empty() => {
+                                guard.record_summary_success();
+                                let text = compaction::ground_summary_task_snapshot(
+                                    &text,
+                                    &window.turns,
+                                    policy.redact,
+                                );
+                                summary = Some(compaction::append_anchor_index(
+                                    &text,
+                                    &window.turns,
+                                    policy.redact,
+                                ));
+                            }
+                            Ok(_) => {
+                                failure = Some("LLM returned empty content".into());
+                            }
+                            Err(error) => {
+                                failure = Some(compaction::SummaryFailure::from_error(&*error));
+                            }
+                        }
+                    }
+                    let chosen = match (summary, failure) {
+                        (Some(summary), _) => Some((summary, false)),
+                        (None, None) => {
+                            // Pre-LLM skip: the fallback carries no error text.
                             let summary = compaction::build_static_fallback_summary(
                                 &window.turns,
                                 window.previous_summary.as_deref(),
-                                Some(&error),
+                                None,
                                 policy.redact,
                             );
                             Some((
@@ -511,44 +619,68 @@ pub async fn run_turn_steered(
                                 true,
                             ))
                         }
-                    },
-                };
-                if let Some((summary, used_fallback)) = chosen {
-                    let replacement = compaction::assemble(&transcript, &window, &summary);
-                    if compaction::estimate_messages_tokens(&replacement)
-                        >= compaction::estimate_messages_tokens(&transcript)
-                    {
-                        // A compaction that would grow the transcript is rejected before commit.
-                        guard.record_rejected();
-                    } else {
-                        let covered = stored_base + (transcript.len() - view_base);
-                        let record = compaction::Compaction {
-                            covered,
-                            messages: replacement.clone(),
-                        };
-                        session
-                            .save_compaction(&record)
-                            .await
-                            .map_err(adapter("save compaction"))?;
-                        transcript = replacement;
-                        stored_base = covered;
-                        view_base = transcript.len();
-                        guard.record_completed(used_fallback);
-                        // The prompt cache is already broken at this boundary: rebuild the
-                        // prompt so memory and persona changes reach a long session.
-                        if let Some(rebuilt) = tools.rebuild_system_prompt()
-                            && let Some(previous) = session
-                                .replace_system_prompt(&rebuilt)
-                                .await
-                                .map_err(adapter("save rebuilt system prompt"))?
-                            && previous != rebuilt
+                        (None, Some(failure)) => match guard.record_summary_failure_after(
+                            &failure,
+                            access_carried,
+                            unix_now(),
+                            policy.abort_on_summary_failure,
+                        ) {
+                            compaction::guard::FailureAction::Abort => None,
+                            compaction::guard::FailureAction::Fallback => {
+                                let summary = compaction::build_static_fallback_summary(
+                                    &window.turns,
+                                    window.previous_summary.as_deref(),
+                                    Some(&failure.text),
+                                    policy.redact,
+                                );
+                                Some((
+                                    compaction::append_anchor_index(
+                                        &summary,
+                                        &window.turns,
+                                        policy.redact,
+                                    ),
+                                    true,
+                                ))
+                            }
+                        },
+                    };
+                    if let Some((summary, used_fallback)) = chosen {
+                        let replacement = compaction::assemble(&transcript, &window, &summary);
+                        if compaction::estimate_messages_tokens(&replacement)
+                            >= compaction::estimate_messages_tokens(&transcript)
                         {
-                            model.replace_system_prompt(&previous, &rebuilt);
+                            // A compaction that would grow the transcript is rejected before commit.
+                            guard.record_rejected();
+                        } else {
+                            let covered = stored_base + (transcript.len() - view_base);
+                            let record = compaction::Compaction {
+                                covered,
+                                messages: replacement.clone(),
+                            };
+                            session
+                                .save_compaction(&record)
+                                .await
+                                .map_err(adapter("save compaction"))?;
+                            transcript = replacement;
+                            stored_base = covered;
+                            view_base = transcript.len();
+                            guard.record_completed_with(used_fallback, feasibility_skip);
+                            // The prompt cache is already broken at this boundary: rebuild the
+                            // prompt so memory and persona changes reach a long session.
+                            if let Some(rebuilt) = tools.rebuild_system_prompt()
+                                && let Some(previous) = session
+                                    .replace_system_prompt(&rebuilt)
+                                    .await
+                                    .map_err(adapter("save rebuilt system prompt"))?
+                                && previous != rebuilt
+                            {
+                                model.replace_system_prompt(&previous, &rebuilt);
+                            }
                         }
                     }
                 }
-                persist_guard(session, &guard, &mut saved_guard).await?;
             }
+            persist_guard(session, &guard, &mut saved_guard).await?;
         }
         // Upstream `turn_iteration_prep` pre-API-call drain: guidance sent during the last model
         // call or compaction lands in this request, after the newest tool result. Without a tool
