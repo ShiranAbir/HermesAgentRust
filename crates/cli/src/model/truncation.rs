@@ -18,6 +18,43 @@ use super::repetition::{STOP_PATH_MIN_CHARS, is_repetition_dominated, is_runaway
 /// `_LENGTH_CONTINUATION_OUTPUT_LIMIT`.
 const OUTPUT_LIMIT_NUDGE: &str = "[System: Your previous response was truncated by the output length limit. Continue exactly where you left off. Do not restart or repeat prior text. Finish the answer directly.]";
 
+/// `_CODEX_INCOMPLETE_NUDGE`: the completion reminder for a reasoning-only reply.
+pub(super) const INCOMPLETE_NUDGE: &str = "[System: Your previous response contained only internal reasoning and never produced a visible answer or tool call. Do not keep thinking. Produce your final answer as plain text now (or make the tool call you were planning).]";
+/// `_EMPTY_TOOL_RESPONSE_NUDGE`: an empty reply right after tool results.
+pub(super) const EMPTY_TOOL_NUDGE: &str = "You just executed tool calls but returned an empty response. Please process the tool results above and continue with the task.";
+/// `_thinking_prefill_retries < 2`.
+const MAX_THINKING_NUDGES: usize = 2;
+
+/// Upstream's empty-response ladder (`turn_empty_response.py::recover_empty_response`):
+/// one post-tool nudge, then up to two thinking-only completion reminders. Each nudge is a
+/// request-only suffix on the tail message, never stored in the conversation.
+#[derive(Default)]
+pub(super) struct EmptyLadder {
+    tool_nudged: bool,
+    thinking_nudges: usize,
+}
+
+impl EmptyLadder {
+    /// The nudge for the next retry, or `None` when the ladder is exhausted. `inline` is a
+    /// `<think>` block in the content (kept out of the post-tool rung, as upstream does).
+    pub(super) fn next(
+        &mut self,
+        after_tool: bool,
+        thinking: bool,
+        inline: bool,
+    ) -> Option<&'static str> {
+        if after_tool && !self.tool_nudged && !inline {
+            self.tool_nudged = true;
+            return Some(EMPTY_TOOL_NUDGE);
+        }
+        if (thinking || inline) && self.thinking_nudges < MAX_THINKING_NUDGES {
+            self.thinking_nudges += 1;
+            return Some(INCOMPLETE_NUDGE);
+        }
+        None
+    }
+}
+
 /// Truncated responses allowed per turn: the fourth one hits the ceiling (`n < 4`).
 const CONTINUE_CEILING: usize = 4;
 /// `truncated_tool_call_retries < 4`.
@@ -68,6 +105,12 @@ pub(super) enum Attempt {
     },
     /// `content_filter` / Anthropic `refusal`, with whatever explanation came back.
     Refused(String),
+    /// A completed turn with no visible text and no tool call: `thinking` when it carried
+    /// reasoning, `inline` when that reasoning was a `<think>` block in the content.
+    Blank {
+        thinking: bool,
+        inline: bool,
+    },
     /// The live stream became a runaway repetition loop and was cut (`_runaway_repetition`).
     Runaway,
 }
@@ -87,6 +130,8 @@ pub(super) struct Recovery {
     requested_cap: Option<u32>,
     model_limit: Option<u32>,
     boosted: Option<u32>,
+    ladder: EmptyLadder,
+    hint: Option<&'static str>,
 }
 
 impl Recovery {
@@ -102,16 +147,28 @@ impl Recovery {
             requested_cap,
             model_limit,
             boosted: None,
+            ladder: EmptyLadder::default(),
+            hint: None,
         }
     }
 
     /// The history for the next request: the fragments and nudges appended so far.
     pub(super) fn history<'a>(&self, history: &'a [Message]) -> Cow<'a, [Message]> {
-        if self.trail.is_empty() {
+        if self.trail.is_empty() && self.hint.is_none() {
             return Cow::Borrowed(history);
         }
         let mut full = history.to_vec();
         full.extend(self.trail.iter().cloned());
+        if let Some(hint) = self.hint
+            && let Some(Message::User { content } | Message::Tool { content, .. }) = full.last_mut()
+        {
+            content.push_str(
+                "
+
+",
+            );
+            content.push_str(hint);
+        }
         Cow::Owned(full)
     }
 
@@ -154,9 +211,27 @@ impl Recovery {
     pub(super) async fn handle(
         &mut self,
         attempt: Attempt,
+        history: &[Message],
         output: &mut TextOutput<'_>,
     ) -> Result<Step, AdapterError> {
+        self.hint = None;
         match attempt {
+            Attempt::Blank { thinking, inline } => {
+                let after_tool = matches!(history.last(), Some(Message::Tool { .. }));
+                if let Some(nudge) = self.ladder.next(after_tool, thinking, inline) {
+                    self.hint = Some(nudge);
+                    return Ok(Step::Retry);
+                }
+                let empty = ModelReply::Text {
+                    reasoning: Vec::new(),
+                    chunks: if self.stream {
+                        Vec::new()
+                    } else {
+                        vec![String::new()]
+                    },
+                };
+                Ok(Step::Done(self.stitch(empty)))
+            }
             Attempt::Reply(reply) => {
                 let reply = self.stitch(reply);
                 if let Some(copy) = runaway_stop_copy(&reply) {
@@ -336,7 +411,7 @@ static THINK_OPEN: LazyLock<Regex> = LazyLock::new(|| {
         .expect("static pattern")
 });
 
-fn strip_think_blocks(text: &str) -> Cow<'_, str> {
+pub(super) fn strip_think_blocks(text: &str) -> Cow<'_, str> {
     THINK_BLOCK.replace_all(text, "")
 }
 
@@ -379,6 +454,18 @@ mod tests {
         assert!(!thinking_exhausted("<think>a</think>answer"));
         assert!(!thinking_exhausted("plain"));
         assert!(!thinking_exhausted(""));
+    }
+
+    #[test]
+    fn ladder_nudges_once_after_tools_then_twice_for_thinking() {
+        let mut ladder = EmptyLadder::default();
+        assert_eq!(ladder.next(true, true, false), Some(EMPTY_TOOL_NUDGE));
+        assert_eq!(ladder.next(true, true, false), Some(INCOMPLETE_NUDGE));
+        assert_eq!(ladder.next(true, true, false), Some(INCOMPLETE_NUDGE));
+        assert_eq!(ladder.next(true, true, false), None);
+        let mut ladder = EmptyLadder::default();
+        assert_eq!(ladder.next(false, false, false), None);
+        assert_eq!(ladder.next(true, true, true), Some(INCOMPLETE_NUDGE));
     }
 
     #[test]

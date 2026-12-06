@@ -260,6 +260,14 @@ pub async fn complete(
                             content: None,
                         })
                     }
+                    Some("end_turn" | "stop_sequence")
+                        if calls.is_empty() && text.trim().is_empty() && !reasoning.is_empty() =>
+                    {
+                        Attempt::Blank {
+                            thinking: true,
+                            inline: false,
+                        }
+                    }
                     Some("end_turn" | "stop_sequence") if calls.is_empty() && text_blocks > 0 => {
                         Attempt::Reply(ModelReply::Text {
                             reasoning,
