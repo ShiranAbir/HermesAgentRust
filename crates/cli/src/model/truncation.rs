@@ -159,13 +159,8 @@ impl Recovery {
         match attempt {
             Attempt::Reply(reply) => {
                 let reply = self.stitch(reply);
-                if let ModelReply::Text { chunks, .. } = &reply {
-                    let joined = strip_think_blocks(&chunks.concat()).trim().to_owned();
-                    if joined.chars().count() >= STOP_PATH_MIN_CHARS
-                        && is_runaway_repetition(&joined)
-                    {
-                        return Ok(Step::Done(self.notice(repetition_stopped(), output).await?));
-                    }
+                if let Some(copy) = runaway_stop_copy(&reply) {
+                    return Ok(Step::Done(self.notice(copy, output).await?));
                 }
                 Ok(Step::Done(reply))
             }
@@ -260,18 +255,38 @@ impl Recovery {
         copy: String,
         output: &mut TextOutput<'_>,
     ) -> Result<ModelReply, AdapterError> {
-        if self.stream {
-            output.push(copy).await?;
-            return Ok(ModelReply::Text {
-                reasoning: Vec::new(),
-                chunks: Vec::new(),
-            });
-        }
-        Ok(ModelReply::Text {
-            reasoning: Vec::new(),
-            chunks: vec![copy],
-        })
+        terminal_notice(self.stream, copy, output).await
     }
+}
+
+/// A terminal notice as the whole reply: pushed when streaming, the only chunk otherwise.
+pub(super) async fn terminal_notice(
+    stream: bool,
+    copy: String,
+    output: &mut TextOutput<'_>,
+) -> Result<ModelReply, AdapterError> {
+    if stream {
+        output.push(copy).await?;
+        return Ok(ModelReply::Text {
+            reasoning: Vec::new(),
+            chunks: Vec::new(),
+        });
+    }
+    Ok(ModelReply::Text {
+        reasoning: Vec::new(),
+        chunks: vec![copy],
+    })
+}
+
+/// `turn_final_response` stop path: the copy replacing a completed buffered text reply that
+/// is a runaway repetition at stop scale.
+pub(super) fn runaway_stop_copy(reply: &ModelReply) -> Option<String> {
+    let ModelReply::Text { chunks, .. } = reply else {
+        return None;
+    };
+    let joined = strip_think_blocks(&chunks.concat()).trim().to_owned();
+    (joined.chars().count() >= STOP_PATH_MIN_CHARS && is_runaway_repetition(&joined))
+        .then(repetition_stopped)
 }
 
 /// `_join_truncated_parts` without stream stubs: a seam between two non-whitespace edges

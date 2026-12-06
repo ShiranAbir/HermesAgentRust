@@ -7,6 +7,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use super::{Block, is_truncation, refusal_summary};
+use crate::model::repetition::RunawayStreamWatch;
 use crate::model::truncation::Attempt;
 use crate::model::{UsageMode, report_normalized_usage, response_events};
 
@@ -82,6 +83,7 @@ pub async fn complete(
     let mut usage = Map::new();
     let mut calls = Vec::new();
     let mut text_blocks = 0;
+    let mut watch = RunawayStreamWatch::new();
     while let Some(event) = events.next().await {
         let event = event?;
         if event.event == "error" {
@@ -136,7 +138,11 @@ pub async fn complete(
                 match (pending.as_mut(), delta) {
                     (Some(Pending::Text), Delta::Text { text: delta }) => {
                         text.push_str(&delta);
+                        let runaway = watch.feed(&delta);
                         output.push(delta).await?;
+                        if runaway {
+                            return Ok(Attempt::Runaway);
+                        }
                     }
                     (Some(Pending::Tool { json, .. }), Delta::InputJson { partial_json }) => {
                         json.push_str(&partial_json);

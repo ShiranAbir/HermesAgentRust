@@ -516,3 +516,90 @@ fn live_chat_stream_loop_is_cut() {
         "{text}"
     );
 }
+
+#[test]
+fn live_anthropic_stream_loop_is_cut() {
+    let (reply, requests) = run(Wire::Anthropic, vec![say("end_turn", looped(20_000))], true);
+    assert_eq!(requests.len(), 1);
+    let text = reply["response"].as_str().unwrap();
+    assert!(
+        text.contains("the stream was stopped instead of running on"),
+        "{text}"
+    );
+}
+
+/// Serve one raw reply body and run one `chat -q Hi` turn on `api_mode`.
+fn run_raw(api_mode: &str, stream: bool, content_type: &str, body: String) -> Value {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let content_type = content_type.to_owned();
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        read_request(&socket);
+        // The client may drop the connection once it cuts the stream.
+        let _ = write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+    });
+    let home = tempfile::tempdir().unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hermes"));
+    command
+        .env_remove("ANTHROPIC_API_KEY")
+        .arg("--state-dir")
+        .arg(home.path())
+        .args(["chat", "-q", "Hi", "--model", "test", "--base-url", &base])
+        .args(["--fixture-tools", "--json", "--api-mode", api_mode]);
+    if stream {
+        command.arg("--stream");
+    }
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    server.join().unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    serde_json::from_str(stdout.lines().last().unwrap()).unwrap()
+}
+
+#[test]
+fn live_chat_reasoning_loop_is_cut() {
+    let line = "I should think about this again and again without end.\n";
+    let reasoning = line.repeat(20_000 / line.len() + 1);
+    let frames = [
+        json!({"choices": [{"index": 0, "delta": {"reasoning_content": reasoning}}]}),
+        json!({"choices": [{"index": 0, "delta": {"content": "answer"}, "finish_reason": "stop"}]}),
+    ];
+    let body: String = frames
+        .iter()
+        .map(|f| format!("data: {f}\n\n"))
+        .chain(["data: [DONE]\n\n".to_owned()])
+        .collect();
+    let reply = run_raw("chat_completions", true, "text/event-stream", body);
+    let text = reply["response"].as_str().unwrap();
+    assert!(text.contains("Repetition Detected"), "{text}");
+    assert!(!text.contains("answer"), "{text}");
+}
+
+#[test]
+fn runaway_responses_reply_is_discarded_at_stop_scale() {
+    for (len, discarded) in [(20_000, true), (4_000, false)] {
+        let body =
+            json!({"status": "completed", "output": [{"type": "message", "role": "assistant",
+            "content": [{"type": "output_text", "text": looped(len)}]}]})
+            .to_string();
+        let reply = run_raw("codex_responses", false, "application/json", body);
+        let text = reply["response"].as_str().unwrap();
+        assert_eq!(
+            text.contains("so the repeated output was discarded"),
+            discarded,
+            "{len}"
+        );
+    }
+}
