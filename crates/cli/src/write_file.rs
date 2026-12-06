@@ -175,6 +175,28 @@ pub fn validate_syntax(path: &Path, content: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Upstream's post-write `LintResult.to_dict()` for a file just written. The
+/// structured formats were already parsed by `validate_syntax`, so they report
+/// `ok`; the Python and shell linters are not run natively and report the
+/// upstream skip shapes.
+pub fn lint_result(path: &Path) -> serde_json::Value {
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| format!(".{}", value.to_ascii_lowercase()))
+        .unwrap_or_default();
+    let skipped = |message: String| serde_json::json!({"status": "skipped", "message": message});
+    match extension.as_str() {
+        ".json" | ".yaml" | ".yml" | ".toml" => serde_json::json!({"status": "ok", "output": ""}),
+        ".py" => skipped("No linter available for .py (missing dependency)".to_owned()),
+        ".js" => skipped("node not available".to_owned()),
+        ".ts" => skipped("npx not available".to_owned()),
+        ".go" => skipped("go not available".to_owned()),
+        ".rs" => skipped("rustfmt not available".to_owned()),
+        other => skipped(format!("No linter for {other} files")),
+    }
+}
+
 /// The approval settings that approve without asking: `HERMES_YOLO_MODE` or
 /// `approvals.mode: off`, the first checks of upstream's `_run_approval_gate`.
 pub async fn bypasses_prompt(profile: PathBuf) -> bool {

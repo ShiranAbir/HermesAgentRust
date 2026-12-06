@@ -889,7 +889,17 @@ Deliberate or open differences:
   Not ported: the sibling-subagent writer messages, the `_path_resolution_warning`
   workspace-divergence check, and the legacy `Warning: ... may be stale` text (it only
   fires when `file_state` is silent, which the single-task native state never is).
-- Open: lint and LSP fields.
+- Lint: the result carries `lint`, a map from each written header path (Add, and Update
+  that changed the file) to upstream's `LintResult.to_dict()`: `{"status": "ok",
+  "output": ""}` for `.json`, `.yaml`, `.yml`, `.toml` (already parsed fail-closed before
+  the write), else `{"status": "skipped", "message": ...}` with upstream's texts: `No linter
+  for {ext} files`, `No linter available for .py (missing dependency)`, and `{node|npx|go|
+  rustfmt} not available` for `.js`, `.ts`, `.go`, `.rs`. Delete and Move add no entry.
+- Delete of a file above the read limit (16 MiB native, 50 MiB upstream) is legal, as
+  upstream: validation accepts it and apply removes it without reading, reporting
+  `# Deleted: path`. Move of such a file is still refused.
+- Open: `lsp_diagnostics`; real Python/shell linter runs and the lint-delta text
+  (`New lint errors introduced by this edit ...`); the single-file `patch` `lint` field.
 - Deleting a file above the read limit is refused; upstream allows it without a diff.
 - A Move into a missing directory fails in the apply phase with native error text
   (upstream's `mv` text differs).
