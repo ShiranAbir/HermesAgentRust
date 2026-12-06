@@ -18,7 +18,7 @@ for every verified row.
 | Responses reasoning controls | `agent/transports/codex.py` (`_resolve_reasoning`, `_reasoning_fields`), `agent/reasoning_effort.py` (`clamp_effort`, `codex_supported_efforts`), `hermes_constants.py` (`parse_reasoning_effort`, `resolve_reasoning_config`), `agent/turn_empty_response.py` (thinking-only retry hint) and `agent/codex_responses_adapter.py` (`_ReplayItem` ordering) at `403e21026342e4fb5856fee10926213e10b9e678` | `provider::responses_reasoning_fields_follow_profile_effort`, `provider::{buffered,streamed}_responses_keeps_reasoning_only_turns`, `provider::responses_reasoning_only_turns_fail_after_nudges_are_exhausted`, `provider::{buffered,streamed}_responses_replays_reasoning_after_call_by_output_index`; `tests/compare_codex_responses.py` (`--reasoning-effort`, `--scenario order`, `--scenario thinking-only`) and `compare_codex_responses_stream.py --reasoning-effort` | Generic route only; no `reasoning_overrides`, profile-declared vocabularies, `reasoning.context`, xAI/profile-reasoning routes, or Codex backend |
 | Buffered generic Responses turns | `agent/transports/codex.py`, `agent/codex_responses_adapter.py` at `403e21026342e4fb5856fee10926213e10b9e678` | `provider::codex_responses_preserves_preamble_and_replays_function_output`; `tests/compare_codex_responses.py` compares input conversion, tool schemas, normalization, and replay against the pinned transport | Implemented in scratch; buffered generic route only |
 | Streamed generic Responses turns | `agent/transports/codex.py`, `agent/codex_runtime.py` at `403e21026342e4fb5856fee10926213e10b9e678` | `provider::streamed_codex_responses_*`; `tests/compare_codex_responses_stream.py` compares streamed input, terminal assembly, calls, and text with the pinned transport/assembler | Implemented in scratch; generic SSE slice |
-| Context compaction (trigger, window, summary request, replacement history) | `agent/context_compressor.py` (`_compute_threshold_tokens`, `_find_tail_cut_by_tokens`, `_scan_window_handoffs`, `_build_summary_prompt`, `_summary_placement`, `_sanitize_tool_pairs`), `agent/model_metadata.py` (`estimate_messages_tokens_rough`), `agent/context_compressor_typed_input.py`, `hermes_cli/config_defaults.py` (`compression.*`) at `403e21026342e4fb5856fee10926213e10b9e678` | `crates/runtime/tests/compaction.rs`, `crates/cli/tests/compaction.rs`; `tests/compare_compaction_native.py` compares the Anthropic and Responses summary bodies with `build_anthropic_kwargs` and `_CodexCompletionsAdapter._build_responses_kwargs` over every compacting scenario; `crates/cli/tests/compaction.rs` and `gateway_compaction.rs` loopback tests; `tests/compare_compaction.py` runs the pinned `ContextCompressor` (lean mode) and `hermes compaction plan` over 16 transcripts and compares threshold, tail budget, token estimate, should-compress, window bounds, kept messages with summary placement, and the exact summarizer request (incl. iterative update) | Implemented for the default lean strategy on Chat Completions, Anthropic Messages and Responses (CLI and gateway turns); `legacy` tail mode, pre-summary tool-result pruning, input sampling above 160K chars, post-summary snapshot/anchor/recovery sections, the failure classifier's HTTP-status and exception-type inputs, timeouts for hygiene passes, micro and native compaction, images, system-prompt and tool-schema overhead in the estimate, an auxiliary `compression` model/provider route, streamed Responses summaries, `prompt_cache_key`, and Responses reasoning controls on the summary call are open |
+| Context compaction (trigger, window, summary request, replacement history) | `agent/context_compressor.py` (`_compute_threshold_tokens`, `_find_tail_cut_by_tokens`, `_scan_window_handoffs`, `_build_summary_prompt`, `_summary_placement`, `_sanitize_tool_pairs`), `agent/model_metadata.py` (`estimate_messages_tokens_rough`), `agent/context_compressor_typed_input.py`, `hermes_cli/config_defaults.py` (`compression.*`) at `403e21026342e4fb5856fee10926213e10b9e678` | `crates/runtime/tests/compaction.rs`, `crates/cli/tests/compaction.rs`; `tests/compare_compaction_native.py` compares the Anthropic and Responses summary bodies with `build_anthropic_kwargs` and `_CodexCompletionsAdapter._build_responses_kwargs` over every compacting scenario; `crates/cli/tests/compaction.rs` and `gateway_compaction.rs` loopback tests; `tests/compare_compaction.py` runs the pinned `ContextCompressor` (lean mode) and `hermes compaction plan` over 16 transcripts and compares threshold, tail budget, token estimate, should-compress, window bounds, kept messages with summary placement, and the exact summarizer request (incl. iterative update) | Implemented for the default lean strategy on Chat Completions, Anthropic Messages and Responses (CLI and gateway turns); `legacy` tail mode, pre-summary pruning for tools the port lacks, duplicate-result back-references and archive pointers, input sampling above 160K chars, post-summary snapshot/anchor/recovery sections, the failure classifier's HTTP-status and exception-type inputs, timeouts for hygiene passes, micro and native compaction, images, system-prompt and tool-schema overhead in the estimate, an auxiliary `compression` model/provider route, streamed Responses summaries, `prompt_cache_key`, and Responses reasoning controls on the summary call are open |
 | Providers, routing, context, memory, delegation | `agent/`, `providers/`, `plugins/` | Request and event replay, retry limits, cancellation, context and budget boundaries | Planned |
 | Tools, approvals, execution backends | `tools/`, `approval/`, `terminal_backends/` | Catalog and result contracts, admission, capability scope, process cleanup | Planned |
 | Gateway, adapters, service APIs, ACP, scheduling | `gateway/`, `tui_gateway/`, `acp_adapter/`, `cron/` | Identity, auth, framing, replay, duplicate delivery, job claims, restart | Planned |
@@ -1804,14 +1804,39 @@ operator's chosen terminal outcome. Resolving a live claim can incorrectly fence
 active execution; neither command detects process liveness. Failed occurrences remain
 fenced and require an intentional new occurrence rather than an automatic retry.
 
-## Generic tool-result projection during compaction
+## Tool-result projection during compaction
 
-Compaction can project eligible old generic tool results with simple
-arguments before choosing the window. The summarizer reads original rows,
-and the retained window uses the projected rows. The source transcript is
-unchanged. Refused and failed results retain their outcome text. The pinned
-comparison exercises this projection with archival disabled. Specialized
-tool stubs, archive pointers, deduplication, and multimodal handling remain open.
+Compaction projects old tool results before choosing the window with the pinned
+upstream one-line summaries. The summarizer reads original rows, and the
+retained window uses the projected rows; the source transcript is unchanged.
+Specialized stubs exist for `terminal` (command, exit code, output line count,
+and the last output line on failure), `read_file`, `write_file`, `search_files`
+(`total_count`), `patch` (replace or V4A shape), `memory`, `todo_list` and
+`process_manage` (non-zero exits other than a kill are marked `FAILED`). Every
+tool gets the ` FAILED: <error>` suffix for an `error` or `success: false`
+payload, and a call an approval or write guard refused (`BLOCKED`, `blocked`,
+`pending_approval`) becomes the upstream "BLOCKED, not run" line with the
+no-consent warning. Other tools get the generic stub; one with several
+arguments, or a nested argument, keeps its full result because argument order
+and Python reprs are not preserved. The pinned comparison covers fourteen
+specialized, failed and refused cases. Results of tools the port does not have
+(browser, web, delegate, execute_code, skills, vision, clarify, cronjob),
+duplicate-result back-references, archive pointers and multimodal payloads
+remain open. `crates/runtime/src/compaction/summarize.rs` unit tests cover each
+summarizer.
+
+## System prompt rebuild at the compaction boundary
+
+After a compaction commits, the stored session system prompt is rebuilt, as
+`_rebuild_system_prompt_at_boundary` does: the persona is read again, the memory
+blocks are reloaded from disk (replacing the frozen load-time snapshot or a
+legacy pinned one), the new text replaces the `system_prompt` column, and the
+running model swaps it in, keeping any request-level system text layered after
+it. An unchanged prompt writes nothing and leaves the model alone. A gateway turn
+that supplies its own history compacts for that turn only and keeps its prompt.
+Tool-schema refresh, the `_retain_seeded_system_prompt` seeded-prompt path and
+the drift log line are not ported. Tests: `crates/runtime/tests/compaction.rs`
+(three prompt-rebuild cases) and `crates/cli/tests/compaction.rs`.
 
 ## Oversized compaction summary input
 
@@ -1848,9 +1873,11 @@ punctuation, filtered for the session-owner noise handles, and cut off together
 with every later category once the 7,000-character budget is exceeded. The
 whole section is redacted and an existing anchor heading is preserved. The
 pinned comparison checks the issue line. Unit tests cover every category, the
-caps and the budget cut-off. Skill-scaffold user turns are not rewritten to
-their typed form first, and the pinned comparison does not yet cover the other
-categories.
+caps and the budget cut-off. Skill-scaffold user turns (`/skill`, bundle and gateway
+auto-load) are read in their typed form first (`_typed_user_text`), as they are for
+the task snapshot, the focus hint and the fallback summary; the registry of
+exact auto-load payloads has no producer here, so only the footer-based boundary
+applies. The pinned comparison does not yet cover the other categories.
 
 ## Missing cron next-run proposals
 

@@ -374,16 +374,22 @@ impl MemoryStore {
             snapshot: [String::new(), String::new()],
             failures: 0,
         };
+        store.reload();
+        store
+    }
+
+    /// Read both stores from disk again and capture a new prompt snapshot. Used when a
+    /// compaction rebuilds the session system prompt.
+    pub fn reload(&mut self) {
         for target in [Target::Memory, Target::User] {
-            let entries = dedupe(parse_entries(&read_raw_checked(&store.path_for(target)).0));
+            let entries = dedupe(parse_entries(&read_raw_checked(&self.path_for(target)).0));
             let sanitized: Vec<String> = entries
                 .iter()
                 .map(|entry| Self::sanitize(entry, target))
                 .collect();
-            store.snapshot[target.index()] = store.render_block(target, &sanitized);
-            store.entries[target.index()] = entries;
+            self.snapshot[target.index()] = self.render_block(target, &sanitized);
+            self.entries[target.index()] = entries;
         }
-        store
     }
 
     fn sanitize(entry: &str, target: Target) -> String {

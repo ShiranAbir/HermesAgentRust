@@ -529,6 +529,18 @@ impl Session for ClientHistory {
         }
     }
 
+    /// The stored prompt is rebuilt only where the compaction itself is persisted.
+    async fn replace_system_prompt(
+        &mut self,
+        prompt: &str,
+    ) -> Result<Option<String>, AdapterError> {
+        if self.prefix.is_empty() && self.stored_rows == 0 {
+            self.inner.replace_system_prompt(prompt).await
+        } else {
+            Ok(None)
+        }
+    }
+
     async fn compaction_guard(
         &self,
     ) -> Result<Option<hermes_runtime::compaction::CompactionGuard>, AdapterError> {
@@ -707,6 +719,10 @@ impl ToolDispatcher for GatewayTools {
             .approvals
             .decide(session, &question, Some(&stream.prompt))
             .await
+    }
+
+    fn rebuild_system_prompt(&self) -> Option<String> {
+        self.inner.rebuild_system_prompt()
     }
 
     async fn invoke(&self, call: &ToolCall, history: &[Message]) -> Result<String, AdapterError> {

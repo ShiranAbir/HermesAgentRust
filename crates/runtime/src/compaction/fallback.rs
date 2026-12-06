@@ -177,7 +177,12 @@ pub fn build_static_fallback_summary(
             Message::Assistant { .. } | Message::AssistantToolCalls { .. } => "assistant",
             Message::Tool { .. } => "tool",
         };
-        let text = compact_turn(text_of(message), redact);
+        let text = match message {
+            Message::User { content } => {
+                compact_turn(&super::scaffold::typed_user_text(content), redact)
+            }
+            _ => compact_turn(text_of(message), redact),
+        };
         collect_path_mentions(&text, &mut files);
         let synthetic = role == "user" && (is_summary(message) || is_synthetic_user(&text));
         let tool_names: Vec<&str> = calls_of(message)
