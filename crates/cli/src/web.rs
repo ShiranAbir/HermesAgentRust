@@ -1,0 +1,500 @@
+//! The `web` toolset: `web_search` and `web_extract` over upstream's default Firecrawl
+//! backend (`FIRECRAWL_API_KEY` for the cloud API, `FIRECRAWL_API_URL` for a self-hosted
+//! instance). Mirrors `tools/web_tools.py`, `tools/web_tools_extract.py`,
+//! `tools/web_tools_truncate.py`, `plugins/web/firecrawl/provider.py` and
+//! `utils/url_safety.py` at the pinned upstream commit.
+
+mod safety;
+mod text;
+
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use crate::redact;
+
+const CLOUD_API_URL: &str = "https://api.firecrawl.dev";
+const SCRAPE_TIMEOUT: Duration = Duration::from_secs(60);
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(60);
+/// Upper bound on a vendor response body held in memory.
+const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_URLS: usize = 5;
+const MAX_ERROR_CHARS: usize = 2048;
+const NOT_CONFIGURED: &str = concat!(
+    "Web tools are not configured. Set FIRECRAWL_API_KEY for cloud Firecrawl or set ",
+    "FIRECRAWL_API_URL for a self-hosted Firecrawl instance. managed Firecrawl web tools is ",
+    "unavailable. Run `hermes model` to refresh your Nous Portal login and billing status."
+);
+const SCRAPE_TIMEOUT_MSG: &str =
+    "Scrape timed out after 60s — page may be too large or unresponsive. Try browser_exec instead.";
+const BLOCKED_PRIVATE: &str = "Blocked: URL targets a private or internal network address";
+const SECRET_URL: &str = "Blocked: URL contains what appears to be an API key or token. Secrets must not be sent in URLs.";
+
+pub const SEARCH_TOOL: &str = "web_search";
+pub const EXTRACT_TOOL: &str = "web_extract";
+
+pub fn search_definition() -> Value {
+    json!({
+        "name": SEARCH_TOOL,
+        "description": "Search the web: returns titles, URLs and snippets. Read pages with web_extract. The query is passed through to the configured backend, so operators such as site:domain, filetype:pdf, intitle:word, -term, and \"exact phrase\" may work when the backend supports them.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "The search query to look up on the web. You may include backend-supported operators such as site:example.com, filetype:pdf, intitle:word, -term, or \"exact phrase\"."
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum number of results to return.",
+                    "minimum": 1,
+                    "maximum": 100,
+                    "default": 5
+                }
+            },
+            "required": ["query"]
+        }
+    })
+}
+
+pub fn extract_definition() -> Value {
+    json!({
+        "name": EXTRACT_TOOL,
+        "description": "Extract content from web page URLs. Returns clean page content in markdown/text (no LLM summarization — fast). Also works with PDF URLs (arxiv papers, documents) — pass the PDF link directly. Pages within the char budget (default 15000) return whole; larger pages return a head+tail window with a footer telling you the full text's saved file path and the read_file call to page through the omitted middle. Inline images appear as [IMAGE: alt] placeholders; real image URLs are kept as links. If a URL fails, times out, or needs JS, login or clicks, use a browser tool instead.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "urls": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "List of URLs to extract content from",
+                    "maxItems": 5
+                },
+                "char_limit": {
+                    "type": "integer",
+                    "description": "Optional per-page character budget sent back (default 15000). Pages larger than this are head+tail truncated with the full text stored to disk. Raise it when you need more of a long page inline.",
+                    "minimum": 2000
+                }
+            },
+            "required": ["urls"]
+        }
+    })
+}
+
+/// Where Firecrawl requests go and how they authenticate.
+#[derive(Clone, Debug, Default)]
+pub struct Settings {
+    pub api_key: Option<String>,
+    pub api_url: Option<String>,
+    /// `HERMES_ALLOW_PRIVATE_URLS`: lifts private-address blocking (never the metadata floor).
+    pub allow_private: bool,
+}
+
+impl Settings {
+    pub fn from_env() -> Self {
+        let read = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+        };
+        Self {
+            api_key: read("FIRECRAWL_API_KEY"),
+            api_url: read("FIRECRAWL_API_URL"),
+            allow_private: matches!(
+                read("HERMES_ALLOW_PRIVATE_URLS")
+                    .map(|value| value.to_ascii_lowercase())
+                    .as_deref(),
+                Some("true" | "1" | "yes")
+            ),
+        }
+    }
+
+    fn configured(&self) -> bool {
+        self.api_key.is_some() || self.api_url.is_some()
+    }
+
+    fn base(&self) -> Result<String, String> {
+        if !self.configured() {
+            return Err(NOT_CONFIGURED.to_owned());
+        }
+        Ok(self
+            .api_url
+            .as_deref()
+            .unwrap_or(CLOUD_API_URL)
+            .trim_end_matches('/')
+            .to_owned())
+    }
+}
+
+/// Whether the environment names a Firecrawl backend (upstream's `check_fn` gate).
+pub fn available() -> bool {
+    Settings::from_env().configured()
+}
+
+/// The web tools. Settings come from the environment on every call unless fixed.
+#[derive(Default)]
+pub struct Web {
+    fixed: Option<Settings>,
+}
+
+impl Web {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[cfg(test)]
+    fn with_settings(settings: Settings) -> Self {
+        Self {
+            fixed: Some(settings),
+        }
+    }
+
+    fn settings(&self) -> Settings {
+        self.fixed.clone().unwrap_or_else(Settings::from_env)
+    }
+
+    pub async fn search(&self, arguments: &Value) -> String {
+        let settings = self.settings();
+        let query = arguments.get("query").and_then(Value::as_str);
+        let limit = search_limit(arguments.get("limit"));
+        let Some(query) = query.filter(|query| !query.trim().is_empty()) else {
+            return json!({"error": "web_search needs a non-empty 'query' string.", "success": false})
+                .to_string();
+        };
+        let base = match settings.base() {
+            Ok(base) => base,
+            Err(error) => return tool_error(&format!("Error searching web: {error}")),
+        };
+        let response = match post(
+            &settings,
+            &base,
+            "/v2/search",
+            &json!({"query": query, "limit": limit}),
+            SEARCH_TIMEOUT,
+        )
+        .await
+        {
+            Ok(response) => response,
+            Err(error) => {
+                return pretty(&json!({
+                    "success": false,
+                    "error": bounded(&format!("Firecrawl search failed: {error}")),
+                }));
+            }
+        };
+        let mut results = search_results(&response);
+        results.truncate(limit);
+        pretty(&json!({"success": true, "data": {"web": results}}))
+    }
+
+    pub async fn extract(&self, arguments: &Value) -> String {
+        let settings = self.settings();
+        let items: Vec<Value> = arguments
+            .get("urls")
+            .and_then(Value::as_array)
+            .map(|urls| urls.iter().take(MAX_URLS).cloned().collect())
+            .unwrap_or_default();
+        let char_limit = text::char_limit(arguments.get("char_limit"));
+
+        let mut fixed: Vec<Option<Entry>> = items.iter().map(|_| None).collect();
+        let mut fetch = Vec::new();
+        for (index, item) in items.iter().enumerate() {
+            let Some(raw) = extract_url(item) else {
+                fixed[index] = Some(Entry::failure(
+                    "",
+                    format!(
+                        "Invalid URL item at index {index}: expected a URL string or an object with a string 'url' or 'href' field"
+                    ),
+                ));
+                continue;
+            };
+            let url = safety::normalize_url(&raw);
+            if contains_secret(&raw) || contains_secret(&url) {
+                return json!({"success": false, "error": SECRET_URL}).to_string();
+            }
+            if !safety::is_safe_url(&url, settings.allow_private).await {
+                fixed[index] = Some(Entry::failure(&url, BLOCKED_PRIVATE.to_owned()));
+                continue;
+            }
+            fetch.push((index, url));
+        }
+        for (index, url) in fetch {
+            fixed[index] = Some(scrape(&settings, &url).await);
+        }
+        let mut entries: Vec<Entry> = fixed.into_iter().flatten().collect();
+        for entry in &mut entries {
+            entry.finish(char_limit);
+        }
+        if entries.is_empty() {
+            return tool_error("Content was inaccessible or not found");
+        }
+        let trimmed: Vec<Value> = entries.iter().map(Entry::json).collect();
+        text::strip_base64_images(&pretty(&json!({"results": trimmed})))
+    }
+}
+
+/// One extract result before trimming to `url`, `title`, `content`, `error`.
+struct Entry {
+    url: String,
+    title: String,
+    content: String,
+    raw: String,
+    error: Option<String>,
+}
+
+impl Entry {
+    fn failure(url: &str, error: String) -> Self {
+        Self {
+            url: url.to_owned(),
+            title: String::new(),
+            content: String::new(),
+            raw: String::new(),
+            error: Some(redacted(&bounded(&error))),
+        }
+    }
+
+    /// Apply the budget: binary payloads become errors, pages over `limit` are windowed.
+    fn finish(&mut self, limit: usize) {
+        if self.error.is_some() {
+            if !self.content.is_empty() {
+                let body = redacted(&text::strip_base64_images(&self.content));
+                self.content = text::truncate(&body, limit).0;
+            }
+            return;
+        }
+        if self.raw.is_empty() {
+            return;
+        }
+        if let Some(kind) = text::binary_kind(&self.raw) {
+            self.content.clear();
+            self.error = Some(format!(
+                "URL returned binary content ({kind}), not a page. Download it with the terminal (curl -L -o) and use read_file (SQLite/Office/PDF auto-extract) or terminal utilities on the file."
+            ));
+            return;
+        }
+        let clean = redacted(&text::strip_base64_images(&self.raw));
+        self.content = text::truncate(&clean, limit).0;
+    }
+
+    fn json(&self) -> Value {
+        json!({
+            "url": self.url,
+            "title": self.title,
+            "content": self.content,
+            "error": self.error,
+        })
+    }
+}
+
+fn extract_url(item: &Value) -> Option<String> {
+    let value = match item {
+        Value::Object(map) => map
+            .get("url")
+            .filter(|value| value.as_str().is_some_and(|text| !text.is_empty()))
+            .or_else(|| map.get("href")),
+        other => Some(other),
+    }?;
+    let trimmed = value.as_str()?.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// A provider token in the URL or its percent-decoded form.
+fn contains_secret(url: &str) -> bool {
+    let decoded = safety::percent_decode(url);
+    [url, decoded.as_str()]
+        .iter()
+        .any(|candidate| matches!(redact::file_line(candidate), std::borrow::Cow::Owned(_)))
+}
+
+fn search_limit(value: Option<&Value>) -> usize {
+    let parsed = match value {
+        Some(Value::Number(number)) => number
+            .as_i64()
+            .or_else(|| number.as_f64().map(|float| float as i64)),
+        Some(Value::String(text)) => text.trim().parse::<i64>().ok(),
+        _ => None,
+    };
+    parsed.map_or(5, |limit| limit.clamp(1, 100) as usize)
+}
+
+fn pretty(value: &Value) -> String {
+    serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_owned())
+}
+
+fn tool_error(message: &str) -> String {
+    json!({"error": bounded(message)}).to_string()
+}
+
+/// Keep an error destined for model context short, as upstream's `tool_error` does.
+fn bounded(message: &str) -> String {
+    if message.chars().count() <= MAX_ERROR_CHARS {
+        return message.to_owned();
+    }
+    let head: String = message.chars().take(MAX_ERROR_CHARS).collect();
+    format!("{head}… [truncated]")
+}
+
+/// Mask provider tokens line by line, preserving line endings.
+fn redacted(content: &str) -> String {
+    content
+        .split_inclusive('\n')
+        .map(|line| redact::file_line(line).into_owned())
+        .collect()
+}
+
+async fn post(
+    settings: &Settings,
+    base: &str,
+    path: &str,
+    body: &Value,
+    timeout: Duration,
+) -> Result<Value, String> {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .build()
+        .map_err(|error| error.to_string())?;
+    let mut request = client.post(format!("{base}{path}")).json(body);
+    if let Some(key) = &settings.api_key {
+        request = request.bearer_auth(key);
+    }
+    let mut response = request.send().await.map_err(request_error)?;
+    let status = response.status();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(request_error)? {
+        if bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
+            return Err(format!("response exceeded {MAX_RESPONSE_BYTES} bytes"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    if !status.is_success() {
+        let detail: String = text.trim().chars().take(300).collect();
+        return Err(format!("HTTP {}: {}", status.as_u16(), detail));
+    }
+    serde_json::from_str(&text).map_err(|_| "response was not valid JSON".to_owned())
+}
+
+fn request_error(error: reqwest::Error) -> String {
+    if error.is_timeout() {
+        "request timed out".to_owned()
+    } else {
+        // Without the URL, which can carry a self-hosted instance's credentials.
+        error.without_url().to_string()
+    }
+}
+
+/// Search hits across the response shapes Firecrawl returns.
+fn search_results(response: &Value) -> Vec<Value> {
+    let objects = |value: Option<&Value>| -> Vec<Value> {
+        value
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter(|item| item.is_object())
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let data = response.get("data");
+    if let Some(Value::Array(_)) = data {
+        return objects(data);
+    }
+    let candidates = [
+        data.and_then(|data| data.get("web")),
+        data.and_then(|data| data.get("results")),
+        response.get("web"),
+        response.get("results"),
+    ];
+    candidates
+        .into_iter()
+        .map(objects)
+        .find(|list| !list.is_empty())
+        .unwrap_or_default()
+}
+
+async fn scrape(settings: &Settings, requested: &str) -> Entry {
+    let base = match settings.base() {
+        Ok(base) => base,
+        Err(error) => return raw_failure(requested, error),
+    };
+    let body = json!({"url": requested, "formats": ["markdown"], "timeout": 60_000});
+    let response = match tokio::time::timeout(
+        SCRAPE_TIMEOUT,
+        post(settings, &base, "/v2/scrape", &body, SCRAPE_TIMEOUT),
+    )
+    .await
+    {
+        Err(_) => return raw_failure(requested, SCRAPE_TIMEOUT_MSG.to_owned()),
+        Ok(Err(error)) if error == "request timed out" => {
+            return raw_failure(requested, SCRAPE_TIMEOUT_MSG.to_owned());
+        }
+        Ok(Err(error)) => return raw_failure(requested, error),
+        Ok(Ok(response)) => response,
+    };
+    let payload = match response.get("data") {
+        Some(data) if data.is_object() => data,
+        _ => &response,
+    };
+    if let Some(false) = response.get("success").and_then(Value::as_bool)
+        && payload.get("markdown").is_none()
+    {
+        let error = response
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("scrape failed");
+        return raw_failure(requested, error.to_owned());
+    }
+    let metadata = payload
+        .get("metadata")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let title = metadata
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let final_url = metadata
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|url| !url.is_empty())
+        .unwrap_or(requested)
+        .to_owned();
+    if !safety::is_safe_url(&final_url, settings.allow_private).await {
+        let mut entry = Entry::failure(&final_url, BLOCKED_PRIVATE.to_owned());
+        entry.title = title;
+        return entry;
+    }
+    let content = payload
+        .get("markdown")
+        .and_then(Value::as_str)
+        .or_else(|| payload.get("html").and_then(Value::as_str))
+        .unwrap_or_default()
+        .to_owned();
+    let status = metadata
+        .get("statusCode")
+        .or_else(|| metadata.get("status_code"))
+        .and_then(Value::as_i64);
+    let error = status.filter(|code| *code >= 400).map(|code| {
+        match metadata.get("error").and_then(Value::as_str).map(str::trim) {
+            Some(reason) if !reason.is_empty() => format!("HTTP {code} from origin: {reason}"),
+            _ => format!("HTTP {code} from origin"),
+        }
+    });
+    Entry {
+        url: final_url,
+        title,
+        raw: content.clone(),
+        content,
+        error,
+    }
+}
+
+fn raw_failure(url: &str, error: String) -> Entry {
+    Entry::failure(url, error)
+}
+
+#[cfg(test)]
+mod tests;

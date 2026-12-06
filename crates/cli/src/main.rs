@@ -22,6 +22,7 @@ mod terminal;
 mod threat_scan;
 mod todo;
 mod tools;
+mod web;
 mod workspace;
 mod write_file;
 

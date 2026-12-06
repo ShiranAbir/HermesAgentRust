@@ -93,6 +93,12 @@ Track the port against Nous Research Hermes Agent at
   - [x] Enforce selected toolset scope before approval and replay blocked
     calls as ordinary tool results.
   - [ ] Port path and backend execution scope and remaining toolsets.
+    - [x] Port the `web` toolset (`web_search`, `web_extract`) on upstream's default
+      Firecrawl backend (`FIRECRAWL_API_KEY` / `FIRECRAWL_API_URL`): schemas, SSRF and
+      secret-URL gates, char budget with head+tail truncation, base64 image placeholders,
+      binary-page detection, redaction, `--toolset web` and gateway `platform_toolsets`.
+      Other backends (Tavily, Exa, Parallel, Perplexity, Keenable, SearXNG, Brave, DDGS,
+      Nous gateway), the website blocklist, result caches and the keyless rescue ring remain open.
     - [x] Port the foreground `terminal` tool on the local backend: schema, workspace
       cwd scope, timeout with process-group kill, truncation and redaction, dangerous
       command detection (subset), approval flow, and unknown-effect recovery.

@@ -631,6 +631,14 @@ fn gateway_tools(profile_root: &Path, source: &str) -> Result<Tools> {
     if enabled("memory") {
         toolsets.push(Toolset::Memory);
     }
+    // An explicit `web` entry always offers the tools; the default set offers them only when
+    // a Firecrawl backend is configured, as upstream's `check_fn` does.
+    let explicit_web = selected
+        .as_ref()
+        .is_some_and(|names| names.iter().any(|name| name == "web"));
+    if explicit_web || (enabled("web") && crate::web::available()) {
+        toolsets.push(Toolset::Web);
+    }
     // File tools resolve against the gateway's working directory, as upstream's do. A
     // directory that overlaps the profile state cannot be a workspace, so only the
     // other toolsets stay available.

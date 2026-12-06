@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 
 use crate::memory_tool::{self, MemoryStore, Target};
 use crate::terminal::{self, Terminal, background::Registry, process};
+use crate::web::{self, Web};
 use crate::write_file::ApprovalContext;
 use crate::{patch, profiles, read_file, search_files, todo, workspace::Workspace, write_file};
 use hermes_config::memory::MemoryConfig;
@@ -21,6 +22,7 @@ pub enum Toolset {
     File,
     Terminal,
     Memory,
+    Web,
 }
 
 enum Tool {
@@ -39,6 +41,8 @@ enum Tool {
     },
     Terminal(Terminal),
     Process(Arc<Registry>),
+    WebSearch(Arc<Web>),
+    WebExtract(Arc<Web>),
 }
 
 impl Tool {
@@ -53,6 +57,8 @@ impl Tool {
             Self::Patch { .. } => "patch",
             Self::Terminal(_) => "terminal",
             Self::Process(_) => process::TOOL,
+            Self::WebSearch(_) => web::SEARCH_TOOL,
+            Self::WebExtract(_) => web::EXTRACT_TOOL,
         }
     }
 
@@ -60,6 +66,8 @@ impl Tool {
         let function = match self {
             Self::Terminal(_) => terminal::definition(),
             Self::Process(_) => process::definition(),
+            Self::WebSearch(_) => web::search_definition(),
+            Self::WebExtract(_) => web::extract_definition(),
             Self::FixtureEcho => json!({
                 "name": self.name(),
                 "description": "Return the supplied text unchanged.",
@@ -169,6 +177,11 @@ impl Tools {
             && let Some(store) = &memory
         {
             tools.push(Tool::Memory(Arc::clone(store)));
+        }
+        if toolsets.contains(&Toolset::Web) {
+            let web = Arc::new(Web::new());
+            tools.push(Tool::WebSearch(Arc::clone(&web)));
+            tools.push(Tool::WebExtract(web));
         }
         if let Some(workspace) = workspace {
             let workspace = Arc::new(workspace);
@@ -418,6 +431,8 @@ impl ToolDispatcher for Tools {
             // Poll, log, wait and kill act on in-memory state that does not outlive the
             // session, so a replay after recovery only reports the process as not found.
             Tool::Process(_) => Ok(()),
+            // Read-only external requests: no approval, and a replay only repeats a read.
+            Tool::WebSearch(_) | Tool::WebExtract(_) => Ok(()),
             Tool::TodoList => Ok(()),
         };
         if let Err(error) = path_result {
@@ -462,6 +477,8 @@ impl ToolDispatcher for Tools {
             }
             Some(Tool::Terminal(terminal)) => Ok(terminal.invoke(call).await),
             Some(Tool::Process(registry)) => Ok(process::invoke(registry, &call.arguments).await),
+            Some(Tool::WebSearch(web)) => Ok(web.search(&call.arguments).await),
+            Some(Tool::WebExtract(web)) => Ok(web.extract(&call.arguments).await),
             None => Err(io::Error::other("cannot dispatch an unavailable tool").into()),
         }
     }
