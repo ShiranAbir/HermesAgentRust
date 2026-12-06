@@ -70,11 +70,8 @@ pub async fn save(session: &dyn Session, root: &Path, args: &str) -> Result<Save
     let bytes = content.into_bytes();
     let write_path = path.clone();
     tokio::task::spawn_blocking(move || {
-        if create_parent {
-            if let Some(parent) = write_path.parent() {
-                fs::create_dir_all(parent)
-                    .with_context(|| format!("create {}", parent.display()))?;
-            }
+        if create_parent && let Some(parent) = write_path.parent() {
+            fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
         }
         write_new(&write_path, &bytes)
     })
