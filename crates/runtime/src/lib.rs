@@ -38,6 +38,14 @@ pub trait Model: Send {
         Err("this model cannot summarize for context compaction".into())
     }
 
+    /// `summarize` plus the provider-reported counters of the summary call, when known.
+    async fn summarize_counted(
+        &mut self,
+        messages: &[serde_json::Value],
+    ) -> Result<(String, Option<TokenUsage>), AdapterError> {
+        Ok((self.summarize(messages).await?, None))
+    }
+
     /// The route used to price this model's calls. Models without one record counters only.
     fn billing_route(&self) -> Option<pricing::BillingRoute> {
         None
@@ -172,6 +180,15 @@ pub trait Session: Send + Sync {
     /// Add one model call's token counters and estimated cost to the session totals.
     /// Accounting is best effort: a failure never fails the turn.
     async fn record_usage(&mut self, _usage: &pricing::UsageRecord) -> Result<(), AdapterError> {
+        Ok(())
+    }
+    /// Record an auxiliary call (a compaction summary) under `task` in the per-route usage
+    /// breakdown only; the session's own counters and route stay untouched.
+    async fn record_auxiliary_usage(
+        &mut self,
+        _task: &str,
+        _usage: &pricing::UsageRecord,
+    ) -> Result<(), AdapterError> {
         Ok(())
     }
     async fn started_tool(&self) -> Result<Option<String>, AdapterError>;
@@ -428,8 +445,14 @@ pub async fn run_turn_steered(
                     biased;
                     () = cancel.cancelled() => return Err(TurnError::Cancelled),
                     () = &mut deadline => return Err(TurnError::Deadline),
-                    summary = model.summarize(&request) => summary,
+                    summary = model.summarize_counted(&request) => summary,
                 };
+                if let Ok((_, Some(usage))) = &result {
+                    // Upstream records auxiliary summary spend under the `compression` task.
+                    let record = pricing::usage_record(model.billing_route().as_ref(), *usage);
+                    let _ = session.record_auxiliary_usage("compression", &record).await;
+                }
+                let result = result.map(|(summary, _)| summary);
                 let failure = match result {
                     Ok(summary) if !summary.trim().is_empty() => {
                         guard.record_summary_success();

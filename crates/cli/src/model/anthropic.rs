@@ -145,7 +145,10 @@ impl Messages {
 
     /// One non-streaming, tool-less summary call: upstream's `build_anthropic_kwargs` for
     /// `[system, ...]` with `max_tokens=None` (the model's output limit) and no tools.
-    pub async fn summarize(&self, wire: &[Value]) -> Result<String, AdapterError> {
+    pub async fn summarize(
+        &self,
+        wire: &[Value],
+    ) -> Result<(String, Option<hermes_contracts::TokenUsage>), AdapterError> {
         let body = self.summary_body(wire)?;
         let mut request = self
             .client
@@ -164,6 +167,7 @@ impl Messages {
         let bytes = read_response(response).await?;
         let reply: SummaryReply = serde_json::from_slice(&bytes)
             .map_err(|_| io::Error::other("invalid model response"))?;
+        let usage = super::normalize_usage(reply.usage.as_ref(), super::UsageMode::Anthropic);
         if reply.stop_reason.as_deref() == Some("max_tokens") {
             return Err(io::Error::other("summary was truncated").into());
         }
@@ -179,7 +183,7 @@ impl Messages {
         if text.trim().is_empty() {
             return Err(io::Error::other("summary response was empty").into());
         }
-        Ok(text)
+        Ok((text, usage))
     }
 
     pub async fn complete(
@@ -362,6 +366,8 @@ struct Reply {
 struct SummaryReply {
     #[serde(default)]
     stop_reason: Option<String>,
+    #[serde(default)]
+    usage: Option<Value>,
     content: Vec<Block>,
 }
 

@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use hermes_contracts::{Message, ModelReply, SessionId, TokenUsage, ToolCall};
-use hermes_runtime::pricing::BillingRoute;
+use hermes_runtime::Session;
+use hermes_runtime::pricing::{BillingRoute, UsageRecord};
 use hermes_runtime::{
     AdapterError, ApprovalDecision, Model, TextOutput, ToolDispatcher, ToolEffect, ToolPreparation,
     TurnInput, TurnLimits, run_turn,
@@ -269,4 +270,138 @@ async fn adds_to_columns_imported_sessions_already_carry() {
     assert_eq!(totals.api_call_count, 1);
     // The first accounted call replaces the imported session's requested route, like upstream.
     assert_eq!(totals.model.as_deref(), Some("claude-sonnet-4-5"));
+}
+
+fn record(model: &str, provider: &str, usage: TokenUsage) -> UsageRecord {
+    UsageRecord {
+        usage,
+        model: Some(model.into()),
+        billing_provider: Some(provider.into()),
+        billing_base_url: Some(format!("https://{provider}.example/v1")),
+        estimated_cost_usd: Some(0.5),
+        cost_status: Some("estimated".into()),
+        ..UsageRecord::default()
+    }
+}
+
+#[tokio::test]
+async fn mid_session_model_switch_is_split_in_the_per_model_breakdown() {
+    let directory = tempfile::tempdir().unwrap();
+    let id = SessionId::new_interactive();
+    let mut session = SqliteSession::open(directory.path().to_path_buf(), id, false)
+        .await
+        .unwrap();
+    session
+        .record_usage(&record("model-a", "alpha", usage(10, 1, 0, 0, 0)))
+        .await
+        .unwrap();
+    session
+        .record_usage(&record("model-b", "beta", usage(20, 2, 3, 0, 0)))
+        .await
+        .unwrap();
+    session
+        .record_usage(&record("model-a", "alpha", usage(5, 1, 0, 0, 2)))
+        .await
+        .unwrap();
+    // A record without a route lands on the session's recorded route.
+    session
+        .record_usage(&UsageRecord {
+            usage: usage(1, 1, 0, 0, 0),
+            ..UsageRecord::default()
+        })
+        .await
+        .unwrap();
+
+    let totals = session.usage_totals().await.unwrap();
+    assert_eq!(totals.input_tokens, 36);
+    assert_eq!(totals.api_call_count, 4);
+    assert_eq!(totals.model.as_deref(), Some("model-a"));
+    let rows = session.model_usage().await.unwrap();
+    assert_eq!(rows.len(), 2);
+    let a = &rows[0];
+    assert_eq!((a.model.as_str(), a.task.as_str()), ("model-a", ""));
+    assert_eq!(a.billing_provider, "alpha");
+    assert_eq!(a.api_call_count, 3);
+    assert_eq!(a.input_tokens, 16);
+    assert_eq!(a.output_tokens, 3);
+    assert_eq!(a.reasoning_tokens, 2);
+    close(a.estimated_cost_usd, 1.0);
+    let b = &rows[1];
+    assert_eq!(b.model, "model-b");
+    assert_eq!(b.api_call_count, 1);
+    assert_eq!(b.input_tokens, 20);
+    assert_eq!(b.cache_read_tokens, 3);
+    // The breakdown sums to the session counters.
+    assert_eq!(a.input_tokens + b.input_tokens, totals.input_tokens);
+}
+
+#[tokio::test]
+async fn auxiliary_usage_never_touches_session_counters_or_inherits_the_route() {
+    let directory = tempfile::tempdir().unwrap();
+    let id = SessionId::new_interactive();
+    let mut session = SqliteSession::open(directory.path().to_path_buf(), id, false)
+        .await
+        .unwrap();
+    session
+        .record_usage(&record("main", "alpha", usage(10, 1, 0, 0, 0)))
+        .await
+        .unwrap();
+    session
+        .record_auxiliary_usage(
+            "compression",
+            &UsageRecord {
+                usage: usage(300, 40, 0, 0, 0),
+                ..UsageRecord::default()
+            },
+        )
+        .await
+        .unwrap();
+    session
+        .record_auxiliary_usage(
+            "compression",
+            &record("summarizer", "beta", usage(1, 1, 0, 0, 0)),
+        )
+        .await
+        .unwrap();
+    let totals = session.usage_totals().await.unwrap();
+    assert_eq!(totals.input_tokens, 10);
+    assert_eq!(totals.api_call_count, 1);
+    let rows = session.model_usage().await.unwrap();
+    let aux: Vec<_> = rows
+        .iter()
+        .filter(|row| row.task == "compression")
+        .collect();
+    assert_eq!(aux.len(), 2);
+    let unrouted = aux.iter().find(|row| row.model == "unknown").unwrap();
+    assert_eq!(unrouted.billing_provider, "");
+    assert_eq!(unrouted.input_tokens, 300);
+    assert_eq!(rows.iter().filter(|row| row.task.is_empty()).count(), 1);
+}
+
+#[tokio::test]
+async fn absolute_update_sets_totals_and_skips_the_breakdown() {
+    let directory = tempfile::tempdir().unwrap();
+    let id = SessionId::new_interactive();
+    let mut session = SqliteSession::open(directory.path().to_path_buf(), id, false)
+        .await
+        .unwrap();
+    session
+        .record_usage(&record("main", "alpha", usage(10, 1, 0, 0, 0)))
+        .await
+        .unwrap();
+    session
+        .set_usage_absolute(&record("main", "alpha", usage(100, 50, 7, 0, 3)), 6)
+        .await
+        .unwrap();
+    let totals = session.usage_totals().await.unwrap();
+    assert_eq!(totals.input_tokens, 100);
+    assert_eq!(totals.output_tokens, 50);
+    assert_eq!(totals.cache_read_tokens, 7);
+    assert_eq!(totals.reasoning_tokens, 3);
+    assert_eq!(totals.api_call_count, 6);
+    close(totals.estimated_cost_usd, 0.5);
+    let rows = session.model_usage().await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].input_tokens, 10);
+    assert_eq!(rows[0].api_call_count, 1);
 }
