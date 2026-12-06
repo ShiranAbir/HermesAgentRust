@@ -529,6 +529,9 @@ gateway-only notice match `process_command`. Ported, with upstream strings from
   target can still create its per-ID lock file through the existing session
   opener. The root registry kills its tracked child process groups when the
   REPL exits, matching the current registry's drop behavior.
+- `/context` and `/ctx` estimate prompt, tool-schema, and conversation tokens
+  from the active session. The display uses a bounded gauge and rough counts.
+  Expanded skill and toolset tables and provider usage anchors remain open.
 - `/quit` and `/exit`: `--delete` / `-d` removes the session's rows (messages,
   compactions, guard, started tool, metadata, per-route usage); any other
   argument prints the upstream notice and keeps the session open.
@@ -546,7 +549,7 @@ Every other registry command prints a notice and is not sent to the
 model, notably `/retry` and `/undo` (they need upstream's soft-delete rewind
 of stored rows, which the Rust store does not have), `/model <name>` switching and the
 picker, `/approvals <mode>` persistence, `/yolo`, `/memory` (no pending-write
-review gate), `/status`, `/context`, `/save`, `/rewind`, `/branch`, `/resume`,
+review gate), `/status`, expanded `/context all`, `/save`, `/rewind`, `/branch`,
 and the rest. `/compress here [N]`, a focus topic and `--preview`
 are rejected. `/usage` omits the rate-limit and account blocks, the Compressions
 and Prompt cache rows and the live prompt-token figure; the compress token

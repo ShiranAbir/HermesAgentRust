@@ -805,10 +805,9 @@ impl Repl {
             for (glyph, _, tokens) in categories {
                 let cells = ((tokens as f64 / limit as f64 * 100.0).round() as usize)
                     .max(usize::from(tokens > 0));
-                grid.extend(std::iter::repeat_n(glyph, cells));
+                grid.extend(std::iter::repeat_n(glyph, cells.min(100 - grid.len())));
             }
         }
-        grid.truncate(100);
         grid.resize(100, "·");
         say(self.json, "  Context window estimate");
         for row in grid.chunks(20) {
@@ -837,7 +836,7 @@ impl Repl {
                     "  Estimated context: {} / {} (~{}%)",
                     crate::slash::thousands(i64::try_from(used).unwrap_or(i64::MAX)),
                     crate::slash::thousands(i64::try_from(limit).unwrap_or(i64::MAX)),
-                    used * 100 / limit
+                    u128::from(used) * 100 / u128::from(limit)
                 ),
             );
         } else {
