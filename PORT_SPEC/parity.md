@@ -1719,15 +1719,18 @@ become a `[BLOCKED: ...]` placeholder in the prompt snapshot only.
 Prompt placement matches upstream's tiers: SOUL.md, then the memory guidance
 (only when the tool is offered), then request system text, then the MEMORY.md
 and USER.md blocks. The blocks are read once when the tool set is built, so a
-write mid-turn changes the files but not the prompt; the next session sees it.
+write mid-turn changes the files but not the prompt. The blocks are pinned per
+session in `session_metadata.memory_snapshot` (written once, first writer wins):
+a new session reads the files fresh, and a resumed session, CLI or gateway,
+reuses the stored text, so a write in one session reaches only later sessions.
 Chat Completions, Anthropic Messages and Responses all send the same text, and
 the blocks are sent whenever a store is enabled, as upstream does without the tool.
 
 Open gaps: write-approval gating and staged writes, the background-review delete
 gate, NFKC folding in the threat scan (no normalization crate), external memory
-providers, `/memory` commands and nudges, hosted-feature denial, the per-session
-persisted system prompt (the snapshot is per process, not per stored session),
-upstream's creation of the `memories/` directory at load (Rust creates it on first
+providers, `/memory` commands and nudges, hosted-feature denial, persisting the
+whole system prompt per session (Rust pins only the memory blocks; persona and
+guidance are rebuilt each turn, and cron runs do not pin), upstream's creation of the `memories/` directory at load (Rust creates it on first
 write), error-text length bounding, and following symlinked store files (Rust
 refuses them). Unit tests cover each action and error path; CLI tests cover the
 prompt order for all three adapters, disabled stores, and the frozen snapshot.

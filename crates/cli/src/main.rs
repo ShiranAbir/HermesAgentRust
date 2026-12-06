@@ -393,12 +393,22 @@ async fn main() -> Result<()> {
                 .map(|path| Workspace::open(&path, profiles.state_root()))
                 .transpose()
                 .context("open tool workspace")?;
-            let tools = Tools::new(
+            let mut tools = Tools::new(
                 fixture.is_some() || fixture_tools,
                 &toolsets,
                 workspace,
                 &root,
             );
+            let is_resume = resume.is_some();
+            let id = resume.unwrap_or_else(SessionId::new_interactive);
+            // A session keeps the memory snapshot it started with; a new one reads fresh files.
+            if let Some(fresh) = tools.fresh_memory_snapshot() {
+                let pinned = hermes_sqlite::pin_memory_snapshot(root.clone(), id.clone(), fresh)
+                    .await
+                    .map_err(anyhow::Error::from_boxed)
+                    .context("pin session memory snapshot")?;
+                tools.pin_memory_snapshot(pinned);
+            }
             let profile_config = ModelConfig::parse(&profiles::read_config(&root)?)
                 .context("read selected profile model settings")?;
             let max_model_calls = max_turns
@@ -466,8 +476,6 @@ async fn main() -> Result<()> {
                 }
             };
             let input = query.map_or(TurnInput::Retry, TurnInput::New);
-            let is_resume = resume.is_some();
-            let id = resume.unwrap_or_else(SessionId::new_interactive);
             let mut session = SqliteSession::open(root, id, is_resume)
                 .await
                 .map_err(anyhow::Error::from_boxed)

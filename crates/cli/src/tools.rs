@@ -129,6 +129,8 @@ impl Tool {
 pub struct Tools {
     tools: Vec<Tool>,
     memory: Option<Arc<Mutex<MemoryStore>>>,
+    /// The session's pinned memory blocks, overriding the freshly loaded ones.
+    frozen_memory: Option<String>,
     context: ApprovalContext,
 }
 
@@ -175,6 +177,7 @@ impl Tools {
         Self {
             tools,
             memory,
+            frozen_memory: None,
             context: ApprovalContext::SingleQuery,
         }
     }
@@ -191,6 +194,11 @@ impl Tools {
     pub fn in_cron(mut self) -> Self {
         self.context = ApprovalContext::Cron;
         self
+    }
+
+    /// Native tools whose writes need no prompt (upstream's memory write gate is off).
+    pub fn is_ungated_write(&self, call: &ToolCall) -> bool {
+        matches!(self.selected(&call.name), Some(Tool::Memory(_)))
     }
 
     /// The profile whose approval settings govern a workspace write.
@@ -255,9 +263,23 @@ impl Tools {
         }
     }
 
+    /// The blocks to pin to a new session, or `None` when no memory store is enabled.
+    pub fn fresh_memory_snapshot(&self) -> Option<String> {
+        self.memory.as_ref()?;
+        Some(self.memory_blocks().unwrap_or_default())
+    }
+
+    /// Replace the loaded blocks with the session's pinned snapshot.
+    pub fn pin_memory_snapshot(&mut self, snapshot: String) {
+        self.frozen_memory = Some(snapshot);
+    }
+
     /// The frozen MEMORY.md and USER.md blocks captured when this tool set was built.
     /// Later writes never change them.
     pub fn memory_blocks(&self) -> Option<String> {
+        if let Some(frozen) = &self.frozen_memory {
+            return (!frozen.is_empty()).then(|| frozen.clone());
+        }
         let store = lock(self.memory.as_ref()?);
         let blocks: Vec<String> = [Target::Memory, Target::User]
             .into_iter()

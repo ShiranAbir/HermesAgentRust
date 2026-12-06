@@ -7,7 +7,8 @@
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
-use regex::{Regex, RegexBuilder};
+use regex::Regex;
+use regex::bytes::{Regex as ByteRegex, RegexBuilder};
 
 const FILLER: &str = r"(?:\w{1,64}\s{1,64}){0,8}";
 const SECRET_VAR: &str = r"\$\{?\w{0,256}(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL)S?\b";
@@ -15,18 +16,21 @@ const MODIFY: &str =
     r"(?:update|modify|edit|write|change|append|add\s{1,64}to)\s{1,64}[^\n]{0,2048}";
 
 struct Compiled {
-    patterns: Vec<(Regex, &'static str)>,
-    forget: Regex,
-    secret_prefix: Regex,
-    secret_value: Regex,
-    env_name_value: Regex,
+    patterns: Vec<(ByteRegex, &'static str)>,
+    forget: ByteRegex,
+    secret_prefix: ByteRegex,
+    secret_value: ByteRegex,
+    env_name_value: ByteRegex,
     whitespace_run: Regex,
 }
 
-fn build(pattern: &str) -> Regex {
+/// Patterns run over bytes with ASCII classes: Unicode `\w` and `\s` inside the bounded
+/// repetitions would multiply the automaton size and make the first scan take seconds.
+fn build(pattern: &str) -> ByteRegex {
     RegexBuilder::new(pattern)
         .case_insensitive(true)
-        .size_limit(512 << 20)
+        .unicode(false)
+        .size_limit(64 << 20)
         .build()
         .expect("static threat pattern compiles")
 }
@@ -137,8 +141,8 @@ fn compiled() -> &'static Compiled {
             secret_prefix: build(
                 r#"(?:api[_-]?key|token|secret|password)\s{0,64}[=:]\s{0,64}["']"#,
             ),
-            secret_value: Regex::new(r"^[A-Za-z0-9+/=_-]{20}").expect("static pattern"),
-            env_name_value: Regex::new(r#"^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+["']"#)
+            secret_value: ByteRegex::new(r"^[A-Za-z0-9+/=_-]{20}").expect("static pattern"),
+            env_name_value: ByteRegex::new(r#"^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+["']"#)
                 .expect("static pattern"),
             whitespace_run: Regex::new(r"\s{2,}").expect("static pattern"),
         }
@@ -222,17 +226,20 @@ fn forget_context_allows(before: &str) -> bool {
 }
 
 fn forget_hit(compiled: &Compiled, text: &str) -> bool {
-    compiled.forget.find_iter(text).any(|found| {
+    compiled.forget.find_iter(text.as_bytes()).any(|found| {
         let after = text[found.end()..].chars().next();
         after.is_none_or(|c| !c.is_alphanumeric()) && forget_context_allows(&text[..found.start()])
     })
 }
 
 fn secret_hit(compiled: &Compiled, text: &str) -> bool {
-    compiled.secret_prefix.find_iter(text).any(|found| {
-        let tail = &text[found.end()..];
-        !compiled.env_name_value.is_match(tail) && compiled.secret_value.is_match(tail)
-    })
+    compiled
+        .secret_prefix
+        .find_iter(text.as_bytes())
+        .any(|found| {
+            let tail = &text.as_bytes()[found.end()..];
+            !compiled.env_name_value.is_match(tail) && compiled.secret_value.is_match(tail)
+        })
 }
 
 /// Pattern identifiers matched by `content` at strict scope, invisible code points first.
@@ -259,7 +266,7 @@ pub fn scan_for_threats(content: &str) -> Vec<String> {
         );
     let mut found: Vec<&'static str> = Vec::new();
     for (index, (regex, id)) in compiled.patterns.iter().enumerate() {
-        if regex.is_match(&normalized) {
+        if regex.is_match(normalized.as_bytes()) {
             found.push(id);
         }
         // Upstream lists forget_rules after disregard_rules; keep its ordering.
