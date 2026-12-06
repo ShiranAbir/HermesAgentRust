@@ -128,6 +128,16 @@ impl Workspace {
         &self.path
     }
 
+    /// Forget read/write baselines that are specific to the current conversation.
+    pub(crate) fn reset_session_state(&self) -> io::Result<()> {
+        let mut reads = self
+            .reads
+            .lock()
+            .map_err(|_| io::Error::other("workspace read state is unavailable"))?;
+        *reads = ReadState::default();
+        Ok(())
+    }
+
     pub fn relative_path(raw: &str) -> io::Result<PathBuf> {
         if raw.is_empty() {
             return Err(scope_error("expected a path inside the workspace"));

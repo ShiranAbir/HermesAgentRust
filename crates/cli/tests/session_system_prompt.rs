@@ -3,7 +3,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::thread;
 use std::time::Duration;
 
@@ -76,6 +76,31 @@ fn chat(home: &Path, base: &str, extra: &[&str]) -> Output {
         .unwrap()
 }
 
+fn interactive_resume(home: &Path, base: &str, id: &str) -> Output {
+    let mut child = hermes(home)
+        .args([
+            "chat",
+            "--model",
+            "test",
+            "--base-url",
+            base,
+            "--api-mode",
+            "chat_completions",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("/resume {id}\nContinue the resumed session\n/exit\n").as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
 fn system(request: &Value) -> String {
     request["messages"][0]["content"]
         .as_str()
@@ -141,6 +166,28 @@ fn a_new_session_persists_its_prompt_and_a_resume_reuses_it() {
     assert!(chat(home.path(), &base, &[]).status.success());
     let fresh = system(&server.join().unwrap()[0]);
     assert!(fresh.starts_with("PERSONA_TWO") && fresh.contains("Fact B"));
+}
+
+#[test]
+fn repl_resume_replaces_the_startup_session_prompt_with_the_target_prompt() {
+    let home = tempfile::tempdir().unwrap();
+    seed(home.path());
+    let (base, server) = serve(vec![answer()]);
+    assert!(chat(home.path(), &base, &[]).status.success());
+    let target_prompt = system(&server.join().unwrap()[0]);
+    let id = only_session(home.path());
+
+    std::fs::write(home.path().join("SOUL.md"), "PERSONA_CURRENT\n").unwrap();
+    let (base, server) = serve(vec![answer()]);
+    let resumed = interactive_resume(home.path(), &base, &id);
+    assert!(
+        resumed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    let request = server.join().unwrap().remove(0);
+    assert_eq!(system(&request), target_prompt);
+    assert!(String::from_utf8_lossy(&resumed.stdout).contains("ok"));
 }
 
 #[test]

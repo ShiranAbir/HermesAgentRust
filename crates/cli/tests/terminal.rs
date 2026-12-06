@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
 #![cfg(unix)]
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -72,6 +73,27 @@ impl Fixture {
             .unwrap();
         assert!(output.status.success());
         serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    fn interactive(&self, fixture: &Path, input: &str) -> Output {
+        let mut child = self
+            .command()
+            .args(["chat", "--fixture"])
+            .arg(fixture)
+            .args(["--toolset", "terminal", "--workspace"])
+            .arg(&self.home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
     }
 
     /// Run one terminal call and return its parsed tool result.
@@ -408,6 +430,68 @@ fn background_start_returns_a_session_and_process_manage_lists_and_rejects() {
     assert_eq!(results[5]["notify_on_complete"], false);
     assert!(results[5].get("notify_unsupported").is_some());
     assert!(results[5].get("hint").is_none());
+}
+
+#[test]
+fn repl_resume_gives_target_a_fresh_background_process_registry() {
+    let fixture = Fixture::new("{}\n");
+    let seed = fixture.root.join("target.json");
+    std::fs::write(
+        &seed,
+        json!([{"reply":{"type":"text","chunks":["target session"]}}]).to_string(),
+    )
+    .unwrap();
+    let seeded = fixture
+        .command()
+        .args(["chat", "-q", "seed", "--fixture"])
+        .arg(&seed)
+        .output()
+        .unwrap();
+    assert!(
+        seeded.status.success(),
+        "{}",
+        String::from_utf8_lossy(&seeded.stderr)
+    );
+    let target: String = rusqlite::Connection::open(fixture.root.join("state/sessions.sqlite3"))
+        .unwrap()
+        .query_row(
+            "SELECT session_id FROM session_metadata WHERE message_count > 0",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+
+    let replies = fixture.root.join("interactive.json");
+    std::fs::write(
+        &replies,
+        json!([
+            {"reply":{"type":"tool_calls","calls":[
+                {"id":"start-old","name":"terminal","arguments":{"command":"sleep 60","background":true}}
+            ]}},
+            {"reply":{"type":"text","chunks":["started"]}},
+            {"reply":{"type":"tool_calls","calls":[
+                {"id":"list-new","name":"process_manage","arguments":{"action":"list"}}
+            ]}},
+            {"reply":{"type":"text","chunks":["listed"]}}
+        ]).to_string(),
+    ).unwrap();
+    let output = fixture.interactive(
+        &replies,
+        &format!("start process\n/resume {target}\nlist processes\n/exit\n"),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let history = fixture.transcript(&target);
+    let listing = history
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .filter_map(|message| serde_json::from_str::<Value>(message["content"].as_str()?).ok())
+        .find(|result| result.get("processes").is_some())
+        .expect("process_manage list result on resumed target");
+    assert_eq!(listing["processes"], json!([]));
 }
 
 #[test]
