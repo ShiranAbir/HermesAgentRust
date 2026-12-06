@@ -172,7 +172,11 @@ Track the port against Nous Research Hermes Agent at
       `note`, for both the targeted patch and V4A.
     - [x] Port the stale-edit `_warning` for targeted and V4A `patch` (mtime drift since
       the last read or write, partial-read notice; never-read files stay silent).
-    - [ ] V4A gaps: lint and LSP fields and deleting files above the read limit.
+    - [x] Port V4A deleting files above the read limit (no content needed, `# Deleted:` diff)
+      and the per-file `lint` result field for added and updated files.
+    - [ ] V4A and single-file `patch` gaps: `lsp_diagnostics`, running the Python and shell
+      linters (`.py`, `.js`, `.ts`, `.go`, `.rs` report upstream's skipped shape), the
+      lint-delta text, and the `lint` field on single-file `patch`.
     - [ ] Port document reads, redaction and read tracking, writes,
       search, and backend-specific file behavior.
 - [ ] **Profiles, configuration, and migration.** Port config precedence,
