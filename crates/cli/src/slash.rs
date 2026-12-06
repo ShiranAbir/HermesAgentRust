@@ -42,6 +42,7 @@ const PORTED: &[&str] = &[
     "compress",
     "model",
     "approvals",
+    "version",
     "quit",
     "title",
     "resume",
@@ -49,6 +50,17 @@ const PORTED: &[&str] = &[
 
 pub fn is_ported(def: &CommandDef) -> bool {
     PORTED.contains(&def.name)
+}
+
+/// Native identity for this Rust build. The Python banner includes installer and
+/// update-channel state; this port reports the package version and build target.
+pub fn version_info() -> String {
+    format!(
+        "Hermes Agent v{} (Rust {}/{})",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    )
 }
 
 /// `resolve_command`: a canonical name or alias, without the slash.

@@ -482,6 +482,10 @@ impl Repl {
                 self.usage(args).await?;
                 Ok(Flow::Continue)
             }
+            "version" => {
+                say(self.json, &crate::slash::version_info());
+                Ok(Flow::Continue)
+            }
             "compress" => {
                 self.compress(args).await?;
                 Ok(Flow::Continue)

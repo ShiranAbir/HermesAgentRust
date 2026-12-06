@@ -206,12 +206,35 @@ fn help_lists_the_ported_commands_in_upstream_layout() {
         "{out}"
     );
     assert!(out.contains("/exit"), "{out}");
+    assert!(out.contains("/version"), "{out}");
     // Commands this port does not run are not advertised.
     assert!(!out.contains("/retry"), "{out}");
     let out = stdout(&fixture.run(&replies, false, "/help skills\n/help compact\n"));
     assert!(out.contains("No skill commands installed."), "{out}");
     assert!(out.contains("/compact"), "{out}");
     assert!(!out.contains("/new"), "{out}");
+}
+
+#[test]
+fn version_command_reports_native_rust_application_info() {
+    let fixture = Fixture::new("{}\n");
+    let replies = fixture.replies(&[text("ok")]);
+    let output = fixture.run(&replies, false, "/version\n/v\nreal\n");
+    let out = stdout(&output);
+    let version = format!(
+        "Hermes Agent v{} (Rust {}/{})",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    );
+    assert_eq!(out.matches(&version).count(), 2, "{out}");
+    let messages = fixture.transcript(&Fixture::sessions(&output)[0]);
+    assert_eq!(messages[0]["content"], "real");
+    assert_eq!(
+        messages.len(),
+        2,
+        "version command reached the model: {messages:?}"
+    );
 }
 
 #[test]
