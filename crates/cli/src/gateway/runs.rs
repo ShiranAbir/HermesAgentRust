@@ -1325,6 +1325,7 @@ async fn execute(
     let mut prepared = match prepare_gateway_turn(
         &state.profile_root,
         &state.processes,
+        &state.reviews,
         session,
         Some(setup),
         &turn,
@@ -1346,7 +1347,7 @@ async fn execute(
     let content = turn.user_message;
     let steer = runs.steer_queue(&run_id).unwrap_or_default();
     let task = tokio::spawn(async move {
-        run_turn_steered(
+        let result = run_turn_steered(
             &mut prepared.session,
             &mut prepared.model,
             &prepared.tools,
@@ -1360,7 +1361,11 @@ async fn execute(
             },
             Some(&steer),
         )
-        .await
+        .await;
+        if result.is_ok() {
+            prepared.review_after_turn().await;
+        }
+        result
     });
     let mut usage = TokenUsage::default();
     let mut started: HashMap<String, Instant> = HashMap::new();

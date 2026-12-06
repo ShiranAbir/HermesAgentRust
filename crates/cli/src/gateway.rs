@@ -44,11 +44,13 @@ use tokio_util::sync::CancellationToken;
 mod approval;
 mod idempotency;
 mod messages;
+mod review;
 mod runs;
 mod tool_progress;
 
 use approval::{ApprovalRegistry, RunGuard, SsePrompt, StreamApprovals};
 use idempotency::IdempotencyCache;
+use review::GatewayReviews;
 
 /// The logical route name folded into idempotency cache keys, as upstream's `route`.
 const CHAT_ROUTE: &str = "chat_completions";
@@ -125,6 +127,8 @@ struct GatewayState {
     /// Terminal background processes, alive across requests and scoped per session. Killed on
     /// shutdown (and when the last state clone drops).
     processes: Arc<crate::terminal::background::Registry>,
+    /// Per-session post-turn background reviewers.
+    reviews: Arc<GatewayReviews>,
 }
 
 impl GatewayState {
@@ -156,6 +160,7 @@ impl GatewayState {
             ),
             idempotency: Arc::new(IdempotencyCache::new()),
             processes: Arc::default(),
+            reviews: Arc::default(),
         })
     }
 }
@@ -317,6 +322,7 @@ async fn chat_completions(
         return match prepare_gateway_turn(
             &state.profile_root,
             &state.processes,
+            &state.reviews,
             session_id,
             Some(stream),
             &turn,
@@ -350,10 +356,11 @@ async fn chat_completions(
     let idempotency_key = idempotency_key_header(&headers);
     let root = state.profile_root.clone();
     let processes = Arc::clone(&state.processes);
+    let reviews = Arc::clone(&state.reviews);
     let owned_turn = turn.clone();
     let compute = async move {
         let (session_id, answer, usage) =
-            run_gateway_turn(&root, &processes, &owned_turn, session_id).await?;
+            run_gateway_turn(&root, &processes, &reviews, &owned_turn, session_id).await?;
         Ok(CompletedTurn {
             session_id,
             answer,
@@ -665,6 +672,28 @@ struct PreparedGatewayTurn {
     model_name: String,
     max_model_calls: usize,
     compaction: hermes_runtime::compaction::CompactionPolicy,
+    /// The session's background reviewer, run after a committed turn.
+    review: Option<Arc<Mutex<crate::background_review::Reviewer>>>,
+}
+
+impl PreparedGatewayTurn {
+    /// Count the committed turn for the background review and start one when it is due.
+    async fn review_after_turn(&self) {
+        let Some(review) = &self.review else {
+            return;
+        };
+        let Ok(messages) = self.session.inner.load().await else {
+            return;
+        };
+        review
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .after_turn(
+                &messages,
+                self.model.system_prompt().map(str::to_owned),
+                self.session.inner.id(),
+            );
+    }
 }
 
 /// Wall-clock bound for one gateway turn, including every tool round.
@@ -816,6 +845,7 @@ impl ToolDispatcher for GatewayTools {
 async fn prepare_gateway_turn(
     profile_root: &Path,
     processes: &crate::terminal::background::Registry,
+    reviews: &GatewayReviews,
     requested_session: RequestedSession,
     stream: Option<StreamSetup>,
     turn: &ChatTurn,
@@ -951,6 +981,15 @@ async fn prepare_gateway_turn(
         Some(route) => crate::providers::finish(model, route)?,
         None => model,
     };
+    let review_main = crate::background_review::MainRoute {
+        base_url: base_url.clone(),
+        model: main_model_name.clone(),
+        mode,
+        cache_ttl: config.cache_ttl,
+        route_ttl_ceilings: config.route_ttl_ceilings.clone(),
+        reasoning: config.reasoning_for_model(&main_model_name),
+        custom: custom.map(Arc::new),
+    };
     let model = crate::auxiliary::apply(
         model,
         &main_model_name,
@@ -984,6 +1023,17 @@ async fn prepare_gateway_turn(
     } else {
         turn.history.clone()
     };
+    let review = Some(reviews.reviewer(
+        &session.id().to_string(),
+        crate::background_review::ReviewSetup {
+            root: profile_root.to_path_buf(),
+            custom_providers: config.custom_providers.clone(),
+            memory_available: tools.inner.has_tool("memory"),
+            skills_available: tools.inner.has_tool(crate::skill_manage::TOOL),
+            files: tools.inner.read_only_file_tools(),
+        },
+        review_main,
+    ));
     Ok(PreparedGatewayTurn {
         session_id: session.id().to_string(),
         session: ClientHistory {
@@ -996,6 +1046,7 @@ async fn prepare_gateway_turn(
         model_name: served_model,
         max_model_calls,
         compaction,
+        review,
     })
 }
 
@@ -1014,11 +1065,19 @@ fn layer_system_prompt(persona: Option<String>, ephemeral: Option<&str>) -> Opti
 async fn run_gateway_turn(
     profile_root: &Path,
     processes: &crate::terminal::background::Registry,
+    reviews: &GatewayReviews,
     turn: &ChatTurn,
     requested_session: RequestedSession,
 ) -> Result<(String, String, TokenUsage)> {
-    let mut prepared =
-        prepare_gateway_turn(profile_root, processes, requested_session, None, turn).await?;
+    let mut prepared = prepare_gateway_turn(
+        profile_root,
+        processes,
+        reviews,
+        requested_session,
+        None,
+        turn,
+    )
+    .await?;
     let (sender, mut receiver) = mpsc::channel(16);
     let turn = run_turn(
         &mut prepared.session,
@@ -1044,6 +1103,7 @@ async fn run_gateway_turn(
     };
     let (outcome, usage) = tokio::join!(turn, drain);
     let outcome = outcome.context("run gateway model turn")?;
+    prepared.review_after_turn().await;
     Ok((prepared.session_id, outcome.response, usage))
 }
 
@@ -1239,7 +1299,7 @@ fn stream_gateway_turn(
     approval_events: mpsc::UnboundedReceiver<Value>,
     run: RunGuard,
 ) -> Response {
-    let session_id = prepared.session_id;
+    let session_id = prepared.session_id.clone();
     let calls = Arc::clone(&prepared.tools.calls);
     let created = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1249,7 +1309,7 @@ fn stream_gateway_turn(
     let task_cancel = cancel.clone();
     let (sender, receiver) = mpsc::channel(16);
     let task = tokio::spawn(async move {
-        run_turn(
+        let result = run_turn(
             &mut prepared.session,
             &mut prepared.model,
             &prepared.tools,
@@ -1262,7 +1322,11 @@ fn stream_gateway_turn(
                 compaction: Some(prepared.compaction.clone()),
             },
         )
-        .await
+        .await;
+        if result.is_ok() {
+            prepared.review_after_turn().await;
+        }
+        result
     });
     let state = ChatCompletionSse {
         receiver,

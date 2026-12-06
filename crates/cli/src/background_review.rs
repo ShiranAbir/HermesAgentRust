@@ -10,9 +10,15 @@
 //! skill deletes refused, a skill file changed only after it was loaded this review, and every
 //! skill write scanned (again when its approval replays it).
 //!
-//! The review is `auxiliary.background_review.enabled` (upstream default on). Only interactive
-//! chat spawns it: upstream skips one-shot runs because their exit takes the review thread
-//! with it, and the gateway and cron do not spawn it in this port.
+//! The review is `auxiliary.background_review.enabled` (upstream default on). Interactive chat
+//! and the API gateway spawn it after a committed turn; one-shot runs do not (their exit takes
+//! the review thread with it) and cron does not (`skip_background_review=True`).
+//!
+//! One review runs per session at a time; a review that comes due meanwhile is dropped, as
+//! upstream's `prepare_background_review_run` does. The reviewer reads its main route when it starts, so a `/model` switch
+//! moves it ([`Reviewer::set_main`]). Its calls are recorded on the parent session under the
+//! `background_review` task, and `read_file` / `search_files` are dispatched when the parent
+//! offers them. The summary goes to stderr only; nothing is delivered to a chat.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -27,7 +33,7 @@ use hermes_config::review::ReviewConfig;
 use hermes_contracts::{Message, SessionId, ToolCall};
 use hermes_runtime::{
     AdapterError, ApprovalDecision, Session, ToolDispatcher, ToolEffect, ToolPreparation,
-    TurnInput, TurnLimits, run_turn,
+    TurnInput, TurnLimits, pricing::UsageRecord, run_turn,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -38,7 +44,8 @@ use crate::memory_tool::MemoryStore;
 use crate::model::ChatModel;
 use crate::skill_manage::{self, ReadMarks, SkillManage};
 use crate::skills_tool::{self, SkillsTool};
-use crate::{auxiliary, memory_tool, profiles, providers};
+use crate::workspace::Workspace;
+use crate::{auxiliary, memory_tool, profiles, providers, read_file, search_files};
 
 /// `_REVIEW_MAX_ITERATIONS`.
 const MAX_MODEL_CALLS: usize = 16;
@@ -46,6 +53,8 @@ const REVIEW_TIMEOUT: Duration = Duration::from_secs(300);
 /// How long a finishing session waits for a review still in flight.
 const FINISH_WAIT: Duration = Duration::from_secs(60);
 const DIGEST_TAIL: usize = 24;
+/// The `task` the fork's usage is recorded under on the parent session.
+const TASK: &str = "background_review";
 
 const MEMORY_ROUTING_BLOCK: &str = concat!(
     "TWO distinct stores \u{2014} pick the right one for each fact:\n",
@@ -305,12 +314,13 @@ pub struct MainRoute {
 /// Everything a review needs from the session that spawns it.
 pub struct ReviewSetup {
     pub root: PathBuf,
-    pub main: MainRoute,
     pub custom_providers: CustomProviders,
     /// The parent session offers the `memory` tool.
     pub memory_available: bool,
     /// The parent session offers `skill_manage`.
     pub skills_available: bool,
+    /// The parent's workspace and the schemas of its read-only file tools, when it has them.
+    pub files: Option<(PathBuf, Vec<Value>)>,
 }
 
 /// The tools of the review fork (`_review_tool_whitelist`, dispatch side): `memory` only when
@@ -321,6 +331,9 @@ struct ReviewTools {
     skills: Arc<SkillsTool>,
     manage: Option<Arc<SkillManage>>,
     reads: ReadMarks,
+    /// `read_file` / `search_files` over a workspace of the fork's own (so its reads never
+    /// touch the parent's repeat-read bookkeeping), with their advertised schemas.
+    files: Option<(Arc<Workspace>, Vec<Value>)>,
 }
 
 impl ReviewTools {
@@ -338,11 +351,16 @@ impl ReviewTools {
         let manage = setup.skills_available.then(|| {
             Arc::new(SkillManage::new(&setup.root).for_background_review(Arc::clone(&reads)))
         });
+        let files = setup.files.as_ref().and_then(|(root, definitions)| {
+            let workspace = Workspace::open(root, &setup.root).ok()?;
+            Some((Arc::new(workspace), definitions.clone()))
+        });
         Self {
             memory,
             skills: Arc::new(SkillsTool::new(&setup.root)),
             manage,
             reads,
+            files,
         }
     }
 
@@ -360,10 +378,14 @@ impl ReviewTools {
         }
         definitions.push(skills_tool::list_definition());
         definitions.push(skills_tool::view_definition());
-        definitions
+        let mut tools: Vec<Value> = definitions
             .into_iter()
             .map(|function| json!({"type": "function", "function": function}))
-            .collect()
+            .collect();
+        if let Some((_, files)) = &self.files {
+            tools.extend(files.iter().cloned());
+        }
+        tools
     }
 
     fn allowed(&self, name: &str) -> bool {
@@ -371,6 +393,7 @@ impl ReviewTools {
             "memory" => self.memory.is_some(),
             skill_manage::TOOL => self.manage.is_some(),
             skills_tool::LIST_TOOL | skills_tool::VIEW_TOOL => true,
+            "read_file" | "search_files" => self.files.is_some(),
             _ => false,
         }
     }
@@ -381,9 +404,17 @@ impl ToolDispatcher for ReviewTools {
     fn prepare(&self, call: &ToolCall) -> Result<ToolPreparation, AdapterError> {
         if !self.allowed(&call.name) {
             return Ok(ToolPreparation::Blocked(format!(
-                "Background review denied non-whitelisted tool: {name}. Allowed here: skill_view/skills_list to read, skill_manage(action='patch'|...) to change skills and memory for notes. Do not retry {name}.",
+                "Background review denied non-whitelisted tool: {name}. Allowed here: skill_view/skills_list/read_file/search_files to read, skill_manage(action='patch'|...) to change skills and memory for notes. Do not retry {name}.",
                 name = call.name
             )));
+        }
+        let path = match call.name.as_str() {
+            "read_file" => Some(read_file::path(&call.arguments)),
+            "search_files" => Some(search_files::path(&call.arguments)),
+            _ => None,
+        };
+        if let Some(Err(error)) = path {
+            return Ok(ToolPreparation::Blocked(error.to_string()));
         }
         Ok(ToolPreparation::Ready(match call.name.as_str() {
             "memory" | skill_manage::TOOL => ToolEffect::External,
@@ -410,6 +441,17 @@ impl ToolDispatcher for ReviewTools {
                 Some(manage) => manage.invoke(arguments, true),
                 None => return Err(std::io::Error::other("skill_manage is not available").into()),
             },
+            "read_file" | "search_files" => {
+                let Some((workspace, _)) = &self.files else {
+                    return Err(std::io::Error::other("file tools are not available").into());
+                };
+                let workspace = Arc::clone(workspace);
+                if call.name == "read_file" {
+                    read_file::invoke(workspace, arguments).await?
+                } else {
+                    search_files::invoke(workspace, arguments).await?
+                }
+            }
             skills_tool::LIST_TOOL => self.skills.list(arguments),
             skills_tool::VIEW_TOOL => {
                 let reply = self.skills.view(arguments);
@@ -436,6 +478,8 @@ impl ToolDispatcher for ReviewTools {
 struct ReviewSession {
     id: SessionId,
     messages: Vec<Message>,
+    /// One record per model call the fork made, for the parent session's accounting.
+    usage: Vec<UsageRecord>,
 }
 
 #[async_trait]
@@ -450,6 +494,11 @@ impl Session for ReviewSession {
 
     async fn append(&mut self, messages: &[Message]) -> Result<(), AdapterError> {
         self.messages.extend_from_slice(messages);
+        Ok(())
+    }
+
+    async fn record_usage(&mut self, usage: &UsageRecord) -> Result<(), AdapterError> {
+        self.usage.push(usage.clone());
         Ok(())
     }
 
@@ -691,23 +740,68 @@ impl Cadence {
     }
 }
 
-/// Spawns the post-turn review of an interactive session.
+/// One review's snapshot.
+struct Pending {
+    history: Vec<Message>,
+    system_prompt: Option<String>,
+    due: Due,
+    config: ReviewConfig,
+    parent: SessionId,
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Frees the slot when the review task ends, even by a panic.
+struct SlotGuard(Arc<Mutex<bool>>);
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        *locked(&self.0) = false;
+    }
+}
+
+/// Spawns the post-turn review of a session (interactive chat or one gateway session).
 pub struct Reviewer {
     setup: Arc<ReviewSetup>,
+    main: Arc<Mutex<MainRoute>>,
     cadence: Cadence,
     /// Session rows already counted; `None` before the first turn.
     seen: Option<usize>,
-    running: Option<tokio::task::JoinHandle<()>>,
+    /// A review task is live (`prepare_background_review_run` admits one per session).
+    running: Arc<Mutex<bool>>,
+    task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Reviewer {
-    pub fn new(setup: ReviewSetup) -> Self {
+    pub fn new(setup: ReviewSetup, main: MainRoute) -> Self {
         Self {
             setup: Arc::new(setup),
+            main: Arc::new(Mutex::new(main)),
             cadence: Cadence::default(),
             seen: None,
-            running: None,
+            running: Arc::default(),
+            task: None,
         }
+    }
+
+    /// The route a review that has no route of its own would use now.
+    pub fn main(&self) -> MainRoute {
+        locked(&self.main).clone()
+    }
+
+    /// Move the main route (`/model` switch, or a gateway turn on a changed profile). A review
+    /// already running keeps its route; a queued or later one starts on this.
+    pub fn set_main(&self, main: MainRoute) {
+        *locked(&self.main) = main;
+    }
+
+    /// Change only the model name of the main route (a name-only `/model` switch).
+    pub fn set_main_model(&self, model: &str, reasoning: Option<ReasoningConfig>) {
+        let mut main = locked(&self.main);
+        model.clone_into(&mut main.model);
+        main.reasoning = reasoning;
     }
 
     fn config(&self) -> ReviewConfig {
@@ -718,8 +812,14 @@ impl Reviewer {
     }
 
     /// Count the turn that just committed in `messages` and start a review when one is due.
-    /// `system_prompt` is the session's own, which the review shares.
-    pub fn after_turn(&mut self, messages: &[Message], system_prompt: Option<String>) {
+    /// `system_prompt` is the session's own, which the review shares; `parent` is the session
+    /// the review's usage is recorded on.
+    pub fn after_turn(
+        &mut self,
+        messages: &[Message],
+        system_prompt: Option<String>,
+        parent: &SessionId,
+    ) {
         let config = self.config();
         let start = match self.seen {
             Some(seen) if seen <= messages.len() => seen,
@@ -749,18 +849,29 @@ impl Reviewer {
         if !config.enabled || (!due.memory && !due.skills) {
             return;
         }
-        if self
-            .running
-            .as_ref()
-            .is_some_and(|task| !task.is_finished())
+        let job = Pending {
+            history: messages.to_vec(),
+            system_prompt,
+            due,
+            config,
+            parent: parent.clone(),
+        };
         {
-            // One review at a time; the next due turn tries again.
-            return;
+            let mut running = locked(&self.running);
+            if *running {
+                // Upstream admits one run per session and drops a review that comes due
+                // meanwhile; the next due turn tries again.
+                return;
+            }
+            *running = true;
         }
         let setup = Arc::clone(&self.setup);
-        let history = messages.to_vec();
-        self.running = Some(tokio::spawn(async move {
-            match run_review(&setup, &config, history, system_prompt, due).await {
+        let main = Arc::clone(&self.main);
+        let running = Arc::clone(&self.running);
+        self.task = Some(tokio::spawn(async move {
+            let _guard = SlotGuard(running);
+            let route = locked(&main).clone();
+            match run_review(&setup, &route, job).await {
                 Ok(lines) if !lines.is_empty() => {
                     eprintln!(
                         "  \u{1F4BE} Self-improvement review: {}",
@@ -773,25 +884,32 @@ impl Reviewer {
         }));
     }
 
-    /// Wait (bounded) for a review still in flight, so a closing session does not lose it.
+    /// Wait (bounded) for a review still in flight so a closing session does not
+    /// lose it.
     pub async fn finish(&mut self) {
-        if let Some(task) = self.running.take() {
+        if let Some(task) = self.task.take() {
             let _ = tokio::time::timeout(FINISH_WAIT, task).await;
         }
     }
 }
 
-/// Run one review fork over `history` and return the summary lines of its writes.
+/// Run one review fork over its snapshot and return the summary lines of its writes. The fork's
+/// model calls are recorded on the parent session, also when the review fails part-way.
 async fn run_review(
     setup: &ReviewSetup,
-    config: &ReviewConfig,
-    history: Vec<Message>,
-    system_prompt: Option<String>,
-    due: Due,
+    main: &MainRoute,
+    job: Pending,
 ) -> anyhow::Result<Vec<String>> {
+    let Pending {
+        history,
+        system_prompt,
+        due,
+        config,
+        parent,
+    } = job;
     let tools = ReviewTools::new(setup, due.memory);
     let definitions = tools.definitions();
-    let (mut model, routed) = build_model(setup, config, definitions, system_prompt)?;
+    let (mut model, routed) = build_model(setup, main, &config, definitions, system_prompt)?;
     let mut session = ReviewSession {
         id: "background_review".parse()?,
         messages: if routed {
@@ -799,6 +917,7 @@ async fn run_review(
         } else {
             history
         },
+        usage: Vec::new(),
     };
     // `summarize` reads rows past the replayed history, so count from where the prompt lands.
     let replayed = session.messages.len();
@@ -827,14 +946,33 @@ async fn run_review(
     )
     .await;
     let _ = drain.await;
+    record_usage(setup, &parent, &session.usage).await;
     result?;
     Ok(summarize(&session.messages, replayed))
+}
+
+/// `_record_review_usage_to_parent`: the fork's calls go to the parent session's per-route usage
+/// breakdown under `background_review`, never its transcript or counters. Best effort.
+async fn record_usage(setup: &ReviewSetup, parent: &SessionId, usage: &[UsageRecord]) {
+    if usage.is_empty() {
+        return;
+    }
+    for record in usage {
+        let _ = hermes_sqlite::record_auxiliary_usage(
+            setup.root.clone(),
+            parent.clone(),
+            TASK.to_owned(),
+            record.clone(),
+        )
+        .await;
+    }
 }
 
 /// The review fork's model: its own route when `auxiliary.background_review` resolves, else a
 /// client on the main route (never streaming).
 fn build_model(
     setup: &ReviewSetup,
+    main: &MainRoute,
     config: &ReviewConfig,
     definitions: Vec<Value>,
     system_prompt: Option<String>,
@@ -842,7 +980,7 @@ fn build_model(
     if let Some(route) = &config.route {
         match auxiliary::resolve(
             route,
-            &setup.main.model,
+            &main.model,
             &setup.custom_providers,
             definitions.clone(),
             system_prompt.clone(),
@@ -855,7 +993,6 @@ fn build_model(
             ),
         }
     }
-    let main = &setup.main;
     let built = providers::build(providers::Build {
         base_url: &main.base_url,
         model: main.model.clone(),

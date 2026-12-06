@@ -555,13 +555,16 @@ async fn main() -> Result<()> {
                 .context("open session")?;
             if interactive_chat {
                 let reviewer = review_main.map(|main| {
-                    background_review::Reviewer::new(background_review::ReviewSetup {
-                        root: root.clone(),
+                    background_review::Reviewer::new(
+                        background_review::ReviewSetup {
+                            root: root.clone(),
+                            custom_providers: profile_config.custom_providers.clone(),
+                            memory_available: tools.has_tool("memory"),
+                            skills_available: tools.has_tool(skill_manage::TOOL),
+                            files: tools.read_only_file_tools(),
+                        },
                         main,
-                        custom_providers: profile_config.custom_providers.clone(),
-                        memory_available: tools.has_tool("memory"),
-                        skills_available: tools.has_tool(skill_manage::TOOL),
-                    })
+                    )
                 });
                 interactive::run(interactive::Setup {
                     root,

@@ -509,6 +509,22 @@ impl Tools {
         self.tools.iter().map(|tool| tool.definition()).collect()
     }
 
+    /// The workspace directory and the schemas of the read-only file tools this set offers
+    /// (`read_file`, `search_files`), for the background review fork's dispatch whitelist.
+    pub fn read_only_file_tools(&self) -> Option<(PathBuf, Vec<Value>)> {
+        let mut root = None;
+        let mut definitions = Vec::new();
+        for tool in &self.tools {
+            if let Tool::ReadFile(workspace) | Tool::SearchFiles(workspace) = tool
+                && let Ok(definition) = tool.definition()
+            {
+                root = Some(workspace.root_path().to_path_buf());
+                definitions.push(definition);
+            }
+        }
+        root.map(|root| (root, definitions))
+    }
+
     /// Whether this tool set offers the tool `name`.
     pub fn has_tool(&self, name: &str) -> bool {
         self.selected(name).is_some()
