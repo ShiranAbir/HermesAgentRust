@@ -14,10 +14,12 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::fixture::FixtureModel;
+use truncation::{Attempt, Recovery, Step};
 
 mod anthropic;
 mod reasoning_replay;
 mod responses;
+mod truncation;
 
 pub use anthropic::Messages;
 pub use responses::Responses;
@@ -228,11 +230,31 @@ impl Completions {
         Ok((text, usage))
     }
 
+    /// One logical turn: truncated text is continued, a truncated tool call is retried with
+    /// a boosted `max_tokens`, and a content-filter finish becomes a reply.
     async fn complete(
         &self,
         history: &[Message],
         output: &mut TextOutput<'_>,
     ) -> Result<ModelReply, AdapterError> {
+        let mut recovery = Recovery::new(self.stream, None, None);
+        loop {
+            let attempt = self
+                .attempt(&recovery.history(history), output, recovery.max_tokens())
+                .await?;
+            match recovery.handle(attempt, output).await? {
+                Step::Retry => {}
+                Step::Done(reply) => return Ok(reply),
+            }
+        }
+    }
+
+    async fn attempt(
+        &self,
+        history: &[Message],
+        output: &mut TextOutput<'_>,
+        max_tokens: Option<u32>,
+    ) -> Result<Attempt, AdapterError> {
         let tools_enabled = !self.tools.is_empty();
         let mut messages =
             Vec::with_capacity(history.len() + usize::from(self.system_prompt.is_some()));
@@ -280,6 +302,9 @@ impl Completions {
         if tools_enabled {
             body["tools"] = json!(self.tools);
         }
+        if let Some(cap) = max_tokens {
+            body["max_tokens"] = json!(cap);
+        }
         let mut request = self.client.post(self.endpoint.clone()).json(&body);
         if let Some(key) = &self.key {
             request = request.bearer_auth(key);
@@ -308,6 +333,17 @@ impl Completions {
             return Err(io::Error::other("invalid assistant message").into());
         }
         let reason = choice.finish_reason.as_deref();
+        if reason.is_some_and(is_length) && (calls.is_empty() || tools_enabled) {
+            report_normalized_usage(output, usage.as_ref(), UsageMode::Chat).await?;
+            return Ok(Attempt::Truncated {
+                text: message.content.unwrap_or_default(),
+                has_call: !calls.is_empty(),
+            });
+        }
+        if reason.is_some_and(is_content_filter) && calls.is_empty() {
+            report_normalized_usage(output, usage.as_ref(), UsageMode::Chat).await?;
+            return Ok(Attempt::Refused(message.content.unwrap_or_default()));
+        }
         if tools_enabled
             && reason.is_some_and(|reason| reason.eq_ignore_ascii_case("tool_calls"))
             && !calls.is_empty()
@@ -316,13 +352,12 @@ impl Completions {
                 .into_iter()
                 .map(WireCall::into_call)
                 .collect::<Result<_, _>>()?;
-            let reply = ModelReply::ToolCalls {
+            report_normalized_usage(output, usage.as_ref(), UsageMode::Chat).await?;
+            return Ok(Attempt::Reply(ModelReply::ToolCalls {
                 reasoning: Vec::new(),
                 calls,
                 content: message.content,
-            };
-            report_normalized_usage(output, usage.as_ref(), UsageMode::Chat).await?;
-            return Ok(reply);
+            }));
         }
         if !calls.is_empty() || !reason.is_none_or(|reason| reason.eq_ignore_ascii_case("stop")) {
             return Err(
@@ -332,13 +367,23 @@ impl Completions {
         let content = message
             .content
             .ok_or_else(|| io::Error::other("model returned no text"))?;
-        let reply = ModelReply::Text {
+        report_normalized_usage(output, usage.as_ref(), UsageMode::Chat).await?;
+        Ok(Attempt::Reply(ModelReply::Text {
             reasoning: Vec::new(),
             chunks: vec![content],
-        };
-        report_normalized_usage(output, usage.as_ref(), UsageMode::Chat).await?;
-        Ok(reply)
+        }))
     }
+}
+
+/// `finish_reason` values upstream maps to `length`.
+fn is_length(reason: &str) -> bool {
+    reason.eq_ignore_ascii_case("length")
+}
+
+/// `finish_reason` values upstream routes to the content-policy refusal handler.
+fn is_content_filter(reason: &str) -> bool {
+    reason.eq_ignore_ascii_case("content_filter")
+        || reason.eq_ignore_ascii_case("guardrail_intervened")
 }
 
 fn model_endpoint(base_url: &str) -> Result<(Client, Url)> {
@@ -909,8 +954,9 @@ async fn read_stream(
     response: reqwest::Response,
     output: &mut TextOutput<'_>,
     tools_enabled: bool,
-) -> Result<ModelReply, AdapterError> {
+) -> Result<Attempt, AdapterError> {
     let mut events = Box::pin(response_events(response));
+    let mut text = String::new();
     let mut finish = None;
     let mut calls = BTreeMap::<usize, PartialCall>::new();
     let mut usage = None;
@@ -961,12 +1007,24 @@ async fn read_stream(
                 }
             }
             if let Some(content) = delta.content {
+                text.push_str(&content);
                 output.push(content).await?;
             }
             finish = choice.finish_reason;
         }
     }
     let reply = match finish.as_deref() {
+        Some(reason) if is_length(reason) && (calls.is_empty() || tools_enabled) => {
+            report_normalized_usage(output, usage.as_ref(), UsageMode::Chat).await?;
+            return Ok(Attempt::Truncated {
+                text,
+                has_call: !calls.is_empty(),
+            });
+        }
+        Some(reason) if is_content_filter(reason) && calls.is_empty() => {
+            report_normalized_usage(output, usage.as_ref(), UsageMode::Chat).await?;
+            return Ok(Attempt::Refused(text));
+        }
         Some(reason) if reason.eq_ignore_ascii_case("stop") && calls.is_empty() => {
             ModelReply::Text {
                 reasoning: Vec::new(),
@@ -991,7 +1049,7 @@ async fn read_stream(
         }
     };
     report_normalized_usage(output, usage.as_ref(), UsageMode::Chat).await?;
-    Ok(reply)
+    Ok(Attempt::Reply(reply))
 }
 
 #[derive(Deserialize)]

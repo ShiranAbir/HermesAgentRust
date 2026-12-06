@@ -26,6 +26,9 @@ for every verified row.
 | TUI, dashboard, desktop, and accessibility | `ui-tui/`, `web/`, `apps/` | Interaction flows, keyboard and terminal handling, shared session state | Planned |
 | Packaging, releases, documentation and evals | `scripts/`, `docker/`, `nix/`, `website/`, `evals/` | Target install, upgrade, repair, rollback, distributions and benchmark evidence | Planned |
 
+Chat-completions and Anthropic Messages truncation (`agent/turn_truncation.py`, `turn_response_check.py`) is shared in `model/truncation.rs`: text truncation continues with the output-limit nudge (up to 4 truncations, then the stitched partial or the no-visible-text copy; `length_continuation::{text_truncation_is_continued_with_the_output_limit_nudge,reasoning_only_truncation_continues_with_just_the_nudge,the_fourth_truncation_keeps_the_stitched_partial,a_ceiling_with_no_visible_text_explains_itself}`), thinking-tag-only truncation is not continued (`thinking_that_ate_the_budget_is_not_continued`), truncated tool calls retry 4 times with the boosted cap and then refuse (`truncated_tool_calls_retry_with_a_boosted_cap_then_refuse`), content_filter and Anthropic `refusal` return the safety-filter reply (`refusals_become_a_policy_reply`), and `model_context_window_exceeded` counts as truncation (`anthropic_context_window_stop_counts_as_truncation`). Streamed fragments are not re-joined, so the seam newline is emitted before the next attempt. Gaps: repetition guard, window-filled notice, Ollama/GLM stop rewrite, fallback chain on content filter, reasoning-off retry, refused turn kept in history, text already streamed before a cut tool call stays visible.
+
+
 Record comparison failures and unavailable live credentials as open items.
 Normalize nondeterministic values only where the underlying contract allows it.
 Full parity requires verification evidence across the complete feature inventory.

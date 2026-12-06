@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 
 mod reasoning;
 
+use super::truncation::content_policy_reply;
 use super::{UsageMode, model_endpoint, read_response, report_normalized_usage, response_events};
 
 pub struct Responses {
@@ -722,18 +723,6 @@ fn continuation_items(partials: &[String]) -> Vec<Value> {
         items.push(json!({"type":"message","role":"user","content":INCOMPLETE_NUDGE}));
     }
     items
-}
-
-/// `content_policy_copy` with the generic provider label.
-fn content_policy_reply(summary: &str) -> String {
-    let summary = if summary.trim().is_empty() {
-        "the model returned no explanation"
-    } else {
-        summary.trim()
-    };
-    format!(
-        "\u{26a0}\u{fe0f} The provider's safety filter refused this request, so the model didn't answer. That message has been left out of this conversation, so you're not stuck \u{2014} just ask something else and you can keep going. Rewording it, removing any sensitive attachments, or switching models with /model can also help. If a later message is refused too, start a new chat with /new (in a Bot Chat, Archive it from its tab menu).\n\nProvider said: {summary}"
-    )
 }
 
 fn message_text<'a>(items: impl IntoIterator<Item = &'a OutputItem>) -> String {
