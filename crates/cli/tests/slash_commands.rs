@@ -238,6 +238,46 @@ fn version_command_reports_native_rust_application_info() {
 }
 
 #[test]
+fn save_exports_only_when_invoked_and_does_not_overwrite() {
+    let fixture = Fixture::new("{}\n");
+    let replies = fixture.replies(&[text("hello back")]);
+    let destination = fixture.root.join("saved.json");
+    let command = format!(
+        "/save json {}\n/save json {}\n",
+        destination.display(),
+        destination.display()
+    );
+    let output = fixture.run(&replies, false, &format!("hello\n{command}"));
+    assert!(
+        stdout(&output).contains("Conversation saved to"),
+        "stdout={} stderr={}",
+        stdout(&output),
+        stderr(&output)
+    );
+    let messages = fixture.transcript(&Fixture::sessions(&output)[0]);
+    let saved: Value = serde_json::from_slice(&std::fs::read(&destination).unwrap()).unwrap();
+    assert_eq!(saved["messages"], json!(messages));
+    assert_eq!(saved["id"], Fixture::sessions(&output)[0]);
+    assert!(stdout(&output).contains("Could not save conversation"));
+    assert_eq!(fixture.transcript(&Fixture::sessions(&output)[0]), messages);
+}
+
+#[test]
+fn save_without_a_name_uses_the_selected_profile_root() {
+    let fixture = Fixture::new("{}\n");
+    let replies = fixture.replies(&[text("hello back")]);
+    let output = fixture.run(&replies, false, "hello\n/save md\n");
+    let session = Fixture::sessions(&output)[0].clone();
+    let exported = fixture
+        .root
+        .join("state/sessions/saved")
+        .join(format!("hermes_session_{session}.md"));
+    let text = std::fs::read_to_string(exported).unwrap();
+    assert!(text.contains("# Hermes conversation"));
+    assert!(text.contains("hello back"));
+}
+
+#[test]
 fn new_and_reset_start_a_fresh_session_with_empty_history() {
     let fixture = Fixture::new("{}\n");
     let replies = fixture.replies(&[text("one"), text("two"), text("three")]);
