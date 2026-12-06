@@ -154,8 +154,11 @@ parses with `ast`/text and never executes upstream code). Columns:
 `done`, `partial`, `gap`, `none`, `out_of_scope`; `port_ref` is a Rust path or
 TODO item and must be set for `done`. Initial statuses come from inspecting
 `crates/`: `done` only with tested Rust behavior (none yet), `partial` where
-code exists, `none` otherwise. Rows marked `partial` by name matching (env vars,
-config keys) say so in `notes` and need verification. Nothing is `out_of_scope`;
+code exists, `none` otherwise. Name-matched `partial` env vars and config keys were verified against the Rust
+code: pure name matches (OS vars, unread keys) were demoted to `none`; the rest stay
+`partial` with a note of what is missing. No row is `done` yet (needs full upstream
+behavior plus a named test). `none` rows in tools, slash commands, CLI subcommands
+and providers carry the upstream module and the rows they depend on. Nothing is `out_of_scope`;
 scope decisions belong to humans.
 
 ```sh
@@ -172,8 +175,8 @@ checkout. Counts at generation:
 | File | Rows | done | partial | gap | none | out_of_scope |
 | --- | --- | --- | --- | --- | --- | --- |
 | `cli_subcommands.tsv` | 322 | 0 | 20 | 0 | 302 | 0 |
-| `config_keys.tsv` | 227 | 0 | 36 | 0 | 191 | 0 |
-| `env_vars.tsv` | 618 | 0 | 22 | 0 | 596 | 0 |
+| `config_keys.tsv` | 227 | 0 | 24 | 0 | 203 | 0 |
+| `env_vars.tsv` | 618 | 0 | 19 | 0 | 599 | 0 |
 | `gateway_routes.tsv` | 386 | 0 | 12 | 0 | 374 | 0 |
 | `platforms.tsv` | 24 | 0 | 1 | 0 | 23 | 0 |
 | `plugins.tsv` | 102 | 0 | 0 | 0 | 102 | 0 |
@@ -194,6 +197,69 @@ uncommented and commented-example keys of `cli-config.yaml.example`;
 flows; `platforms.tsv` platform plugins and gateway adapters;
 `gateway_routes.tsv` aiohttp/FastAPI routes; `rpc_methods.tsv` `@method(...)`
 in `tui_gateway`; `plugins.tsv` every bundled `plugin.yaml`.
+
+## Work queue (dependency order)
+
+Derived from the TSVs (row counts in parentheses). Each tier unblocks the next;
+items within a tier are independent. Crate names are from the Redesign table.
+
+### Tier 0: structure (unblocks everything)
+1. `contracts`/`config`: move credentials, profiles, config readers out of `cli`; add a typed config schema covering every `config_keys.tsv` row (203 none).
+2. `tools`: `Tool` trait + registry (schema, toolset, capability check, effect class) replacing the `Toolset` enum (unblocks 50 tool rows, 655 toolset rows).
+3. `providers`: `Provider` trait + registry with catalogs/quirks/capability flags (unblocks 99 provider rows).
+4. `exec`: terminal backend trait + process registry moved from `cli/terminal` (unblocks docker/ssh/modal rows, `execute_code`, `terminal.*` config).
+5. `platforms`: `Platform` trait and delivery contract (unblocks 23 platform rows, 374 gateway routes).
+
+### `config`
+6. Config writer + `hermes config` subcommand (unblocks `/config`, `/reload`, setup, many slash rows).
+7. Secret sources, vault, redaction expansion; `HERMES_*` state-dir/managed-dir consumers (3 env rows currently read-only).
+8. Remaining `config_keys` sections: terminal.*, streaming, browser, stt, telemetry (11 demoted rows).
+
+### `providers`
+9. Provider plugin data for the chat-completions-compatible hosts (deepseek, fireworks, nvidia, together-style, lmstudio, ollama, huggingface, alibaba, zai, minimax, xiaomi ...; ~45 `provider-profile` rows).
+10. Credential pools + fallback chains (`agent_init_fallback`), `hermes fallback`.
+11. Auth flows: API-key store (`auth_store_*`, `auth_constants`), then device flow/PKCE/OAuth grants (`auth_device_flow`, `auth_oauth_*`), then codex, nous, qwen, xai, minimax, zai/kimi, openrouter.
+12. Model picker + catalogs + capability/context-length tables (`hermes model`, `/model`).
+13. Bedrock and Azure Foundry adapters.
+14. Auxiliary client (all aux tasks, fallback, health, backoff) in `providers`, which unblocks vision, session_search summaries, video_analyze, STT.
+
+### `tools`
+15. `clarify` (needs agent interaction callback), `session_search` (sqlite FTS + aux), `vision_analyze`/`video_analyze` (aux).
+16. MCP client: discovery, OAuth, elicitation (`hermes mcp`, 24 `plugins`/mcp rows).
+17. `cronjob_manage` (needs `scheduler`).
+18. `execute_code` (needs `exec`), `delegate_task` (needs agent subagents).
+19. `image_generate`, `video_generate`, `text_to_speech`, transcription (need provider registry).
+20. Browser stack (`browser_cdp`, `browser_dialog`, `browser_exec`, `browser_vault`), then `computer_use`.
+21. Kanban tools (need kanban store in `sqlite`), `message_agent`/platform tools (need `platforms`).
+
+### `agent` (runtime)
+22. Provider fallback integration, empty-response/truncation/repetition ladders completion.
+23. Subagents (`agent/subagents`), checkpoints and `/rollback`/`/rewind`/`/branch`.
+24. Busy/queue/steer/goal semantics (`/queue`, `/steer`, `/stop`, `/goal`, `/bg`, `/btw`).
+25. Account usage/billing views (`/usage` full, `/billing`, `hermes usage`).
+26. Monitoring, completion notices, verify, LSP diagnostics.
+
+### `sqlite`
+27. Session retention, lineage adoption, rescue, storage limits (`hermes sessions` 22 rows, `/branch`, `/autoprune`).
+28. Gateway stores (response store, run store, delivery ledger tables).
+
+### `scheduler`
+29. Scheduler daemon, delivery, quota/unreachable ladders, jobs with scripts/skills/toolsets (`hermes cron` 15 rows; blocked on `platforms` for delivery).
+
+### `gateway` and `platforms`
+30. Inbound router, session keys, authz/pairing, busy/queue (blocked on tier 0 item 5).
+31. Delivery ledger, chunking, media fetch/cache.
+32. API server remainder: runs store, profile prefix, cron routes (374 gateway routes; 12 partial).
+33. First transports via the trait: telegram, discord, slack, then whatsapp, signal, matrix, email, sms.
+34. Webhooks ingress, MS Graph, remaining platforms.
+
+### `rpc`, clients, `plugins`
+35. `tui_gateway` JSON-RPC over stdio/WS (148 methods; unblocks `ui-tui`, desktop, dashboard).
+36. ACP adapter (`hermes acp`).
+37. Plugin host + manifest + external worker (102 plugin rows; unblocks memory/context-engine plugins, `hermes plugins` 31 rows).
+38. `cli` subcommand backlog that only needs finished rows: config, status, doctor, logs, dump, completion, backup, hooks, tools, memory (each depends on items 1, 2, 6).
+39. `tui` client (needs 35), then `web` dashboard/PTY and desktop.
+40. Ops: installer/update/uninstall, packaging, evals, batch runner, trajectory compressor.
 
 ## Structural problems found
 

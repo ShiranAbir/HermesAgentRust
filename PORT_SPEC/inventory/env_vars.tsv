@@ -9,12 +9,12 @@ env:AA_API_KEY	env_var	scripts/aa_quality_sync.py	none
 env:AI_AGENT	env_var	gateway/run.py (+1 more)	none		
 env:AI_GATEWAY_API_KEY	env_var	hermes_cli/model_setup_flows.py	none		
 env:ALPHA_VANTAGE_KEY	env_var	optional-skills/finance/stocks/scripts/stocks_client.py	none		
-env:ANTHROPIC_API_KEY	env_var	optional-skills/security/godmode/scripts/auto_jailbreak.py	partial	crates/cli/src/auxiliary.rs	name-matched in Rust source; verify behavior
+env:ANTHROPIC_API_KEY	env_var	optional-skills/security/godmode/scripts/auto_jailbreak.py	partial	crates/cli/src/auxiliary.rs	aux client credential lookup only (cli/src/auxiliary.rs); no pool/fallback chain
 env:API_BASE_URL	env_var	optional-skills/mcp/fastmcp/templates/api_wrapper.py	none		
 env:API_SERVER_CORS_ORIGINS	env_var	gateway/config_env.py (+1 more)	none		
-env:API_SERVER_HOST	env_var	gateway/platforms/api_server.py (+2 more)	partial	crates/cli/src/gateway.rs	name-matched in Rust source; verify behavior
-env:API_SERVER_KEY	env_var	gateway/config_env.py (+3 more)	partial	crates/cli/src/gateway.rs	name-matched in Rust source; verify behavior
-env:API_SERVER_PORT	env_var	gateway/platforms/api_server.py (+1 more)	partial	crates/cli/src/gateway.rs	name-matched in Rust source; verify behavior
+env:API_SERVER_HOST	env_var	gateway/platforms/api_server.py (+2 more)	partial	crates/cli/src/gateway.rs	gateway bind host; tests cli/tests/gateway*.rs; API server only
+env:API_SERVER_KEY	env_var	gateway/config_env.py (+3 more)	partial	crates/cli/src/gateway.rs	gateway bearer auth; tests cli/tests/gateway*.rs
+env:API_SERVER_PORT	env_var	gateway/platforms/api_server.py (+1 more)	partial	crates/cli/src/gateway.rs	gateway bind port; tests cli/tests/gateway*.rs
 env:API_TIMEOUT_SECONDS	env_var	optional-skills/mcp/fastmcp/templates/api_wrapper.py	none		
 env:API_TOKEN	env_var	optional-skills/mcp/fastmcp/templates/api_wrapper.py	none		
 env:APPDATA	env_var	approval/detection/home_fold.py (+1 more)	none		
@@ -98,12 +98,12 @@ env:EMAIL_SMTP_PORT	env_var	.env.example	none
 env:EVENT_NAME	env_var	scripts/ci/classify_changes.py	none		
 env:EVM_RPC_URL	env_var	optional-skills/blockchain/evm/scripts/evm_client.py	none		
 env:EVOLVER_MODEL	env_var	optional-skills/research/darwinian-evolver/scripts/parrot_openrouter.py (+1 more)	none		
-env:EXA_API_KEY	env_var	.env.example	partial	crates/cli/src/web.rs	name-matched in Rust source; verify behavior
+env:EXA_API_KEY	env_var	.env.example	partial	crates/cli/src/web.rs	web backend key (config/src/web.rs, cli/src/web.rs)
 env:FAL_IMAGE_MODEL	env_var	tools/image_generation_tool.py	none		
 env:FAL_KEY	env_var	.env.example	none		
 env:FAL_VIDEO_MODEL	env_var	plugins/video_gen/fal/__init__.py	none		
 env:FFMPEG_PATH	env_var	plugins/platforms/discord/ffmpeg_utils.py	none		
-env:FIRECRAWL_API_KEY	env_var	.env.example	partial	crates/cli/src/web.rs	name-matched in Rust source; verify behavior
+env:FIRECRAWL_API_KEY	env_var	.env.example	partial	crates/cli/src/web.rs	web backend key; no firecrawl crawl/browser features
 env:FIRECRAWL_BROWSER_TTL	env_var	plugins/browser/firecrawl/provider.py	none		
 env:FIREWORKS_API_KEY	env_var	.env.example	none		
 env:GATEWAY_ALLOW_ALL_USERS	env_var	.env.example (+2 more)	none		
@@ -163,7 +163,7 @@ env:HERMES_ACCEPT_HOOKS	env_var	hermes_cli/main.py	none
 env:HERMES_ACTION_ID	env_var	hermes_cli/update_cmd_maint.py (+1 more)	none		
 env:HERMES_AGENT	env_var	gateway/run.py (+1 more)	none		
 env:HERMES_AGENT_TIMEOUT	env_var	tui_gateway/hosted_room_service.py	none		
-env:HERMES_ALLOW_PRIVATE_URLS	env_var	utils/url_safety.py	partial	crates/cli/src/web.rs	name-matched in Rust source; verify behavior
+env:HERMES_ALLOW_PRIVATE_URLS	env_var	utils/url_safety.py	partial	crates/cli/src/web.rs	web SSRF policy override (web/safety.rs); not applied to browser tools (none exist)
 env:HERMES_ALLOW_ROOT_GATEWAY	env_var	hermes_cli/gateway.py	none		
 env:HERMES_API_CALL_STALE_TIMEOUT	env_var	run_agent.py	none		
 env:HERMES_ARCHIVE_TAG	env_var	scripts/bundles/release_artifacts.py (+1 more)	none		
@@ -228,7 +228,7 @@ env:HERMES_GATEWAY_PLATFORM_CONNECT_TIMEOUT	env_var	gateway/run.py (+1 more)	non
 env:HERMES_GATEWAY_SESSION	env_var	agent/managed_worker.py	none		
 env:HERMES_GATEWAY_START_WINDOW_S	env_var	hermes_cli/gateway.py	none		
 env:HERMES_GWS_BIN	env_var	skills/productivity/google-workspace/scripts/google_api.py	none		
-env:HERMES_HOME	env_var	gateway/hosted_room_peer.py (+45 more)	partial	crates/cli/src/credentials.rs	name-matched in Rust source; verify behavior
+env:HERMES_HOME	env_var	gateway/hosted_room_peer.py (+45 more)	partial	crates/cli/src/credentials.rs	profile/credential root (config/src/credentials.rs); profile layering partial
 env:HERMES_HOME_MODE	env_var	hermes_constants.py	none		
 env:HERMES_HOSTING	env_var	hermes_cli/observability/shared_metrics_install.py (+1 more)	none		
 env:HERMES_HUMAN_DELAY_MAX_MS	env_var	.env.example	none		
@@ -239,7 +239,7 @@ env:HERMES_IGNORE_USER_CONFIG	env_var	hermes_cli/config_backend.py (+1 more)	non
 env:HERMES_INFERENCE_MODEL	env_var	acp_adapter/gateway_server.py (+1 more)	none		
 env:HERMES_INFERENCE_PROVIDER	env_var	acp_adapter/gateway_server.py (+4 more)	none		
 env:HERMES_INSTALL_ROOT	env_var	pm/paths.py	none		
-env:HERMES_INSTALL_STATE_DIR	env_var	pm/environments.py	partial	crates/cli/src/credentials.rs	name-matched in Rust source; verify behavior
+env:HERMES_INSTALL_STATE_DIR	env_var	pm/environments.py	partial	crates/cli/src/credentials.rs	read in credentials.rs only; no installer/state-dir consumer
 env:HERMES_INTERACTIVE	env_var	cli.py (+2 more)	none		
 env:HERMES_ISO_CERTIFY_SYNTH_TURN	env_var	tui_gateway/synthetic_turn.py	none		
 env:HERMES_KANBAN_ATTACHMENTS_ROOT	env_var	gateway/platforms/base_kanban_media.py	none		
@@ -258,7 +258,7 @@ env:HERMES_LANGUAGE	env_var	agent/i18n.py	none
 env:HERMES_LOCAL_STT_COMMAND	env_var	hermes_cli/nous_subscription.py	none		
 env:HERMES_MACHINE_ID	env_var	cron/jobs.py	none		
 env:HERMES_MANAGED	env_var	hermes_constants.py	none		
-env:HERMES_MANAGED_DIR	env_var	hermes_cli/doctor_config.py (+1 more)	partial	crates/cli/src/credentials.rs	name-matched in Rust source; verify behavior
+env:HERMES_MANAGED_DIR	env_var	hermes_cli/doctor_config.py (+1 more)	partial	crates/cli/src/credentials.rs	read in credentials.rs only; no managed-install behavior
 env:HERMES_MATRIX_TEXT_BATCH_DELAY_SECONDS	env_var	plugins/platforms/matrix/adapter.py	none		
 env:HERMES_MATRIX_TEXT_BATCH_SPLIT_DELAY_SECONDS	env_var	plugins/platforms/matrix/adapter.py	none		
 env:HERMES_MAX_ITERATIONS	env_var	gateway/run.py (+2 more)	none		
@@ -287,7 +287,7 @@ env:HERMES_PERF_LOG	env_var	scripts/profile-tui.py	none
 env:HERMES_PERF_NODE	env_var	scripts/profile-tui.py	none		
 env:HERMES_PET_IMAGE_PROVIDER	env_var	agent/pet/generate/imagegen.py	none		
 env:HERMES_PET_REFERENCE_MAX_BYTES	env_var	tui_gateway/server.py	none		
-env:HERMES_PLATFORM	env_var	agent/prompt_builder.py (+6 more)	partial	crates/cli/src/skills_list.rs	name-matched in Rust source; verify behavior
+env:HERMES_PLATFORM	env_var	agent/prompt_builder.py (+6 more)	partial	crates/cli/src/skills_list.rs	only skills_list.rs platform filter
 env:HERMES_PLUGIN_HOST_LOG_LEVEL	env_var	hermes_cli/plugin_host_child.py	none		
 env:HERMES_PLUGIN_PAYLOAD_MAX_CHARS	env_var	agent/api_request_hooks.py	none		
 env:HERMES_PORTAL_BASE_URL	env_var	hermes_cli/auth_nous.py (+1 more)	none		
@@ -307,7 +307,7 @@ env:HERMES_SERVE_HEADLESS	env_var	hermes_cli/main.py (+3 more)	none
 env:HERMES_SERVE_WATCHDOG_POLL_S	env_var	hermes_cli/web_server_lifecycle.py	none		
 env:HERMES_SESSION_ID	env_var	acp_adapter/server.py (+4 more)	none		
 env:HERMES_SESSION_KEY	env_var	tools/kanban_tools.py (+1 more)	none		
-env:HERMES_SESSION_PLATFORM	env_var	agent/prompt_builder.py (+1 more)	partial	crates/cli/src/skills_list.rs	name-matched in Rust source; verify behavior
+env:HERMES_SESSION_PLATFORM	env_var	agent/prompt_builder.py (+1 more)	partial	crates/cli/src/skills_list.rs	only skills_list.rs platform filter; no gateway session platform context
 env:HERMES_SESSION_SOURCE	env_var	agent/background_review.py (+3 more)	none		
 env:HERMES_SESSION_SOURCE_EXPLICIT	env_var	hermes_cli/main.py	none		
 env:HERMES_SHARED_AUTH_DIR	env_var	hermes_cli/auth_nous.py (+1 more)	none		
@@ -359,10 +359,10 @@ env:HERMES_VOICE_TTS	env_var	tui_gateway/methods_voice.py	none
 env:HERMES_WEB_DIST	env_var	hermes_cli/main.py (+2 more)	none		
 env:HERMES_WRITE_SAFE_ROOT	env_var	agent/file_safety.py	none		
 env:HERMES_XAI_BASE_URL	env_var	hermes_cli/auth_xai.py (+1 more)	none		
-env:HERMES_YOLO_MODE	env_var	approval/gate.py (+3 more)	partial	crates/cli/src/write_file.rs	name-matched in Rust source; verify behavior
+env:HERMES_YOLO_MODE	env_var	approval/gate.py (+3 more)	partial	crates/cli/src/write_file.rs	write_file approval bypass (write_file.rs); other consumers per parity.md only
 env:HF_BASE_URL	env_var	.env.example	none		
 env:HF_TOKEN	env_var	.env.example (+1 more)	none		
-env:HOME	env_var	agent/acp_client.py (+10 more)	partial	crates/cli/src/interactive.rs	name-matched in Rust source; verify behavior
+env:HOME	env_var	agent/acp_client.py (+10 more)	none		incidental OS read, not upstream hermes behavior; was name-matched only
 env:HYPERLIQUID_API_URL	env_var	.env.example	none		
 env:HYPERLIQUID_USER_ADDRESS	env_var	.env.example	none		
 env:IMAGE_TOOLS_DEBUG	env_var	.env.example	none		
@@ -429,21 +429,21 @@ env:OAUTHLIB_RELAX_TOKEN_SCOPE	env_var	plugins/platforms/google_chat/oauth.py (+
 env:OLLAMA_API_KEY	env_var	.env.example	none		
 env:OLLAMA_BASE_URL	env_var	.env.example	none		
 env:OMO_AST_GREP_SG_PATH	env_var	optional-skills/software-development/ast-grep/scripts/ast_grep_helper.py	none		
-env:OPENAI_API_KEY	env_var	hermes_cli/cli_init_mixin.py (+3 more)	partial	crates/cli/src/auxiliary.rs	name-matched in Rust source; verify behavior
-env:OPENAI_BASE_URL	env_var	agent/auxiliary_client.py (+7 more)	partial	crates/cli/src/auxiliary.rs	name-matched in Rust source; verify behavior
+env:OPENAI_API_KEY	env_var	hermes_cli/cli_init_mixin.py (+3 more)	partial	crates/cli/src/auxiliary.rs	aux client credential lookup only; no pools
+env:OPENAI_BASE_URL	env_var	agent/auxiliary_client.py (+7 more)	partial	crates/cli/src/auxiliary.rs	aux client base URL only
 env:OPENCODE_GO_API_KEY	env_var	.env.example	none		
 env:OPENCODE_GO_BASE_URL	env_var	.env.example	none		
 env:OPENCODE_ZEN_API_KEY	env_var	.env.example	none		
 env:OPENCODE_ZEN_BASE_URL	env_var	.env.example	none		
 env:OPENCORPORATES_API_TOKEN	env_var	optional-skills/research/osint-investigation/scripts/fetch_opencorporates.py	none		
-env:OPENROUTER_API_KEY	env_var	.env.example (+8 more)	partial	crates/cli/src/auxiliary.rs	name-matched in Rust source; verify behavior
-env:OPENROUTER_BASE_URL	env_var	hermes_cli/cli_init_mixin.py	partial	crates/cli/src/providers.rs	name-matched in Rust source; verify behavior
+env:OPENROUTER_API_KEY	env_var	.env.example (+8 more)	partial	crates/cli/src/auxiliary.rs	aux client credential lookup only
+env:OPENROUTER_BASE_URL	env_var	hermes_cli/cli_init_mixin.py	partial	crates/cli/src/providers.rs	read in providers.rs default route; no registry catalog
 env:OP_SERVICE_ACCOUNT_TOKEN	env_var	hermes_cli/env_loader.py	none		
 env:OSC7577_TOKEN	env_var	hermes_cli/terminal_notify.py	none		
 env:OSV_CHECK_CACHE_TTL	env_var	tools/mcp/osv_check.py	none		
 env:OSV_ENDPOINT	env_var	tools/mcp/osv_check.py	none		
-env:PARALLEL_API_KEY	env_var	.env.example	partial	crates/cli/src/web.rs	name-matched in Rust source; verify behavior
-env:PATH	env_var	browser/lightpanda.py (+17 more)	partial	crates/cli/src/lint.rs	name-matched in Rust source; verify behavior
+env:PARALLEL_API_KEY	env_var	.env.example	partial	crates/cli/src/web.rs	web backend key
+env:PATH	env_var	browser/lightpanda.py (+17 more)	none		incidental OS read (lint.rs tool lookup); was name-matched only
 env:PATHEXT	env_var	hermes_cli/kanban_db_dispatch.py (+2 more)	none		
 env:PDD_AGE_IDENTITY	env_var	optional-skills/security/unbroker/scripts/paths.py	none		
 env:PDD_DATA_DIR	env_var	optional-skills/security/unbroker/scripts/paths.py	none		
@@ -553,7 +553,7 @@ env:TERMINAL_SSH_HOST	env_var	.env.example (+3 more)	none
 env:TERMINAL_SSH_KEY	env_var	.env.example	none		
 env:TERMINAL_SSH_PORT	env_var	.env.example (+1 more)	none		
 env:TERMINAL_SSH_USER	env_var	.env.example (+2 more)	none		
-env:TERMINAL_TIMEOUT	env_var	.env.example (+3 more)	partial	crates/cli/src/terminal/background.rs	name-matched in Rust source; verify behavior
+env:TERMINAL_TIMEOUT	env_var	.env.example (+3 more)	partial	crates/cli/src/terminal/background.rs	only the background-process wait cap (terminal/background.rs); not the foreground terminal timeout
 env:TERMINAL_VERCEL_IMAGE	env_var	hermes_cli/status.py	none		
 env:TERMINAL_VERCEL_RUNTIME	env_var	hermes_cli/doctor_tools.py (+1 more)	none		
 env:TERMUX_APT_GPG_PASSPHRASE	env_var	scripts/termux/stage_apt_repo.py	none		
@@ -575,7 +575,7 @@ env:USDA_API_KEY	env_var	optional-skills/health/fitness-nutrition/scripts/nutrit
 env:USER	env_var	hermes_cli/auth_device_flow.py (+5 more)	none		
 env:USERDOMAIN	env_var	hermes_cli/gateway_windows.py	none		
 env:USERNAME	env_var	hermes_cli/gateway_windows.py	none		
-env:USERPROFILE	env_var	approval/detection/home_fold.py (+2 more)	partial	crates/cli/src/web/policy.rs	name-matched in Rust source; verify behavior
+env:USERPROFILE	env_var	approval/detection/home_fold.py (+2 more)	none		incidental OS read (web/policy.rs path expansion); was name-matched only
 env:UV_CACHE_DIR	env_var	scripts/bundles/native.py	none		
 env:VERCEL_OIDC_TOKEN	env_var	hermes_cli/config_show.py (+1 more)	none		
 env:VERCEL_PROJECT_ID	env_var	hermes_cli/config_show.py	none		

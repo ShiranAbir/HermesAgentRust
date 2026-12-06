@@ -77,10 +77,10 @@ toolset-tool:desktop_ui/set_theme	toolset_tool	tools/toolsets.py	none
 toolset-tool:desktop_ui/show_tip	toolset_tool	tools/toolsets.py	none		
 toolset-tool:discord/discord	toolset_tool	tools/toolsets.py	none		
 toolset-tool:discord_admin/discord_admin	toolset_tool	tools/toolsets.py	none		
-toolset-tool:file/patch	toolset_tool	tools/toolsets.py	partial	crates/cli/src/tools.rs	
-toolset-tool:file/read_file	toolset_tool	tools/toolsets.py	partial	crates/cli/src/tools.rs	
-toolset-tool:file/search_files	toolset_tool	tools/toolsets.py	partial	crates/cli/src/tools.rs	
-toolset-tool:file/write_file	toolset_tool	tools/toolsets.py	partial	crates/cli/src/tools.rs	
+toolset-tool:file/patch	toolset_tool	tools/toolsets.py	partial	crates/cli/src/tools.rs	hard-coded Toolset enum in cli/src/tools.rs; no registry, upstream includes/composition not modelled
+toolset-tool:file/read_file	toolset_tool	tools/toolsets.py	partial	crates/cli/src/tools.rs	hard-coded Toolset enum in cli/src/tools.rs; no registry, upstream includes/composition not modelled
+toolset-tool:file/search_files	toolset_tool	tools/toolsets.py	partial	crates/cli/src/tools.rs	hard-coded Toolset enum in cli/src/tools.rs; no registry, upstream includes/composition not modelled
+toolset-tool:file/write_file	toolset_tool	tools/toolsets.py	partial	crates/cli/src/tools.rs	hard-coded Toolset enum in cli/src/tools.rs; no registry, upstream includes/composition not modelled
 toolset-tool:hermes-api-server/browser_cdp	toolset_tool	tools/toolsets.py	none		
 toolset-tool:hermes-api-server/browser_dialog	toolset_tool	tools/toolsets.py	none		
 toolset-tool:hermes-api-server/browser_exec	toolset_tool	tools/toolsets.py	none		
@@ -604,25 +604,25 @@ toolset-tool:hermes-whatsapp/web_extract	toolset_tool	tools/toolsets.py	none
 toolset-tool:hermes-whatsapp/web_search	toolset_tool	tools/toolsets.py	none		
 toolset-tool:hermes-whatsapp/write_file	toolset_tool	tools/toolsets.py	none		
 toolset-tool:image_gen/image_generate	toolset_tool	tools/toolsets.py	none		
-toolset-tool:memory/memory	toolset_tool	tools/toolsets.py	partial	crates/cli/src/tools.rs	
+toolset-tool:memory/memory	toolset_tool	tools/toolsets.py	partial	crates/cli/src/tools.rs	hard-coded Toolset enum in cli/src/tools.rs; no registry, upstream includes/composition not modelled
 toolset-tool:onboarding/setup_beat	toolset_tool	tools/toolsets.py	none		
 toolset-tool:project/desktop_project	toolset_tool	tools/toolsets.py	none		
 toolset-tool:search/web_search	toolset_tool	tools/toolsets.py	none		
 toolset-tool:session_search/session_search	toolset_tool	tools/toolsets.py	none		
-toolset-tool:skills/skill_manage	toolset_tool	tools/toolsets.py	partial	crates/cli/src/tools.rs	
-toolset-tool:skills/skill_view	toolset_tool	tools/toolsets.py	partial	crates/cli/src/tools.rs	
-toolset-tool:skills/skills_list	toolset_tool	tools/toolsets.py	partial	crates/cli/src/tools.rs	
-toolset-tool:terminal/process_manage	toolset_tool	tools/toolsets.py	partial	crates/cli/src/tools.rs	
-toolset-tool:terminal/terminal	toolset_tool	tools/toolsets.py	partial	crates/cli/src/tools.rs	
-toolset-tool:todo/todo_list	toolset_tool	tools/toolsets.py	partial	crates/cli/src/tools.rs	
+toolset-tool:skills/skill_manage	toolset_tool	tools/toolsets.py	partial	crates/cli/src/tools.rs	hard-coded Toolset enum in cli/src/tools.rs; no registry, upstream includes/composition not modelled
+toolset-tool:skills/skill_view	toolset_tool	tools/toolsets.py	partial	crates/cli/src/tools.rs	hard-coded Toolset enum in cli/src/tools.rs; no registry, upstream includes/composition not modelled
+toolset-tool:skills/skills_list	toolset_tool	tools/toolsets.py	partial	crates/cli/src/tools.rs	hard-coded Toolset enum in cli/src/tools.rs; no registry, upstream includes/composition not modelled
+toolset-tool:terminal/process_manage	toolset_tool	tools/toolsets.py	partial	crates/cli/src/tools.rs	hard-coded Toolset enum in cli/src/tools.rs; no registry, upstream includes/composition not modelled
+toolset-tool:terminal/terminal	toolset_tool	tools/toolsets.py	partial	crates/cli/src/tools.rs	hard-coded Toolset enum in cli/src/tools.rs; no registry, upstream includes/composition not modelled
+toolset-tool:todo/todo_list	toolset_tool	tools/toolsets.py	partial	crates/cli/src/tools.rs	hard-coded Toolset enum in cli/src/tools.rs; no registry, upstream includes/composition not modelled
 toolset-tool:tts/text_to_speech	toolset_tool	tools/toolsets.py	none		
 toolset-tool:video/video_analyze	toolset_tool	tools/toolsets.py	none		
 toolset-tool:video_gen/video_generate	toolset_tool	tools/toolsets.py	none		
 toolset-tool:video_gen/xai_video_edit	toolset_tool	tools/toolsets.py	none		
 toolset-tool:video_gen/xai_video_extend	toolset_tool	tools/toolsets.py	none		
 toolset-tool:vision/vision_analyze	toolset_tool	tools/toolsets.py	none		
-toolset-tool:web/web_extract	toolset_tool	tools/toolsets.py	partial	crates/cli/src/tools.rs	
-toolset-tool:web/web_search	toolset_tool	tools/toolsets.py	partial	crates/cli/src/tools.rs	
+toolset-tool:web/web_extract	toolset_tool	tools/toolsets.py	partial	crates/cli/src/tools.rs	hard-coded Toolset enum in cli/src/tools.rs; no registry, upstream includes/composition not modelled
+toolset-tool:web/web_search	toolset_tool	tools/toolsets.py	partial	crates/cli/src/tools.rs	hard-coded Toolset enum in cli/src/tools.rs; no registry, upstream includes/composition not modelled
 toolset-tool:x_search/x_search	toolset_tool	tools/toolsets.py	none		
 toolset:bot_room	toolset	tools/toolsets.py	none		
 toolset:browser	toolset	tools/toolsets.py	none		
@@ -639,7 +639,7 @@ toolset:delegation	toolset	tools/toolsets.py	none
 toolset:desktop_ui	toolset	tools/toolsets.py	none		
 toolset:discord	toolset	tools/toolsets.py	none		
 toolset:discord_admin	toolset	tools/toolsets.py	none		
-toolset:file	toolset	tools/toolsets.py	partial	crates/cli/src/tools.rs	
+toolset:file	toolset	tools/toolsets.py	partial	crates/cli/src/tools.rs	hard-coded Toolset enum in cli/src/tools.rs; no registry, upstream includes/composition not modelled
 toolset:hermes-acp	toolset	tools/toolsets.py	none		
 toolset:hermes-api-server	toolset	tools/toolsets.py	none		
 toolset:hermes-bluebubbles	toolset	tools/toolsets.py	none		
@@ -658,18 +658,18 @@ toolset:hermes-webhook	toolset	tools/toolsets.py	none
 toolset:hermes-whatsapp	toolset	tools/toolsets.py	none		
 toolset:image_gen	toolset	tools/toolsets.py	none		
 toolset:kanban	toolset	tools/toolsets.py	none		
-toolset:memory	toolset	tools/toolsets.py	partial	crates/cli/src/tools.rs	
+toolset:memory	toolset	tools/toolsets.py	partial	crates/cli/src/tools.rs	hard-coded Toolset enum in cli/src/tools.rs; no registry, upstream includes/composition not modelled
 toolset:onboarding	toolset	tools/toolsets.py	none		
 toolset:project	toolset	tools/toolsets.py	none		
 toolset:safe	toolset	tools/toolsets.py	none		
 toolset:search	toolset	tools/toolsets.py	none		
 toolset:session_search	toolset	tools/toolsets.py	none		
-toolset:skills	toolset	tools/toolsets.py	partial	crates/cli/src/tools.rs	
-toolset:terminal	toolset	tools/toolsets.py	partial	crates/cli/src/tools.rs	
-toolset:todo	toolset	tools/toolsets.py	partial	crates/cli/src/tools.rs	
+toolset:skills	toolset	tools/toolsets.py	partial	crates/cli/src/tools.rs	hard-coded Toolset enum in cli/src/tools.rs; no registry, upstream includes/composition not modelled
+toolset:terminal	toolset	tools/toolsets.py	partial	crates/cli/src/tools.rs	hard-coded Toolset enum in cli/src/tools.rs; no registry, upstream includes/composition not modelled
+toolset:todo	toolset	tools/toolsets.py	partial	crates/cli/src/tools.rs	hard-coded Toolset enum in cli/src/tools.rs; no registry, upstream includes/composition not modelled
 toolset:tts	toolset	tools/toolsets.py	none		
 toolset:video	toolset	tools/toolsets.py	none		
 toolset:video_gen	toolset	tools/toolsets.py	none		
 toolset:vision	toolset	tools/toolsets.py	none		
-toolset:web	toolset	tools/toolsets.py	partial	crates/cli/src/tools.rs	
+toolset:web	toolset	tools/toolsets.py	partial	crates/cli/src/tools.rs	hard-coded Toolset enum in cli/src/tools.rs; no registry, upstream includes/composition not modelled
 toolset:x_search	toolset	tools/toolsets.py	none		
