@@ -419,14 +419,44 @@ impl Repl {
                 Ok(Flow::Continue)
             }
             "new" => {
-                let title = without_skip_tokens(args);
-                self.new_session().await?;
-                if !title.is_empty() {
-                    eprintln!(
-                        "Session titles are not supported by this port yet; ignoring the title."
-                    );
+                let requested = without_skip_tokens(args);
+                let mut title = None;
+                let mut title_warning = None;
+                if !requested.is_empty() {
+                    match sanitize_title(&requested) {
+                        Err(error) => title_warning = Some(format!("⚠️ Title rejected: {error}")),
+                        Ok(cleaned) if cleaned.is_empty() => {
+                            title_warning = Some(
+                                "⚠️ Title is empty after cleanup — session started untitled."
+                                    .to_owned(),
+                            );
+                        }
+                        Ok(cleaned) => {
+                            if let Some(existing_id) = self
+                                .session
+                                .any_title_owner(cleaned.clone())
+                                .await
+                                .map_err(anyhow::Error::from_boxed)?
+                            {
+                                title_warning = Some(format!(
+                                    "⚠️ Title '{cleaned}' is already in use by session {existing_id} — session started untitled."
+                                ));
+                            } else {
+                                title = Some(cleaned);
+                            }
+                        }
+                    }
                 }
-                say(self.json, "(^_^)v New session started!");
+                self.new_session().await?;
+                if let Some(warning) = title_warning {
+                    say(self.json, &format!("  {warning}"));
+                }
+                if let Some(title) = title {
+                    self.pending_title = Some(title.clone());
+                    say(self.json, &format!("(^_^)v New session started: {title}"));
+                } else {
+                    say(self.json, "(^_^)v New session started!");
+                }
                 Ok(Flow::Continue)
             }
             "clear" => {

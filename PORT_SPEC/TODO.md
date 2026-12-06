@@ -68,6 +68,9 @@ Track the port against Nous Research Hermes Agent at
       - [x] Port `/title`: show the active session ID and title, sanitize and
         queue titles before the first turn, save after its first message, and
         reject duplicate titles.
+      - [x] Port `/new <title>` and `/reset <title>`: strip inline skip tokens,
+        sanitize and queue valid titles for the new session, and start untitled
+        with the upstream warning when a title is invalid or already used.
       - [ ] Port the TUI and multi-line input.
       - [x] Wire the gateway approval transport: streamed chat turns emit
         `approval.request` and take answers at `POST /v1/runs/{id}/approval`;

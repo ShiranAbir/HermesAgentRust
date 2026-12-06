@@ -273,6 +273,74 @@ fn title_can_be_set_before_first_turn_and_is_sanitized_and_unique() {
 }
 
 #[test]
+fn new_and_reset_accept_sanitized_session_titles_and_skip_tokens() {
+    let fixture = Fixture::new("{}\n");
+    let replies = fixture.replies(&[text("first answer"), text("second answer")]);
+    let output = fixture.run(
+        &replies,
+        false,
+        "/new --yes Sprint\u{200b} planning\nfirst\n/reset NOW Roadmap plan\nsecond\n",
+    );
+    let out = stdout(&output);
+    assert!(
+        out.contains("New session started: Sprint planning"),
+        "{out}"
+    );
+    assert!(out.contains("New session started: Roadmap plan"), "{out}");
+    assert!(
+        out.contains("Session title applied: Sprint planning"),
+        "{out}"
+    );
+    assert!(out.contains("Session title applied: Roadmap plan"), "{out}");
+    let ids = Fixture::sessions(&output);
+    assert_eq!(ids.len(), 2);
+    let titles: Vec<String> = ids
+        .iter()
+        .map(|id| {
+            fixture
+                .database()
+                .query_row(
+                    "SELECT title FROM session_metadata WHERE session_id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(titles, ["Sprint planning", "Roadmap plan"]);
+}
+
+#[test]
+fn new_title_conflict_or_validation_failure_starts_untitled() {
+    let fixture = Fixture::new("{}\n");
+    let replies = fixture.replies(&[text("one"), text("two"), text("three")]);
+    let too_long = "x".repeat(101);
+    let input = format!("/title Used\none\n/new Used\ntwo\n/new {too_long}\nthree\n");
+    let output = fixture.run(&replies, false, &input);
+    let out = stdout(&output);
+    assert!(
+        out.contains("already in use by session") && out.contains("session started untitled."),
+        "{out}"
+    );
+    assert!(
+        out.contains("Title rejected: Title too long (101 chars, max 100)"),
+        "{out}"
+    );
+    assert_eq!(out.matches("New session started!").count(), 2, "{out}");
+    let ids = Fixture::sessions(&output);
+    assert_eq!(ids.len(), 3);
+    let title_count: i64 = fixture
+        .database()
+        .query_row(
+            "SELECT COUNT(*) FROM session_metadata WHERE title IS NOT NULL AND title != ''",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(title_count, 1);
+}
+
+#[test]
 fn new_resets_session_approval_grants() {
     let fixture = Fixture::new("{}\n");
     let replies = fixture.replies(&[

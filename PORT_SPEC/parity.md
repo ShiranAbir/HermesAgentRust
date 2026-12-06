@@ -486,9 +486,13 @@ gateway-only notice match `process_command`. Ported, with upstream strings from
 - `/help [filter|skills]` renders the boxed header and `-- Section --` rows
   (`usage:` and `alias for` suffixes, the Context and Background sub-groups) for
   the ported commands only; `/help skills` always reports no skill commands.
-- `/new [name]` and `/reset`: a fresh session ID, empty history, reset
+- `/new [title]` and `/reset`: a fresh session ID, empty history, reset
   per-session approval grants, and a system prompt rebuilt from the current
-  memory and persona. `now`, `--yes` and `-y` are accepted and ignored.
+  memory and persona. `now`, `--yes` and `-y` are removed wherever they occur
+  among the arguments, case-insensitively. A valid title is sanitized, checked
+  for duplicates, queued until the first message creates the session row, and
+  then saved; invalid, empty-after-cleanup, or conflicting titles start the
+  session untitled with the upstream warning.
   `/clear` does the same and prints the fresh-start line (and clears a terminal).
 - `/history`: the boxed conversation view with 400-character previews, tool
   messages collapsed into `[Tools]`, and the tool-call count for text-less
@@ -517,8 +521,7 @@ cargo test --locked -p hermes-cli --test slash_commands
 
 Gaps: every other registry command prints a notice and is not sent to the
 model, notably `/retry` and `/undo` (they need upstream's soft-delete rewind
-of stored rows, which the Rust store does not have), `/new <name>` (its title
-argument is still ignored), `/model <name>` switching and the
+of stored rows, which the Rust store does not have), `/model <name>` switching and the
 picker, `/approvals <mode>` persistence, `/yolo`, `/memory` (no pending-write
 review gate), `/status`, `/context`, `/save`, `/rewind`, `/branch`, `/resume`,
 `/version` and the rest. `/compress here [N]`, a focus topic and `--preview`

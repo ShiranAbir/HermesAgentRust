@@ -1406,6 +1406,22 @@ impl SqliteSession {
         .await?
     }
 
+    /// Find any session that owns this exact title, including the current session.
+    pub async fn any_title_owner(&self, title: String) -> Result<Option<String>, AdapterError> {
+        let path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let connection = connect(&path)?;
+            Ok(connection
+                .query_row(
+                    "SELECT session_id FROM session_metadata WHERE title = ?1 LIMIT 1",
+                    [title],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        })
+        .await?
+    }
+
     pub async fn open(root: PathBuf, id: SessionId, resume: bool) -> Result<Self, AdapterError> {
         tokio::task::spawn_blocking(move || {
             let (root, lock_dir) = prepare_profile_layout(&root)?;
