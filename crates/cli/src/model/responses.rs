@@ -19,7 +19,7 @@ use super::{UsageMode, model_endpoint, read_response, report_normalized_usage, r
 pub struct Responses {
     client: Client,
     endpoint: Url,
-    model: String,
+    pub(super) model: String,
     key: Option<String>,
     tools: Vec<Value>,
     stream: bool,

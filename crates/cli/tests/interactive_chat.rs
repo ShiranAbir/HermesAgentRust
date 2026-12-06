@@ -172,17 +172,6 @@ fn exit_and_quit_stop_before_later_input() {
 }
 
 #[test]
-fn unsupported_slash_commands_are_not_sent_to_the_model() {
-    let fixture = Fixture::new("{}\n");
-    let replies = fixture.replies(&[text("ok")]);
-    let output = fixture.run(&replies, false, "/help\nreal\n");
-    assert!(String::from_utf8_lossy(&output.stderr).contains("/help is not supported"));
-    let messages = fixture.transcript(&Fixture::session(&output));
-    assert_eq!(messages[0]["content"], "real");
-    assert_eq!(messages.len(), 2);
-}
-
-#[test]
 fn empty_stdin_exits_cleanly_without_a_session() {
     let fixture = Fixture::new("{}\n");
     let replies = fixture.replies(&[text("unused")]);

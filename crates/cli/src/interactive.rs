@@ -8,7 +8,7 @@
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -17,7 +17,9 @@ use hermes_runtime::approval::{
     ApprovalPrompt, ApprovalRequest, ApprovalScope, PromptChoice, SessionApprovals,
 };
 use hermes_runtime::compaction::CompactionPolicy;
-use hermes_runtime::{AdapterError, ApprovalDecision, Session, ToolDispatcher, ToolPreparation};
+use hermes_runtime::{
+    AdapterError, ApprovalDecision, Model, Session, ToolDispatcher, ToolPreparation,
+};
 use hermes_sqlite::{SqliteApprovalGrants, SqliteSession};
 use tokio::sync::{Mutex, mpsc};
 
@@ -218,54 +220,625 @@ pub struct Setup {
     pub json: bool,
 }
 
-enum Command {
-    Exit,
-    Unsupported(String),
+/// Slash command output goes to stdout like upstream's `print`, or to stderr under
+/// `--json` so the event stream stays parseable.
+fn say(json: bool, text: &str) {
+    if json {
+        eprintln!("{text}");
+    } else {
+        println!("{text}");
+    }
 }
 
-/// Classic CLI slash commands. Only the exit aliases are ported.
-fn command(line: &str) -> Option<Command> {
-    let rest = line.strip_prefix('/')?;
-    let name = rest.split_whitespace().next()?.to_lowercase();
-    // A path such as `/tmp/x` is a message, not a command.
-    if name.contains('/') {
-        return None;
+enum Flow {
+    Continue,
+    Exit { delete: bool },
+}
+
+struct Repl {
+    root: PathBuf,
+    session: SqliteSession,
+    model: ChatModel,
+    tools: InteractiveTools,
+    grants: Arc<SqliteApprovalGrants>,
+    timeout: Duration,
+    max_model_calls: usize,
+    compaction: Option<CompactionPolicy>,
+    json: bool,
+    started: Instant,
+    /// Upstream builds its agent on the first message; `/usage` and `/compress` say so before.
+    agent_started: bool,
+}
+
+/// `_split_destructive_skip`: the argument text minus the `now` / `--yes` / `-y` tokens.
+fn without_skip_tokens(args: &str) -> String {
+    args.split_whitespace()
+        .filter(|token| !matches!(token.to_lowercase().as_str(), "now" | "--yes" | "-y"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `format_duration_compact`.
+fn duration_compact(seconds: f64) -> String {
+    if seconds < 60.0 {
+        return format!("{seconds:.0}s");
     }
-    Some(match name.as_str() {
-        "quit" | "exit" if rest.split_whitespace().count() == 1 => Command::Exit,
-        _ => Command::Unsupported(name),
-    })
+    let minutes = seconds / 60.0;
+    if minutes < 60.0 {
+        return format!("{minutes:.0}m");
+    }
+    let hours = minutes / 60.0;
+    if hours < 24.0 {
+        let remaining = (minutes % 60.0) as u64;
+        return if remaining == 0 {
+            format!("{}h", hours as u64)
+        } else {
+            format!("{}h {remaining}m", hours as u64)
+        };
+    }
+    format!("{:.1}d", hours / 24.0)
+}
+
+fn preview(text: &str, limit: usize) -> (String, &'static str) {
+    if text.chars().count() > limit {
+        (text.chars().take(limit).collect(), "...")
+    } else {
+        (text.to_owned(), "")
+    }
+}
+
+impl Repl {
+    async fn dispatch(
+        &mut self,
+        def: &'static crate::slash_registry::CommandDef,
+        line: &str,
+    ) -> Result<Flow> {
+        let args = line
+            .split_once(char::is_whitespace)
+            .map_or("", |(_, rest)| rest.trim());
+        match def.name {
+            "quit" => {
+                let args = args.to_lowercase();
+                match args.as_str() {
+                    "" => Ok(Flow::Exit { delete: false }),
+                    "--delete" | "-d" => Ok(Flow::Exit { delete: true }),
+                    other => {
+                        say(
+                            self.json,
+                            &format!(
+                                "  \u{2717} Unknown argument: {other}. Use /exit --delete to also remove session history."
+                            ),
+                        );
+                        Ok(Flow::Continue)
+                    }
+                }
+            }
+            "help" => {
+                for line in crate::slash::help(args) {
+                    say(self.json, &line);
+                }
+                Ok(Flow::Continue)
+            }
+            "new" => {
+                let title = without_skip_tokens(args);
+                self.new_session().await?;
+                if !title.is_empty() {
+                    eprintln!(
+                        "Session titles are not supported by this port yet; ignoring the title."
+                    );
+                }
+                say(self.json, "(^_^)v New session started!");
+                Ok(Flow::Continue)
+            }
+            "clear" => {
+                self.new_session().await?;
+                if io::stdout().is_terminal() && !self.json {
+                    print!("\u{1b}[3J\u{1b}[2J\u{1b}[H");
+                }
+                say(
+                    self.json,
+                    "  \u{2728} (\u{25d5}\u{203f}\u{25d5})\u{2728} Fresh start! Screen cleared and conversation reset.\n",
+                );
+                Ok(Flow::Continue)
+            }
+            "history" => {
+                self.history().await?;
+                Ok(Flow::Continue)
+            }
+            "usage" => {
+                self.usage(args).await?;
+                Ok(Flow::Continue)
+            }
+            "compress" => {
+                self.compress(args).await?;
+                Ok(Flow::Continue)
+            }
+            "model" => {
+                if args.is_empty() {
+                    let name = self.model.name().unwrap_or("(scripted fixture)");
+                    say(self.json, &format!("  Current model: {name}"));
+                } else {
+                    eprintln!("/model with arguments is not supported by this port yet.");
+                }
+                Ok(Flow::Continue)
+            }
+            "approvals" => {
+                self.approvals(args)?;
+                Ok(Flow::Continue)
+            }
+            _ => {
+                eprintln!("/{} is not supported by this port yet.", def.name);
+                Ok(Flow::Continue)
+            }
+        }
+    }
+
+    /// `new_session`: a fresh session ID with empty history, per-session approval grants
+    /// and a system prompt rebuilt from the current memory and persona.
+    async fn new_session(&mut self) -> Result<()> {
+        let id = SessionId::new_interactive();
+        let session = SqliteSession::open(self.root.clone(), id.clone(), false)
+            .await
+            .map_err(anyhow::Error::from_boxed)
+            .context("open session")?;
+        let previous =
+            hermes_sqlite::stored_system_prompt(self.root.clone(), self.session.id().clone())
+                .await
+                .map_err(anyhow::Error::from_boxed)
+                .context("read stored session system prompt")?;
+        if let Some(fresh) = self.tools.inner.rebuilt_system_prompt() {
+            hermes_sqlite::pin_system_prompt(self.root.clone(), id.clone(), fresh.clone())
+                .await
+                .map_err(anyhow::Error::from_boxed)
+                .context("persist session system prompt")?;
+            if let Some(previous) = previous {
+                self.model.replace_system_prompt(&previous, &fresh);
+            }
+        }
+        self.tools.approvals =
+            SessionApprovals::with_shared_grants(id, self.timeout, Arc::clone(&self.grants) as _);
+        self.session = session;
+        self.started = Instant::now();
+        self.agent_started = false;
+        Ok(())
+    }
+
+    /// The model-visible history: stored rows under the persisted compaction.
+    async fn view(&self) -> Result<Vec<Message>> {
+        let rows = self
+            .session
+            .load()
+            .await
+            .map_err(anyhow::Error::from_boxed)
+            .context("load session")?;
+        let compaction = self
+            .session
+            .compaction()
+            .await
+            .map_err(anyhow::Error::from_boxed)
+            .context("load compaction")?;
+        Ok(hermes_runtime::compaction::apply(rows, compaction.as_ref()))
+    }
+
+    async fn history(&self) -> Result<()> {
+        let messages = self.view().await?;
+        if messages.is_empty() {
+            say(self.json, "(._.) No conversation history yet.");
+            return Ok(());
+        }
+        let rule = format!("+{}+", "-".repeat(50));
+        for line in [
+            String::new(),
+            rule.clone(),
+            format!(
+                "|{}|",
+                crate::slash::center("(^_^) Conversation History", 50)
+            ),
+            rule,
+        ] {
+            say(self.json, &line);
+        }
+        let mut index = 0;
+        let mut hidden = 0;
+        let flush = |hidden: &mut usize| {
+            if *hidden == 0 {
+                return;
+            }
+            say(self.json, "\n  [Tools]");
+            say(
+                self.json,
+                &if *hidden == 1 {
+                    "    (1 tool message hidden)".to_owned()
+                } else {
+                    format!("    ({hidden} tool messages hidden)")
+                },
+            );
+            *hidden = 0;
+        };
+        for message in &messages {
+            let (user, content, calls) = match message {
+                Message::Tool { .. } => {
+                    hidden += 1;
+                    continue;
+                }
+                Message::User { content } => (true, content.as_str(), 0),
+                Message::Assistant { content, .. } => (false, content.as_str(), 0),
+                Message::AssistantToolCalls { calls, content, .. } => {
+                    (false, content.as_deref().unwrap_or(""), calls.len())
+                }
+            };
+            flush(&mut hidden);
+            index += 1;
+            let (text, suffix) = preview(content, 400);
+            if user {
+                say(self.json, &format!("\n  [You #{index}]"));
+                say(self.json, &format!("    {text}{suffix}"));
+                continue;
+            }
+            say(self.json, &format!("\n  [Hermes #{index}]"));
+            let (text, suffix) = if content.is_empty() {
+                let text = match calls {
+                    0 => "(no text response)".to_owned(),
+                    1 => "(requested 1 tool call)".to_owned(),
+                    n => format!("(requested {n} tool calls)"),
+                };
+                (text, "")
+            } else {
+                (text, suffix)
+            };
+            say(self.json, &format!("    {text}{suffix}"));
+        }
+        flush(&mut hidden);
+        say(self.json, "");
+        Ok(())
+    }
+
+    async fn usage(&self, args: &str) -> Result<()> {
+        if !args.is_empty() {
+            say(
+                self.json,
+                &format!(
+                    "  Unknown /usage subcommand: {args}. Try /usage or /usage reset [--force]."
+                ),
+            );
+            return Ok(());
+        }
+        if !self.agent_started {
+            say(self.json, "(._.) No active agent -- send a message first.");
+            return Ok(());
+        }
+        let totals = self
+            .session
+            .usage_totals()
+            .await
+            .map_err(anyhow::Error::from_boxed)?;
+        if totals.api_call_count == 0 {
+            say(self.json, "(._.) No API calls made yet in this session.");
+            return Ok(());
+        }
+        let model = totals
+            .model
+            .clone()
+            .or_else(|| self.model.name().map(str::to_owned))
+            .unwrap_or_default();
+        let prompt = totals.input_tokens + totals.cache_read_tokens + totals.cache_write_tokens;
+        let completion = totals.output_tokens;
+        let rows = |label: &str, value: i64| {
+            say(
+                self.json,
+                &format!("  {label:<26} {:>10}", crate::slash::thousands(value)),
+            );
+        };
+        say(self.json, "  \u{1f4ca} Session Token Usage");
+        say(self.json, &format!("  {}", "\u{2500}".repeat(40)));
+        say(self.json, &format!("  {:<26} {model}", "Model:"));
+        rows("Input tokens:", totals.input_tokens);
+        rows("Output tokens:", totals.output_tokens);
+        if totals.reasoning_tokens != 0 {
+            rows("\u{21b3} Reasoning (subset):", totals.reasoning_tokens);
+        }
+        rows("Prompt tokens (total):", prompt);
+        rows("Completion tokens:", completion);
+        rows("Total tokens:", prompt + completion);
+        rows("API calls:", totals.api_call_count);
+        say(
+            self.json,
+            &format!(
+                "  {:<26} {:>10}",
+                "Session duration:",
+                duration_compact(self.started.elapsed().as_secs_f64())
+            ),
+        );
+        say(self.json, &format!("  {}", "\u{2500}".repeat(40)));
+        let messages = self.view().await?;
+        let used = hermes_runtime::compaction::estimate_messages_tokens(&messages);
+        let limit = self
+            .compaction
+            .as_ref()
+            .map_or(0, |policy| policy.context_length);
+        let percent = if limit == 0 {
+            0.0
+        } else {
+            (used as f64 / limit as f64 * 100.0).min(100.0)
+        };
+        say(
+            self.json,
+            &format!(
+                "  {:<17} ~{} / {} (~{percent:.0}%)",
+                "Current context:",
+                crate::slash::thousands(i64::try_from(used).unwrap_or(i64::MAX)),
+                crate::slash::thousands(i64::try_from(limit).unwrap_or(i64::MAX)),
+            ),
+        );
+        say(
+            self.json,
+            &format!("  {:<17} {}", "Messages:", messages.len()),
+        );
+        Ok(())
+    }
+
+    /// `/compress` without arguments: summarize the whole history now. Unlike the automatic
+    /// pass this ignores the threshold and the summary-failure cooldown.
+    async fn compress(&mut self, args: &str) -> Result<()> {
+        use hermes_runtime::compaction as c;
+        if !args.is_empty() {
+            eprintln!(
+                "/compress arguments (here, focus topic, --preview) are not supported by this port yet."
+            );
+            return Ok(());
+        }
+        let rows = self
+            .session
+            .load()
+            .await
+            .map_err(anyhow::Error::from_boxed)
+            .context("load session")?;
+        let persisted = self
+            .session
+            .compaction()
+            .await
+            .map_err(anyhow::Error::from_boxed)
+            .context("load compaction")?;
+        let transcript = c::apply(rows.clone(), persisted.as_ref());
+        const MIN_MESSAGES: usize = 4;
+        if transcript.len() < MIN_MESSAGES {
+            say(
+                self.json,
+                &format!(
+                    "(._.) Not enough conversation to compress (need at least {MIN_MESSAGES} messages)."
+                ),
+            );
+            return Ok(());
+        }
+        if !self.agent_started {
+            say(self.json, "(._.) No active agent -- send a message first.");
+            return Ok(());
+        }
+        let Some(policy) = self.compaction.clone() else {
+            return Ok(());
+        };
+        let before = transcript.len();
+        let before_tokens = c::estimate_messages_tokens(&transcript);
+        say(
+            self.json,
+            &format!("\u{1f5dc}\u{fe0f}  Compressing {before} messages..."),
+        );
+        let tokens = |value: u64| crate::slash::thousands(i64::try_from(value).unwrap_or(i64::MAX));
+        let unchanged = format!(
+            "Approx request size: ~{} tokens (unchanged)",
+            tokens(before_tokens)
+        );
+        let json = self.json;
+        let report = |icon: &str, headline: String, token_line: String, note: Option<String>| {
+            say(json, &format!("  {icon} {headline}"));
+            say(json, &format!("     {token_line}"));
+            if let Some(note) = note {
+                say(json, &format!("     {note}"));
+            }
+        };
+        let Some(window) = c::plan_window(&transcript, &policy) else {
+            report(
+                "\u{1f5dc}\u{fe0f}",
+                format!("No changes from compression: {before} messages"),
+                unchanged,
+                None,
+            );
+            return Ok(());
+        };
+        let request = match c::build_summary_request(&window, &policy) {
+            Ok(request) => request,
+            Err(error) => {
+                say(
+                    self.json,
+                    &format!("  \u{274c} Compression failed: {error:?}"),
+                );
+                return Ok(());
+            }
+        };
+        let outcome = self.model.summarize_counted(&request).await;
+        if let Ok((_, Some(usage))) = &outcome {
+            let record =
+                hermes_runtime::pricing::usage_record(self.model.billing_route().as_ref(), *usage);
+            let _ = self
+                .session
+                .record_auxiliary_usage("compression", &record)
+                .await;
+        }
+        let failure = match outcome {
+            Ok((summary, _)) if !summary.trim().is_empty() => {
+                let summary =
+                    c::ground_summary_task_snapshot(&summary, &window.turns, policy.redact);
+                Ok(c::append_anchor_index(
+                    &summary,
+                    &window.turns,
+                    policy.redact,
+                ))
+            }
+            Ok(_) => Err("LLM returned empty content".to_owned()),
+            Err(error) => Err(error.to_string()),
+        };
+        let (summary, fallback_reason) = match failure {
+            Ok(summary) => (summary, None),
+            Err(error) if policy.abort_on_summary_failure => {
+                report(
+                    "\u{26a0}\u{fe0f}",
+                    format!("Compression aborted: {before} messages preserved"),
+                    unchanged,
+                    Some(format!(
+                        "Summary generation failed; no messages were removed. Reason: {}",
+                        (policy.redact)(error.trim())
+                    )),
+                );
+                return Ok(());
+            }
+            Err(error) => {
+                let summary = c::build_static_fallback_summary(
+                    &window.turns,
+                    window.previous_summary.as_deref(),
+                    Some(&error),
+                    policy.redact,
+                );
+                (
+                    c::append_anchor_index(&summary, &window.turns, policy.redact),
+                    Some(error),
+                )
+            }
+        };
+        let replacement = c::assemble(&transcript, &window, &summary);
+        let after_tokens = c::estimate_messages_tokens(&replacement);
+        if after_tokens >= before_tokens {
+            report(
+                "\u{26a0}\u{fe0f}",
+                format!(
+                    "Compression refused (summary would grow the conversation): {before} messages preserved"
+                ),
+                unchanged,
+                Some(
+                    "The generated summary was larger than what it would replace; no messages were removed."
+                        .into(),
+                ),
+            );
+            return Ok(());
+        }
+        self.session
+            .save_compaction(&c::Compaction {
+                covered: rows.len(),
+                messages: replacement.clone(),
+            })
+            .await
+            .map_err(anyhow::Error::from_boxed)
+            .context("save compaction")?;
+        if let Some(rebuilt) = self.tools.inner.rebuilt_system_prompt()
+            && let Some(previous) = self
+                .session
+                .replace_system_prompt(&rebuilt)
+                .await
+                .map_err(anyhow::Error::from_boxed)
+                .context("save rebuilt system prompt")?
+            && previous != rebuilt
+        {
+            self.model.replace_system_prompt(&previous, &rebuilt);
+        }
+        let after = replacement.len();
+        let token_line = format!(
+            "Approx request size: ~{} \u{2192} ~{} tokens",
+            tokens(before_tokens),
+            tokens(after_tokens)
+        );
+        match fallback_reason {
+            None => report(
+                "\u{2705}",
+                format!("Compressed: {before} \u{2192} {after} messages"),
+                token_line,
+                None,
+            ),
+            Some(error) => report(
+                "\u{26a0}\u{fe0f}",
+                format!("Compressed with fallback: {before} \u{2192} {after} messages"),
+                token_line,
+                Some(format!(
+                    "Summary generation failed; Hermes used limited fallback context and removed {} message(s). Reason: {}",
+                    before.saturating_sub(after),
+                    (policy.redact)(error.trim())
+                )),
+            ),
+        }
+        Ok(())
+    }
+
+    /// `/approvals`: the effective mode. Persisting a new mode is not ported.
+    fn approvals(&self, args: &str) -> Result<()> {
+        use hermes_config::approval::{ApprovalMode, ApprovalPolicy};
+        let requested = args.trim().to_lowercase();
+        if !requested.is_empty() {
+            if matches!(requested.as_str(), "manual" | "smart" | "off") {
+                eprintln!(
+                    "Setting the approval mode is not supported by this port yet; use `hermes config set approvals.mode`."
+                );
+            } else {
+                say(self.json, "  Usage: /approvals [manual|smart|off]");
+            }
+            return Ok(());
+        }
+        let policy = ApprovalPolicy::parse(&crate::profiles::read_config(&self.root)?)?;
+        let mode = match policy.mode {
+            ApprovalMode::Manual => "manual",
+            ApprovalMode::Smart => "smart",
+            ApprovalMode::Off => "off",
+        };
+        say(
+            self.json,
+            &format!("  Approval mode: {mode} (persistent profile setting)."),
+        );
+        Ok(())
+    }
 }
 
 pub async fn run(setup: Setup) -> Result<()> {
     let Setup {
         root,
-        mut session,
-        mut model,
+        session,
+        model,
         tools,
         max_model_calls,
         compaction,
         json,
     } = setup;
     let timeout = crate::write_file::prompt_timeout(root.clone()).await;
-    let grants = SqliteApprovalGrants::open(root)
-        .await
-        .map_err(anyhow::Error::from_boxed)
-        .context("open profile approval store")?;
+    let grants = Arc::new(
+        SqliteApprovalGrants::open(root.clone())
+            .await
+            .map_err(anyhow::Error::from_boxed)
+            .context("open profile approval store")?,
+    );
     let lines = spawn_reader();
     let tools = InteractiveTools {
         inner: tools,
         approvals: SessionApprovals::with_shared_grants(
             session.id().clone(),
             timeout,
-            Arc::new(grants),
+            Arc::clone(&grants) as _,
         ),
         prompt: StdinPrompt {
             lines: Arc::clone(&lines),
         },
         timeout,
     };
+    let mut repl = Repl {
+        root,
+        session,
+        model,
+        tools,
+        grants,
+        timeout,
+        max_model_calls,
+        compaction,
+        json,
+        started: Instant::now(),
+        agent_started: false,
+    };
     let tty = io::stdin().is_terminal();
+    let mut delete = false;
     loop {
         if tty {
             eprint!("> ");
@@ -278,31 +851,59 @@ pub async fn run(setup: Setup) -> Result<()> {
         if text.is_empty() {
             continue;
         }
-        match command(text) {
-            Some(Command::Exit) => break,
-            Some(Command::Unsupported(name)) => {
-                eprintln!(
-                    "/{} is not supported by this port yet.",
-                    name.escape_debug()
-                );
+        // A path such as `/tmp/x` is a message, not a command.
+        let is_command = text.starts_with('/')
+            && text
+                .split_whitespace()
+                .next()
+                .is_some_and(|word| word.len() > 1 && !word[1..].contains('/'));
+        if is_command {
+            let (def, line) = match crate::slash::route(text) {
+                crate::slash::Resolution::Run(def, line) => (def, line),
+                crate::slash::Resolution::Notice(notice) => {
+                    for line in notice {
+                        say(repl.json, &line);
+                    }
+                    continue;
+                }
+            };
+            if !crate::slash::is_ported(def) {
+                let word = line.split_whitespace().next().unwrap_or("");
+                eprintln!("{} is not supported by this port yet.", word.escape_debug());
                 continue;
             }
-            None => {}
+            match repl.dispatch(def, &line).await {
+                Ok(Flow::Continue) => {}
+                Ok(Flow::Exit { delete: remove }) => {
+                    delete = remove;
+                    break;
+                }
+                Err(error) => eprintln!("Error: {error:#}"),
+            }
+            continue;
         }
+        repl.agent_started = true;
         let result = crate::run_one_turn(
-            &mut session,
-            &mut model,
-            &tools,
+            &mut repl.session,
+            &mut repl.model,
+            &repl.tools,
             hermes_runtime::TurnInput::New(text.to_owned()),
-            max_model_calls,
+            repl.max_model_calls,
             TURN_TIMEOUT,
-            compaction.clone(),
-            json,
+            repl.compaction.clone(),
+            repl.json,
         )
         .await;
         if let Err(error) = result {
             eprintln!("Error: {error:#}");
         }
+    }
+    if delete {
+        repl.session
+            .delete()
+            .await
+            .map_err(anyhow::Error::from_boxed)
+            .context("delete session")?;
     }
     Ok(())
 }

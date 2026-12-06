@@ -1912,6 +1912,35 @@ pub struct SessionUsageTotals {
 }
 
 impl SqliteSession {
+    /// Remove every row this session owns (`/quit --delete`: `SessionDB.delete_session`).
+    pub async fn delete(self) -> Result<(), AdapterError> {
+        let path = self.db_path.clone();
+        let id = self.id.to_string();
+        let lock = Arc::clone(&self.lock);
+        tokio::task::spawn_blocking(move || {
+            let _lock = lock;
+            let mut connection = connect(&path)?;
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            for table in [
+                "messages",
+                "compactions",
+                "compaction_guards",
+                "started_tools",
+                "session_metadata",
+                "session_model_usage",
+            ] {
+                transaction
+                    .execute(&format!("DELETE FROM {table} WHERE session_id = ?1"), [&id])?;
+            }
+            transaction.commit()?;
+            Ok(())
+        })
+        .await?
+    }
+}
+
+impl SqliteSession {
     /// The per-route breakdown of this session's usage, ordered by task, model and route.
     pub async fn model_usage(&self) -> Result<Vec<ModelUsageRow>, AdapterError> {
         let path = self.db_path.clone();
