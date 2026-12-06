@@ -2072,6 +2072,39 @@ write), error-text length bounding, and following symlinked store files (Rust
 refuses them). Unit tests cover each action and error path; CLI tests cover the
 prompt order for all three adapters, disabled stores, and the frozen snapshot.
 
+## Session listing
+
+Upstream: `hermes_cli/sessions_cmd.py::_listing_scope` / `_cmd_list` and
+`persistence.sqlite.conversation._store.sessions.list_sessions_rich`.
+Rust: `hermes sessions list` in `crates/cli/src/main.rs`, backed by the
+read-only `hermes_sqlite::list_sessions` query.
+
+Ported: list only the selected Rust profile; default limit 20, bounded to
+1–200; default excludes automated sources (`cron`, `webhook`, `push`,
+`kanban`, `tool`, `oneshot`) and zero-message rows; `--source` selects one
+source and includes its empty rows; `--all` includes all sources and empty
+rows. Results are ordered by latest message timestamp, message sequence when
+timestamps are absent, then stored end/start time, descending, with session ID
+as a stable tie-breaker. Output uses only
+IDs, stored counts, source, title, and activity time; transcript contents are
+not selected. A missing database prints `No sessions found.` and does not
+create a profile database. SQLite journal, WAL, or SHM sidecars cause a refusal
+so the command does not trigger journal recovery or read a partial WAL state.
+
+Coverage: CLI fixtures check default source/empty filtering, explicit source,
+`--all`, ordering, limit validation, transcript privacy, missing database, and
+unchanged database bytes. The pinned Python `SessionDB` uses a separate schema
+and storage location; this Rust command lists only the Rust profile store, so
+there is no direct same-database CLI differential. Its selection rules and
+ordering were compared against the pinned `_listing_scope` contract.
+
+Open gaps: upstream also projects compression-lineage tips and inherited
+activity, filters hidden/archived rows and child/delegate sessions, maps local
+gateway surfaces, and prints previews/workspace labels/relative times. Rust
+currently shows each stored session row with metadata available in its own
+schema. Listing is not available for the upstream Python database until that
+store is explicitly imported.
+
 ## Web tools
 
 Upstream: `tools/web_tools.py`, `web_tools_extract.py`, `web_tools_truncate.py`,

@@ -117,6 +117,11 @@ enum Action {
         #[arg(long = "session", required = true)]
         sessions: Vec<SessionId>,
     },
+    /// List recent sessions in the selected profile.
+    Sessions {
+        #[command(subcommand)]
+        action: SessionsAction,
+    },
     /// Inspect approval settings or revoke permanent approvals for a Rust profile.
     Approvals {
         #[command(subcommand)]
@@ -171,6 +176,22 @@ enum CompactionAction {
         wire_api: Option<String>,
         #[arg(long, default_value = "test-model")]
         wire_model: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum SessionsAction {
+    /// List human conversations by last activity without opening transcript content.
+    List {
+        /// Maximum number of sessions to print (1–200).
+        #[arg(long, default_value_t = 20)]
+        limit: u32,
+        /// Include automated and empty sessions.
+        #[arg(long)]
+        all: bool,
+        /// Show only sessions from this source; includes empty sessions.
+        #[arg(long)]
+        source: Option<String>,
     },
 }
 
@@ -585,6 +606,56 @@ async fn main() -> Result<()> {
                 }),
             )?;
             writeln!(stdout)?;
+        }
+        Action::Sessions {
+            action: SessionsAction::List { limit, all, source },
+        } => {
+            anyhow::ensure!(
+                (1..=200).contains(&limit),
+                "--limit must be between 1 and 200"
+            );
+            let root = profiles.select(cli.profile.as_deref())?;
+            let entries = tokio::task::spawn_blocking(move || {
+                hermes_sqlite::list_sessions(&root, limit, all, source.as_deref())
+            })
+            .await?
+            .map_err(anyhow::Error::from_boxed)
+            .context("list profile sessions")?;
+            if entries.is_empty() {
+                println!("No sessions found.");
+            } else {
+                println!(
+                    "{:<34} {:>7}  {:<12} {:<13} {}",
+                    "ID", "Messages", "Source", "Last Active", "Title"
+                );
+                println!("{}", "─".repeat(110));
+                for entry in entries {
+                    let id = entry.session_id.escape_debug().to_string();
+                    let source = entry
+                        .source
+                        .as_deref()
+                        .unwrap_or("—")
+                        .escape_debug()
+                        .to_string();
+                    let title = entry
+                        .title
+                        .as_deref()
+                        .unwrap_or("—")
+                        .escape_debug()
+                        .to_string();
+                    let last_active = if entry.last_active > 0.0 {
+                        chrono::DateTime::from_timestamp(entry.last_active as i64, 0)
+                            .map(|value| value.format("%Y-%m-%d %H:%M").to_string())
+                            .unwrap_or_else(|| "—".to_owned())
+                    } else {
+                        "—".to_owned()
+                    };
+                    println!(
+                        "{:<34} {:>7}  {:<12} {:<13} {}",
+                        id, entry.message_count, source, last_active, title
+                    );
+                }
+            }
         }
         Action::Approvals { action } => {
             let root = profiles.select(cli.profile.as_deref())?;
