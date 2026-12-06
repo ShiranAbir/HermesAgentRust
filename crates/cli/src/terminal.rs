@@ -17,6 +17,7 @@ use serde_json::{Map, Value, json};
 use crate::profiles;
 use crate::write_file::{self, ApprovalContext};
 
+mod aliases;
 mod exec;
 pub mod guard;
 
@@ -379,21 +380,14 @@ impl Terminal {
             return Verdict::Run { note: None };
         }
         let flagged = findings.join("; ");
-        if let Some(rule) = guard::allowlist_entry(command, &entries) {
-            return Verdict::Run {
-                note: Some(format!(
-                    "Command was flagged ({flagged}) and auto-approved by the command_allowlist entry `{rule}` in config.yaml."
-                )),
-            };
-        }
         let pending: Vec<&String> = findings
             .iter()
-            .filter(|key| !entries.iter().any(|entry| entry == *key))
+            .filter(|key| !guard::key_approved(key, &entries))
             .collect();
         if pending.is_empty() {
             return Verdict::Run {
                 note: Some(format!(
-                    "Command was flagged ({flagged}) and auto-approved by an 'always' approval the user saved earlier."
+                    "Command was flagged ({flagged}) and auto-approved by the command_allowlist entry or 'always' approval the user saved earlier."
                 )),
             };
         }

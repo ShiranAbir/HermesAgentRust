@@ -872,128 +872,24 @@ pub fn dangerous(command: &str) -> Vec<String> {
     hits
 }
 
-/// Python's `fnmatch.fnmatchcase` as a regex.
-fn fnmatch(pattern: &str, text: &str) -> bool {
-    let mut regex = String::from("(?s)^");
-    let chars: Vec<char> = pattern.chars().collect();
-    let mut index = 0;
-    while index < chars.len() {
-        match chars[index] {
-            '*' => regex.push_str(".*"),
-            '?' => regex.push('.'),
-            '[' => {
-                let mut end = index + 1;
-                if chars.get(end) == Some(&'!') {
-                    end += 1;
-                }
-                if chars.get(end) == Some(&']') {
-                    end += 1;
-                }
-                while end < chars.len() && chars[end] != ']' {
-                    end += 1;
-                }
-                if end >= chars.len() {
-                    regex.push_str(r"\[");
-                } else {
-                    let mut body: String = chars[index + 1..end].iter().collect();
-                    body = body.replace('\\', r"\\");
-                    if let Some(rest) = body.strip_prefix('!') {
-                        body = format!("^{rest}");
-                    }
-                    regex.push_str(&format!("[{body}]"));
-                    index = end;
-                }
-            }
-            other => regex.push_str(&regex::escape(&other.to_string())),
-        }
-        index += 1;
-    }
-    regex.push('$');
-    Regex::new(&regex).is_ok_and(|compiled| compiled.is_match(text))
-}
+/// The key upstream never pre-approves: a scan that could not finish.
+const SCAN_INCOMPLETE: &str = "command too complex to scan fully; review before running";
 
-/// Upstream's `_has_allowlist_shell_operator`: true when the command is too compound for a
-/// `command_allowlist` shortcut. Stricter than upstream where it is simpler to be: a quoted
-/// control character next to any `-c`/`-e` style option also disqualifies.
-fn has_shell_operator(command: &str) -> bool {
-    let control = |c: char| {
-        matches!(
-            c,
-            '\n' | '\r' | ';' | '&' | '|' | '<' | '>' | '`' | '$' | '(' | ')'
-        )
-    };
-    let chars: Vec<char> = command.chars().collect();
-    let mut quote: Option<char> = None;
-    let mut reinterpretable = false;
-    let mut param_expansion = false;
-    let mut index = 0;
-    while index < chars.len() {
-        let ch = chars[index];
-        if ch == '\\' && quote != Some('\'') {
-            if chars.get(index + 1).is_some_and(|next| control(*next)) {
-                reinterpretable = true;
-            }
-            index += 2;
-            continue;
-        }
-        if let Some(open) = quote {
-            if ch == open {
-                quote = None;
-            } else if open == '"' && (ch == '`' || ch == '$') {
-                return true;
-            } else if control(ch) {
-                reinterpretable = true;
-            }
-        } else if ch == '\'' || ch == '"' {
-            quote = Some(ch);
-        } else if ch == '$' {
-            match chars.get(index + 1) {
-                Some('(') => return true,
-                Some('{' | '[') => param_expansion = true,
-                _ => {}
-            }
-        } else if ch == '{' {
-            param_expansion = true;
-        } else if control(ch) && ch != '(' && ch != ')' {
-            return true;
-        }
-        index += 1;
+/// Whether `key` (or a legacy spelling of it, upstream's `_approval_key_aliases`) is among the
+/// permanent rules. Imported entries match only by pattern key, never as command text or a
+/// glob; this is deliberately narrower than upstream's `command_allowlist` command matching.
+pub fn key_approved(key: &str, rules: &[String]) -> bool {
+    if key == SCAN_INCOMPLETE {
+        return false;
     }
-    if quote.is_some() {
-        return true;
+    let mut candidates = vec![key];
+    if let Some((_, aliases)) = super::aliases::ALIASES
+        .iter()
+        .find(|(canonical, _)| *canonical == key)
+    {
+        candidates.extend(aliases.iter().copied());
     }
-    let exec_option = Regex::new(r"(?:^|[ \t])(?:-[^-\s]*[ce]|--(?:command|eval))(?:[= \t]|$)")
-        .expect("exec option pattern");
-    let subscript_builtin = command.split_whitespace().next().is_some_and(|word| {
-        matches!(
-            word,
-            "test"
-                | "["
-                | "[["
-                | "printf"
-                | "unset"
-                | "read"
-                | "declare"
-                | "typeset"
-                | "local"
-                | "let"
-        )
-    });
-    (reinterpretable && (param_expansion || subscript_builtin))
-        || (reinterpretable && exec_option.is_match(command))
-}
-
-/// The `command_allowlist` entry matching this exact command text or as a glob.
-pub fn allowlist_entry<'a>(command: &str, entries: &'a [String]) -> Option<&'a str> {
-    let command = command.trim();
-    if command.is_empty() || has_shell_operator(command) {
-        return None;
-    }
-    entries.iter().map(|entry| entry.trim()).find(|pattern| {
-        !pattern.is_empty()
-            && (command == *pattern
-                || (pattern.contains(['*', '?', '[']) && fnmatch(pattern, command)))
-    })
+    rules.iter().any(|rule| candidates.contains(&rule.trim()))
 }
 
 #[cfg(test)]
@@ -1055,12 +951,26 @@ mod tests {
     }
 
     #[test]
-    fn allowlist_matches_exact_text_and_globs_but_not_compound_commands() {
-        let entries = vec!["git status".to_owned(), "podman *".to_owned()];
-        assert_eq!(allowlist_entry("git status", &entries), Some("git status"));
-        assert_eq!(allowlist_entry("podman rm x", &entries), Some("podman *"));
-        assert_eq!(allowlist_entry("podman rm x; rm -rf /", &entries), None);
-        assert_eq!(allowlist_entry("podman $(id)", &entries), None);
-        assert_eq!(allowlist_entry("git log", &entries), None);
+    fn permanent_rules_match_by_pattern_key_and_legacy_alias_only() {
+        let rules = |entries: &[&str]| entries.iter().map(|e| (*e).to_owned()).collect::<Vec<_>>();
+        assert!(key_approved(
+            "recursive delete",
+            &rules(&["recursive delete"])
+        ));
+        assert!(key_approved(
+            "recursive delete",
+            &rules(&[r"rm\s+-[^\s]*r"])
+        ));
+        assert!(key_approved(
+            "git reset --hard (destroys uncommitted changes)",
+            &rules(&[r"git\s+reset\s+--hard"])
+        ));
+        for entry in ["*", "rm *", "rm -rf build", "recursive"] {
+            assert!(
+                !key_approved("recursive delete", &rules(&[entry])),
+                "{entry}"
+            );
+        }
+        assert!(!key_approved(SCAN_INCOMPLETE, &rules(&[SCAN_INCOMPLETE])));
     }
 }

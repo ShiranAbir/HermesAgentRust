@@ -488,10 +488,14 @@ read-file credential masking.
 
 Approval follows `approval/gate.py::check_all_command_guards`: the hardline
 floor blocks unconditionally (even with `HERMES_YOLO_MODE` or `approvals.mode:
-off`); yolo/`off` approve; a `command_allowlist` entry (exact text or glob, not
-for compound commands, `approval/floors.py::_matching_permanent_allowlist_entry`)
-or a permanent grant naming the pattern key approves with upstream's
-`approval` note; otherwise a streamed gateway turn prompts through the existing
+off`); yolo/`off` approve; a permanent grant or imported `command_allowlist`
+entry approves only by pattern key, including the legacy regex-derived keys of
+`_approval_key_aliases` (generated into `terminal/aliases.rs`), and every finding
+of the command must be covered (the scan-incomplete key is never pre-approved).
+Deliberate divergence: upstream's `_matching_permanent_allowlist_entry` also
+accepts command text or a glob such as `podman *` there; Rust does not, so an
+entry like `*` or `rm *` cannot widen approval and such entries are inert;
+otherwise a streamed gateway turn prompts through the existing
 approval gate and unattended contexts resolve from `single_query_mode`,
 `unattended_mode`, or `cron_mode` with upstream's BLOCKED wording. Clean
 commands run without a prompt, as upstream. A call is an external effect, so
