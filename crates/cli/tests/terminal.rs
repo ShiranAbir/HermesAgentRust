@@ -437,12 +437,13 @@ fn background_process_groups_are_killed_when_the_session_ends() {
     // The CLI has exited; its process group must be gone with it.
     let mut alive = true;
     for _ in 0..50 {
-        let status = Command::new("kill")
-            .args(["-0", &pid])
-            .stderr(Stdio::null())
-            .status()
+        let output = Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid])
+            .output()
             .unwrap();
-        alive = status.success();
+        let state = String::from_utf8_lossy(&output.stdout);
+        let state = state.trim();
+        alive = !state.is_empty() && !state.starts_with('Z');
         if !alive {
             break;
         }
