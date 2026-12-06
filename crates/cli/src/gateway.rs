@@ -590,13 +590,24 @@ fn gateway_tools(profile_root: &Path, source: &str) -> Result<Tools> {
     // File tools resolve against the gateway's working directory, as upstream's do. A
     // directory that overlaps the profile state cannot be a workspace, so only the
     // other toolsets stay available.
-    let workspace = if enabled("file") {
+    let terminal = selected
+        .as_ref()
+        .is_some_and(|names| names.iter().any(|name| name == "terminal"));
+    let workspace = if enabled("file") || terminal {
         env::current_dir()
             .ok()
             .and_then(|dir| Workspace::open(&dir, profile_root).ok())
     } else {
         None
     };
+    if workspace.is_some() {
+        if enabled("file") {
+            toolsets.push(Toolset::File);
+        }
+        if terminal {
+            toolsets.push(Toolset::Terminal);
+        }
+    }
     Ok(Tools::new(false, &toolsets, workspace, profile_root).on_unattended_platform())
 }
 
@@ -630,6 +641,15 @@ impl ToolDispatcher for GatewayTools {
         session: &hermes_contracts::SessionId,
         call: &ToolCall,
     ) -> ApprovalDecision {
+        if self.inner.is_terminal(call) {
+            let prompt = self.approval.as_ref().map(|stream| {
+                (
+                    &stream.approvals,
+                    &stream.prompt as &dyn hermes_runtime::approval::ApprovalPrompt,
+                )
+            });
+            return self.inner.approve_terminal(session, call, prompt).await;
+        }
         let Some(stream) = &self.approval else {
             return self.inner.approve_external(session, call).await;
         };

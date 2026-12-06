@@ -81,11 +81,17 @@ Track the port against Nous Research Hermes Agent at
       permanent allowlist entries. Explicit `cron run` resolves approvals from
       `approvals.cron_mode`; `approvals import-allowlist` imports
       `command_allowlist`.
-    - [ ] Consult imported grants at approval time once a command-executing
-      tool is ported; `terminal` has no Rust counterpart yet.
+    - [x] Consult imported grants at approval time: the `terminal` tool matches
+      `command_allowlist` entries (exact text or glob, gated by the compound-command check) and grants by pattern key and legacy alias.
   - [x] Enforce selected toolset scope before approval and replay blocked
     calls as ordinary tool results.
   - [ ] Port path and backend execution scope and remaining toolsets.
+    - [x] Port the foreground `terminal` tool on the local backend: schema, workspace
+      cwd scope, timeout with process-group kill, truncation and redaction, dangerous
+      command detection (subset), approval flow, and unknown-effect recovery.
+    - [ ] Terminal gaps: background processes and `process_manage`, PTY, non-local
+      backends, persistent shell state, the full detection tables, spill files, and
+      default `hermes-api-server` exposure (see the parity ledger).
     - [x] Add workspace-scoped `read_file` for UTF-8 text pagination.
     - [x] List workspace directories through `read_file`.
     - [x] Find workspace names by glob through `search_files`.

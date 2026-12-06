@@ -666,6 +666,7 @@ dependencies = [
  "regex",
  "reqwest",
  "rusqlite",
+ "rustix",
  "saphyr",
  "saphyr-parser",
  "serde",
