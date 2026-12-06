@@ -54,8 +54,10 @@ Track the port against Nous Research Hermes Agent at
     - [x] Apply `HERMES_YOLO_MODE`, `approvals.mode: off`, and
       `approvals.single_query_mode` to workspace `write_file` and `patch`.
     - [ ] Wire CLI and gateway prompt transports.
-      - [ ] Add an interactive CLI prompt once `hermes chat` can run without
-        `-q`; the Rust CLI has no terminal session to prompt today.
+      - [x] Add an interactive CLI prompt: `hermes chat` without `-q` runs a
+        line-oriented session with the classic `once/session/always/deny`
+        prompt, timeout, and persisted `always` grants. Remaining slash
+        commands, the TUI, and multi-line input are not ported.
       - [x] Wire the gateway approval transport: streamed chat turns emit
         `approval.request` and take answers at `POST /v1/runs/{id}/approval`;
         buffered turns resolve from `approvals.unattended_mode`.
