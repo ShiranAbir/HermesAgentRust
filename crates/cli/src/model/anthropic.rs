@@ -2,6 +2,7 @@ use std::env;
 use std::io;
 
 use anyhow::{Context, Result, ensure};
+use hermes_config::model::CacheTtl;
 use hermes_contracts::{Message, ModelReply, ToolCall};
 use hermes_runtime::{AdapterError, TextOutput};
 use reqwest::header::HeaderValue;
@@ -11,9 +12,11 @@ use serde_json::{Value, json};
 
 use super::{UsageMode, model_endpoint, read_response, report_normalized_usage};
 
+mod cache;
 mod streaming;
 
 pub struct Messages {
+    cache: Option<cache::Plan>,
     client: Client,
     endpoint: Url,
     model: String,
@@ -81,7 +84,9 @@ impl Messages {
                 })
             })
             .collect();
+        let cache = cache::Plan::resolve(CacheTtl::default(), &endpoint, &model);
         Ok(Self {
+            cache,
             client,
             endpoint,
             model,
@@ -90,6 +95,38 @@ impl Messages {
             stream,
             system_prompt,
         })
+    }
+
+    /// Apply `prompt_caching.cache_ttl` from the profile; the default is `auto`.
+    #[must_use]
+    pub fn with_prompt_caching(mut self, setting: CacheTtl) -> Self {
+        self.cache = cache::Plan::resolve(setting, &self.endpoint, &self.model);
+        self
+    }
+
+    /// The request body for a turn, with the prompt-cache breakpoints placed.
+    pub fn request_body(&self, history: &[Message]) -> io::Result<Value> {
+        let tools_enabled = !self.tools.is_empty();
+        let (messages, carriers) = messages_with_carriers(history, tools_enabled)?;
+        let mut body = json!({
+            "model": self.model,
+            "messages": messages,
+            "max_tokens": output_limit(&self.model),
+        });
+        if let Some(prompt) = &self.system_prompt {
+            body["system"] = json!(prompt);
+        }
+        if tools_enabled {
+            body["tools"] = json!(self.tools);
+            body["tool_choice"] = json!({"type": "auto"});
+        }
+        if let Some(plan) = &self.cache {
+            plan.decorate(&mut body, history, &carriers);
+        }
+        if self.stream {
+            body["stream"] = json!(true);
+        }
+        Ok(body)
     }
 
     /// The summary request body (`build_anthropic_kwargs` for `[system, ...]`).
@@ -151,21 +188,7 @@ impl Messages {
         output: &mut TextOutput<'_>,
     ) -> Result<ModelReply, AdapterError> {
         let tools_enabled = !self.tools.is_empty();
-        let mut body = json!({
-            "model": self.model,
-            "messages": messages(history, tools_enabled)?,
-            "max_tokens": output_limit(&self.model),
-        });
-        if let Some(prompt) = &self.system_prompt {
-            body["system"] = json!(prompt);
-        }
-        if tools_enabled {
-            body["tools"] = json!(self.tools);
-            body["tool_choice"] = json!({"type": "auto"});
-        }
-        if self.stream {
-            body["stream"] = json!(true);
-        }
+        let body = self.request_body(history)?;
         let mut request = self
             .client
             .post(self.endpoint.clone())
@@ -233,8 +256,20 @@ fn is_official_api_endpoint(endpoint: &Url) -> bool {
 }
 
 fn messages(history: &[Message], tools_enabled: bool) -> io::Result<Vec<Value>> {
+    messages_with_carriers(history, tools_enabled).map(|(messages, _)| messages)
+}
+
+/// The converted messages and, per history message, the block that carries its cache
+/// breakpoint: the text block when the turn has text, else the last block (upstream's
+/// `_apply_assistant_cache_control_to_last_cacheable_block`).
+fn messages_with_carriers(
+    history: &[Message],
+    tools_enabled: bool,
+) -> io::Result<(Vec<Value>, Vec<cache::Carrier>)> {
     let mut messages: Vec<Value> = Vec::new();
+    let mut carriers = Vec::with_capacity(history.len());
     for message in history {
+        let mut carrier_block = 0;
         let (role, content) = match message {
             Message::User { content } => ("user", json!(nonblank(content, "(empty message)"))),
             Message::Assistant { content, .. } => (
@@ -249,6 +284,9 @@ fn messages(history: &[Message], tools_enabled: bool) -> io::Result<Vec<Value>> 
                 blocks.extend(calls.iter().map(|call| json!({
                     "type": "tool_use", "id": call.id, "name": call.name, "input": call.arguments,
                 })));
+                if content.as_deref().is_none_or(|text| text.trim().is_empty()) {
+                    carrier_block = blocks.len() - 1;
+                }
                 ("assistant", Value::Array(blocks))
             }
             Message::Tool {
@@ -274,13 +312,22 @@ fn messages(history: &[Message], tools_enabled: bool) -> io::Result<Vec<Value>> 
         {
             let first = std::mem::take(&mut previous["content"]);
             let mut blocks = content_blocks(first);
+            let offset = blocks.len();
             blocks.extend(content_blocks(content));
             previous["content"] = Value::Array(blocks);
+            carriers.push(cache::Carrier {
+                message: messages.len() - 1,
+                block: offset + carrier_block,
+            });
         } else {
+            carriers.push(cache::Carrier {
+                message: messages.len(),
+                block: carrier_block,
+            });
             messages.push(json!({"role": role, "content": content}));
         }
     }
-    Ok(messages)
+    Ok((messages, carriers))
 }
 
 fn nonblank<'a>(value: &'a str, placeholder: &'a str) -> &'a str {
@@ -414,8 +461,293 @@ fn output_limit(model: &str) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::is_official_api_endpoint;
+    use super::{CacheTtl, Messages, is_official_api_endpoint};
+    use hermes_contracts::{Message, ToolCall};
     use reqwest::Url;
+    use serde_json::{Value, json};
+
+    fn tool() -> Value {
+        json!({"type": "function", "function": {
+            "name": "echo", "description": "Echo.",
+            "parameters": {"type": "object", "properties": {}},
+        }})
+    }
+
+    fn model(base: &str, name: &str, tools: Vec<Value>, ttl: CacheTtl) -> Messages {
+        Messages::with_system_prompt(base, name.to_owned(), false, tools, Some("SOUL".to_owned()))
+            .unwrap()
+            .with_prompt_caching(ttl)
+    }
+
+    fn user(text: &str) -> Message {
+        Message::User {
+            content: text.to_owned(),
+        }
+    }
+
+    fn assistant(text: &str) -> Message {
+        Message::Assistant {
+            content: text.to_owned(),
+            reasoning: Vec::new(),
+        }
+    }
+
+    fn call(id: &str, content: Option<&str>) -> Message {
+        Message::AssistantToolCalls {
+            calls: vec![ToolCall {
+                id: id.to_owned(),
+                name: "echo".to_owned(),
+                arguments: json!({}),
+            }],
+            content: content.map(str::to_owned),
+            reasoning: Vec::new(),
+        }
+    }
+
+    fn result(id: &str, text: &str) -> Message {
+        Message::Tool {
+            tool_call_id: id.to_owned(),
+            content: text.to_owned(),
+            effect_disposition: None,
+        }
+    }
+
+    fn count_markers(value: &Value) -> usize {
+        match value {
+            Value::Object(map) => {
+                usize::from(map.contains_key("cache_control"))
+                    + map.values().map(count_markers).sum::<usize>()
+            }
+            Value::Array(items) => items.iter().map(count_markers).sum(),
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn gateway_claude_marks_system_and_last_three_messages() {
+        let model = model(
+            "https://gateway.example/anthropic",
+            "claude-sonnet-4-6",
+            Vec::new(),
+            CacheTtl::Auto,
+        );
+        let history = [
+            user("a"),
+            assistant("b"),
+            user("c"),
+            assistant("d"),
+            user("e"),
+        ];
+        let body = model.request_body(&history).unwrap();
+        let marker = json!({"type": "ephemeral"});
+        assert_eq!(
+            body["system"],
+            json!([{"type": "text", "text": "SOUL", "cache_control": marker}])
+        );
+        assert_eq!(
+            body["messages"],
+            json!([
+                {"role": "user", "content": "a"},
+                {"role": "assistant", "content": [{"type": "text", "text": "b"}]},
+                {"role": "user", "content": [{"type": "text", "text": "c", "cache_control": marker}]},
+                {"role": "assistant", "content": [{"type": "text", "text": "d", "cache_control": marker}]},
+                {"role": "user", "content": [{"type": "text", "text": "e", "cache_control": marker}]},
+            ])
+        );
+        assert_eq!(count_markers(&body), 4);
+    }
+
+    #[test]
+    fn gateway_claude_with_tools_keeps_the_tools_array_unmarked() {
+        let model = model(
+            "https://gateway.example/anthropic",
+            "claude-sonnet-4-6",
+            vec![tool()],
+            CacheTtl::OneHour,
+        );
+        let history = [user("hi"), call("t1", Some("looking")), result("t1", "out")];
+        let body = model.request_body(&history).unwrap();
+        let marker = json!({"type": "ephemeral", "ttl": "1h"});
+        assert!(body["tools"][0].get("cache_control").is_none());
+        assert_eq!(body["system"][0]["cache_control"], marker);
+        // Marker on the text block of a tool-calling turn with text, and inside the tool_result.
+        assert_eq!(body["messages"][1]["content"][0]["cache_control"], marker);
+        assert!(
+            body["messages"][1]["content"][1]
+                .get("cache_control")
+                .is_none()
+        );
+        assert_eq!(body["messages"][2]["content"][0]["cache_control"], marker);
+        assert_eq!(count_markers(&body), 4);
+    }
+
+    #[test]
+    fn tool_call_without_text_marks_the_last_tool_use() {
+        let model = model(
+            "https://gateway.example/anthropic",
+            "claude-opus-4-7",
+            vec![tool()],
+            CacheTtl::Auto,
+        );
+        let history = [user("hi"), call("t1", None)];
+        let body = model.request_body(&history).unwrap();
+        assert_eq!(
+            body["messages"][1]["content"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+    }
+
+    #[test]
+    fn native_host_with_tools_uses_the_tool_cache_layout() {
+        let model = model(
+            "https://api.anthropic.com",
+            "claude-sonnet-4-6",
+            vec![tool()],
+            CacheTtl::Auto,
+        );
+        // Endpoints are 2 (tool run), 3 (assistant), 4 (final user); only the last two mark.
+        let history = [
+            user("hi"),
+            call("t1", None),
+            result("t1", "out"),
+            assistant("done"),
+            user("next"),
+        ];
+        let body = model.request_body(&history).unwrap();
+        let marker = json!({"type": "ephemeral"});
+        assert_eq!(body["system"], json!("SOUL"));
+        assert_eq!(body["tools"][0]["cache_control"], marker);
+        assert!(
+            body["messages"][1]["content"][0]
+                .get("cache_control")
+                .is_none()
+        );
+        // The tool_result and the following assistant turn are separate Messages entries.
+        assert!(
+            body["messages"][2]["content"][0]
+                .get("cache_control")
+                .is_none()
+        );
+        assert_eq!(body["messages"][3]["content"][0]["cache_control"], marker);
+        assert_eq!(
+            body["messages"][4]["content"],
+            json!([{"type": "text", "text": "next", "cache_control": marker}])
+        );
+        assert_eq!(count_markers(&body), 3);
+    }
+
+    #[test]
+    fn native_host_completed_tool_run_is_a_single_endpoint() {
+        let model = model(
+            "https://api.anthropic.com",
+            "claude-sonnet-4-6",
+            vec![tool()],
+            CacheTtl::Auto,
+        );
+        let history = [user("hi"), call("t1", None), result("t1", "out")];
+        let body = model.request_body(&history).unwrap();
+        assert_eq!(
+            body["messages"][2]["content"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        assert_eq!(count_markers(&body), 2);
+    }
+
+    #[test]
+    fn native_host_without_tools_uses_the_system_and_three_layout() {
+        let model = model(
+            "https://api.anthropic.com",
+            "claude-sonnet-4-6",
+            Vec::new(),
+            CacheTtl::Auto,
+        );
+        let body = model.request_body(&[user("a"), assistant("b")]).unwrap();
+        assert_eq!(count_markers(&body), 3);
+        assert!(body["system"][0].get("cache_control").is_some());
+    }
+
+    #[test]
+    fn disabled_and_unsupported_routes_send_no_markers() {
+        let history = [user("a"), assistant("b"), user("c")];
+        for (base, name, ttl) in [
+            (
+                "https://api.anthropic.com",
+                "claude-sonnet-4-6",
+                CacheTtl::Disabled,
+            ),
+            (
+                "https://gateway.example/anthropic",
+                "some-model",
+                CacheTtl::Auto,
+            ),
+            (
+                "https://api.minimax.io/anthropic",
+                "MiniMax-M3",
+                CacheTtl::Auto,
+            ),
+        ] {
+            let body = model(base, name, Vec::new(), ttl)
+                .request_body(&history)
+                .unwrap();
+            assert_eq!(count_markers(&body), 0, "{base} {name}");
+            assert_eq!(body["system"], json!("SOUL"));
+            assert_eq!(body["messages"][0]["content"], json!("a"));
+        }
+    }
+
+    #[test]
+    fn minimax_m2_and_qwen_ttl_clamp() {
+        let history = [user("a")];
+        let body = model(
+            "https://api.minimax.io/anthropic",
+            "MiniMax-M2.5",
+            Vec::new(),
+            CacheTtl::OneHour,
+        )
+        .request_body(&history)
+        .unwrap();
+        assert_eq!(
+            body["system"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+        let body = model(
+            "https://api.minimax.io/anthropic",
+            "qwen3-coder",
+            Vec::new(),
+            CacheTtl::OneHour,
+        )
+        .request_body(&history)
+        .unwrap();
+        assert_eq!(
+            body["system"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+    }
+
+    #[test]
+    fn tool_results_merge_with_the_following_user_turn_and_keep_their_marker() {
+        let model = model(
+            "https://gateway.example/anthropic",
+            "claude-sonnet-4-6",
+            vec![tool()],
+            CacheTtl::Auto,
+        );
+        let history = [
+            user("hi"),
+            call("t1", None),
+            result("t1", "out"),
+            user("more"),
+        ];
+        let body = model.request_body(&history).unwrap();
+        let marker = json!({"type": "ephemeral"});
+        let merged = &body["messages"][2]["content"];
+        assert_eq!(merged[0]["type"], "tool_result");
+        assert_eq!(merged[0]["cache_control"], marker);
+        assert_eq!(
+            merged[1],
+            json!({"type": "text", "text": "more", "cache_control": marker})
+        );
+    }
 
     #[test]
     fn ambient_anthropic_key_is_scoped_to_the_official_https_origin() {

@@ -390,6 +390,7 @@ async fn main() -> Result<()> {
                 .or(profile_config.max_turns)
                 .unwrap_or(32);
             let reasoning = profile_config.reasoning.clone();
+            let cache_ttl = profile_config.cache_ttl;
             let compaction = Some(compaction::policy(&profile_config));
             let mut model = match fixture {
                 Some(path) => ChatModel::Fixture(FixtureModel::open(&path)?),
@@ -419,15 +420,16 @@ async fn main() -> Result<()> {
                                 system_prompt,
                             )?)
                         }
-                        ApiMode::AnthropicMessages => {
-                            ChatModel::Messages(Messages::with_system_prompt(
+                        ApiMode::AnthropicMessages => ChatModel::Messages(
+                            Messages::with_system_prompt(
                                 &base_url,
                                 model,
                                 stream,
                                 definitions,
                                 system_prompt,
-                            )?)
-                        }
+                            )?
+                            .with_prompt_caching(cache_ttl),
+                        ),
                         ApiMode::CodexResponses => ChatModel::Responses(
                             Responses::with_system_prompt(
                                 &base_url,

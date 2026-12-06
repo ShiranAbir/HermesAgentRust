@@ -24,8 +24,24 @@ pub struct CompressionConfig {
     pub abort_on_summary_failure: Option<bool>,
 }
 
+/// `prompt_caching.cache_ttl` (`agent_init._init_prompt_cache_config`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CacheTtl {
+    /// The shipped default: the tier follows who paces the session.
+    #[default]
+    Auto,
+    /// `5m` pin, and any unrecognised non-disabling value.
+    FiveMinutes,
+    /// `1h` pin.
+    OneHour,
+    /// `false`, `null`, `off`, `none`, `no`, `disabled`: no `cache_control` markers.
+    Disabled,
+}
+
 #[derive(Default)]
 pub struct ModelConfig {
+    /// `prompt_caching.cache_ttl`.
+    pub cache_ttl: CacheTtl,
     pub model: Option<String>,
     pub base_url: Option<String>,
     pub api_mode: Option<String>,
@@ -109,6 +125,7 @@ impl ModelConfig {
             .or_else(|| field(&root, "api_base").and_then(text))
             .or_else(|| model_setting("api_base"));
         Ok(Self {
+            cache_ttl: parse_cache_ttl(&root),
             model: model_name,
             base_url,
             api_mode: model_setting("api_mode"),
@@ -123,6 +140,34 @@ impl ModelConfig {
                 .and_then(|model| field(model, "max_tokens"))
                 .and_then(positive),
         })
+    }
+}
+
+/// Mirrors `agent_init`: a missing or non-mapping section is `auto`; a present key with a
+/// falsy or off-like value disables caching; other unknown values keep `5m`.
+fn parse_cache_ttl(root: &Yaml<'_>) -> CacheTtl {
+    let Some(node) = field(root, "prompt_caching").and_then(|section| field(section, "cache_ttl"))
+    else {
+        return CacheTtl::Auto;
+    };
+    match scalar(node) {
+        Some(Scalar::Null | Scalar::Boolean(false)) => CacheTtl::Disabled,
+        Some(Scalar::String(value)) => match value.as_ref() {
+            "auto" => CacheTtl::Auto,
+            "5m" => CacheTtl::FiveMinutes,
+            "1h" => CacheTtl::OneHour,
+            other => {
+                if matches!(
+                    other.to_lowercase().as_str(),
+                    "off" | "false" | "disabled" | "no" | "none"
+                ) {
+                    CacheTtl::Disabled
+                } else {
+                    CacheTtl::FiveMinutes
+                }
+            }
+        },
+        _ => CacheTtl::FiveMinutes,
     }
 }
 
@@ -206,7 +251,7 @@ fn text(node: &Yaml<'_>) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::ModelConfig;
+    use super::{CacheTtl, ModelConfig};
 
     #[test]
     fn keeps_canonical_model_and_endpoint_fields_ahead_of_legacy_aliases() {
@@ -243,6 +288,28 @@ mod tests {
                 .max_turns,
             Some(usize::MAX)
         );
+        for (source, expected) in [
+            ("{}", CacheTtl::Auto),
+            ("prompt_caching: {}", CacheTtl::Auto),
+            ("prompt_caching: [1]", CacheTtl::Auto),
+            ("prompt_caching: {cache_ttl: auto}", CacheTtl::Auto),
+            ("prompt_caching: {cache_ttl: 5m}", CacheTtl::FiveMinutes),
+            ("prompt_caching: {cache_ttl: 1h}", CacheTtl::OneHour),
+            ("prompt_caching: {cache_ttl: 2h}", CacheTtl::FiveMinutes),
+            ("prompt_caching: {cache_ttl: AUTO}", CacheTtl::FiveMinutes),
+            ("prompt_caching: {cache_ttl: 7}", CacheTtl::FiveMinutes),
+            ("prompt_caching: {cache_ttl: off}", CacheTtl::Disabled),
+            ("prompt_caching: {cache_ttl: 'None'}", CacheTtl::Disabled),
+            ("prompt_caching: {cache_ttl: false}", CacheTtl::Disabled),
+            ("prompt_caching: {cache_ttl: null}", CacheTtl::Disabled),
+            ("prompt_caching: {cache_ttl: Disabled}", CacheTtl::Disabled),
+        ] {
+            assert_eq!(
+                ModelConfig::parse(source).unwrap().cache_ttl,
+                expected,
+                "{source}"
+            );
+        }
         assert_eq!(
             ModelConfig::parse("max_turns: -1").unwrap().max_turns,
             Some(usize::MAX)
