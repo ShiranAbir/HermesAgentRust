@@ -9,8 +9,8 @@ use hermes_runtime::{AdapterError, ApprovalDecision, ToolDispatcher, ToolEffect,
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::terminal::{self, Terminal};
 use crate::memory_tool::{self, MemoryStore, Target};
+use crate::terminal::{self, Terminal};
 use crate::write_file::ApprovalContext;
 use crate::{patch, profiles, read_file, search_files, todo, workspace::Workspace, write_file};
 use hermes_config::memory::MemoryConfig;
