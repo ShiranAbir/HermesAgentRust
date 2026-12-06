@@ -295,13 +295,10 @@ pub async fn run(root: PathBuf, id: &str, fixture: Option<PathBuf>) -> Result<()
                 ApiMode::ChatCompletions => ChatModel::Completions(
                     Completions::with_system_prompt(base_url, model, false, definitions, system)?,
                 ),
-                ApiMode::AnthropicMessages => ChatModel::Messages(Messages::with_system_prompt(
-                    base_url,
-                    model,
-                    false,
-                    definitions,
-                    system,
-                )?),
+                ApiMode::AnthropicMessages => ChatModel::Messages(
+                    Messages::with_system_prompt(base_url, model, false, definitions, system)?
+                        .with_prompt_caching(config.cache_ttl),
+                ),
                 ApiMode::CodexResponses => ChatModel::Responses(
                     Responses::with_system_prompt(base_url, model, false, definitions, system)?
                         .with_reasoning(config.reasoning.clone()),

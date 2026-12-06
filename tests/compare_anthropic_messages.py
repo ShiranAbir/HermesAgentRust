@@ -32,6 +32,7 @@ import concurrent.futures.thread
 import json
 import sys
 from types import SimpleNamespace
+from agent.prompt_caching import build_prompt_cache_plan
 from agent.transports.anthropic import AnthropicTransport
 model, tool_reply, text_reply, soul = json.loads(sys.argv[1])
 base_url = sys.argv[2]
@@ -53,7 +54,11 @@ def response(reply):
                            content=[SimpleNamespace(**block) for block in reply["content"]])
 history = ([{"role": "system", "content": soul}] if soul else [])
 history.append({"role": "user", "content": "Hi"})
-initial = transport.build_kwargs(model, history, tools, max_tokens=None)
+def planned(messages):
+    # The loopback host is a Claude gateway: native layout, system-and-3 breakpoints, 5m tier.
+    plan = build_prompt_cache_plan(messages, tools, cache_ttl="5m", native_anthropic=True)
+    return plan.messages
+initial = transport.build_kwargs(model, planned(history), tools, max_tokens=None)
 normalized = transport.normalize_response(response(tool_reply))
 history.append({"role": "assistant", "content": normalized.content, "tool_calls": [
     {"id": call.id, "type": "function",
@@ -62,7 +67,7 @@ history.append({"role": "assistant", "content": normalized.content, "tool_calls"
 ]})
 history.extend({"role": "tool", "tool_call_id": call.id, "content": json.loads(call.arguments)["text"]}
                for call in normalized.tool_calls)
-followup = transport.build_kwargs(model, history, tools, max_tokens=None)
+followup = transport.build_kwargs(model, planned(history), tools, max_tokens=None)
 answer = transport.normalize_response(response(text_reply)).content
 print(json.dumps({"requests": [initial, followup], "answer": answer}))
 """

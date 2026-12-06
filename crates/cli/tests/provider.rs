@@ -420,7 +420,9 @@ fn anthropic_messages_replays_parallel_tool_results_in_one_user_message() {
             assert_eq!(request["tools"][0]["name"], "fixture_echo");
             let messages = request["messages"].as_array().unwrap();
             let reply = if turn == 0 {
-                assert_eq!(messages, &[json!({"role":"user","content":"Hi"})]);
+                assert_eq!(messages, &[json!({"role":"user","content":[
+                    {"type":"text","text":"Hi","cache_control":{"type":"ephemeral"}}
+                ]})]);
                 json!({"role":"assistant","stop_reason":"tool_use","content":[
                     {"type":"tool_use","id":"toolu_first","name":"fixture_echo","input":{"text":"a"}},
                     {"type":"tool_use","id":"toolu_second","name":"fixture_echo","input":{"text":"b"}}
@@ -428,9 +430,14 @@ fn anthropic_messages_replays_parallel_tool_results_in_one_user_message() {
             } else {
                 assert_eq!(messages.len(), 3);
                 assert_eq!(messages[1]["content"][0]["id"], "toolu_first");
+                // Claude on a non-Anthropic host takes the system-and-3 layout: the last four
+                // history messages (user, tool-calling turn, two tool results) carry markers.
+                let marker = json!({"type":"ephemeral"});
+                assert_eq!(messages[0]["content"][0]["cache_control"], marker);
+                assert_eq!(messages[1]["content"][1]["cache_control"], marker);
                 assert_eq!(messages[2], json!({"role":"user","content":[
-                    {"type":"tool_result","tool_use_id":"toolu_first","content":"a"},
-                    {"type":"tool_result","tool_use_id":"toolu_second","content":"b"}
+                    {"type":"tool_result","tool_use_id":"toolu_first","content":"a","cache_control":marker},
+                    {"type":"tool_result","tool_use_id":"toolu_second","content":"b","cache_control":marker}
                 ]}));
                 json!({"role":"assistant","stop_reason":"end_turn","content":[
                     {"type":"text","text":"Hello"},{"type":"text","text":"there."}
@@ -1011,7 +1018,10 @@ fn anthropic_messages_withholds_ambient_key_from_custom_endpoint() {
                 .iter()
                 .all(|header| { !header.to_ascii_lowercase().starts_with("x-api-key:") })
         );
-        assert_eq!(request["messages"][0]["content"], "Hi");
+        assert_eq!(
+            request["messages"][0]["content"],
+            serde_json::json!([{"type":"text","text":"Hi","cache_control":{"type":"ephemeral"}}])
+        );
         let body = r#"{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Hello"}]}"#;
         write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
     });
