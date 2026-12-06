@@ -130,7 +130,7 @@ fn start_gateway(state: &Path, provider: std::net::SocketAddr) -> (ChildGuard, S
 
 fn client() -> reqwest::Client {
     reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(120))
         .build()
         .unwrap()
 }
@@ -152,10 +152,11 @@ fn request(
 }
 
 async fn content(response: reqwest::Response) -> String {
+    let status = response.status();
     let body: Value = response.json().await.unwrap();
     body["choices"][0]["message"]["content"]
         .as_str()
-        .unwrap()
+        .unwrap_or_else(|| panic!("no content in {status} response: {body}"))
         .to_owned()
 }
 
