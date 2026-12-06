@@ -59,13 +59,14 @@ Track the port against Nous Research Hermes Agent at
         prompt, timeout, and persisted `always` grants.
       - [x] Port the classic-CLI slash commands the Rust port can back: `/help`,
         `/new` (`/reset`), `/clear`, `/history`, `/usage`, `/compress`
-        (`/compact`), `/model` (show), `/approvals` (show), `/resume <exact-id>`, `/quit --delete`,
+        (`/compact`), `/model` (show and `<name>` session switch), `/approvals [mode]`
+        (show and persist), `/status`, `/resume <exact-id>`, `/quit --delete`,
         plus the registry, prefix expansion and unknown-command hints.
       - [x] Port `/retry` and `/undo [N]` over a durable soft-delete session rewind
         (`SqliteSession::rewind_user_turns`; compaction-prefix turns are refused).
       - [ ] Port the remaining slash commands:
-        `/model`
-        switching, `/approvals <mode>`, `/yolo`, `/memory`, `/status`,
+        `/model` flags (`--global`, `--once`, `--provider`, `--reasoning`, `reset`), picker,
+        `/yolo`, `/memory`, `/status` reasoning, context and egress lines,
         expanded `/context all`, full `/save` metadata and force-mode redaction, picker/number resume selection, and
         `/compress here|focus|--preview`.
       - [x] Report the native Rust package version and target with `/version` (`/v`).

@@ -510,8 +510,20 @@ gateway-only notice match `process_command`. Ported, with upstream strings from
   the system prompt, and prints the upstream headline, `Approx request size`
   line and note for the compressed, fallback, aborted, refused and no-op
   outcomes. Fewer than 4 messages or no turn yet prints the upstream notices.
-- `/model` (no arguments) prints the configured model name; `/approvals` prints
-  `Approval mode: <mode> (persistent profile setting).` and the usage line.
+- `/model` (no arguments) prints the configured model name. `/model <name>`
+  (optionally `--session`) switches the model name for the rest of the session
+  and prints `Model switched`; `--global`, `--once`, `--provider`, `--reasoning`,
+  `reset`, the picker, the provider line, the next-turn self-identification note
+  and the session-row model update remain open.
+- `/approvals` prints `Approval mode: <mode> (persistent profile setting).`;
+  `/approvals manual|smart|off` persists `approvals.mode` in the profile
+  `config.yaml` (in-place text edit that keeps comments; flow and block mappings;
+  an unsupported shape reports `Failed to save approval mode`) and re-reads the
+  effective mode; other values print the usage line. Managed-scope policy is open.
+- `/status` prints the `Hermes CLI Status` block: session ID, path, title, model
+  (provider shown as `unknown`), approvals, created, last activity (the REPL
+  start time; no stored activity stamp), lifetime tokens and `Agent Running: No`.
+  The reasoning, context-usage and yolo-bypass lines and the egress section are open.
 - `/version` and `/v` display the Rust package version and build target.
   Python release channel, install type, and Git metadata remain open.
 - `/title [name]` prints the active session ID and title, or sanitizes and saves
@@ -542,6 +554,7 @@ gateway-only notice match `process_command`. Ported, with upstream strings from
 
 ```sh
 cargo test --locked -p hermes-cli --test slash_commands
+cargo test --locked -p hermes-cli --test slash_status_model
 cargo test --locked -p hermes-cli --test session_system_prompt
 ```
 
@@ -570,9 +583,8 @@ Startup and in-REPL resume both use the Rust store's current row-level history.
   friction recording, no media/non-text retry check, and no user;user alternation
   repair when addressing turns.
 Every other registry command prints a notice and is not sent to the
-model, notably `/model <name>` switching and the
-picker, `/approvals <mode>` persistence, `/yolo`, `/memory` (no pending-write
-review gate), `/status`, expanded `/context all`, `/save`, `/rewind`, `/branch`,
+model, notably the model picker, `/yolo`, `/memory` (no pending-write
+review gate), expanded `/context all`, `/save`, `/rewind`, `/branch`,
 and the rest. `/compress here [N]`, a focus topic and `--preview`
 are rejected. `/usage` omits the rate-limit and account blocks, the Compressions
 and Prompt cache rows and the live prompt-token figure; the compress token
