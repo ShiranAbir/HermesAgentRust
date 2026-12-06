@@ -5,4 +5,5 @@ pub mod gateway;
 pub mod memory;
 pub mod model;
 pub mod toolsets;
+pub mod web;
 mod yaml;

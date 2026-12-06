@@ -2331,10 +2331,29 @@ blocking without a backend call, redirect into private space, secret URLs,
 truncation, limit clamping, origin errors, binary and image pages, token
 masking, invalid items, the five-URL cap, toolset wiring, and SSRF unit cases.
 
-Open gaps: other backends (Tavily, Exa, Parallel, Perplexity, Keenable,
-SearXNG, Brave free, DDGS, xAI, the Nous Tool Gateway) and `web.backend`,
-`web.search_backend`, `web.extract_backend` selection and autodetect; config
-values for credentials (the selected profile `.env` and process environment are read); the
+Backends and selection: Tavily (`/search`, `/extract`, `TAVILY_BASE_URL`),
+Perplexity (`/search`, `/sdk/content/snippets` with the URL-path-word query,
+`PERPLEXITY_BASE_URL`), Exa (REST `/search`, `/contents`), Parallel (REST
+`/v1beta/search`, `/v1beta/extract`, `PARALLEL_SEARCH_MODE`), Keenable (keyed
+`/v1/search`, per-URL `/v1/fetch`, origin-error detection), SearXNG
+(`SEARXNG_URL`, score-sorted) and Brave free (`BRAVE_SEARCH_API_KEY`, count cap
+20), with upstream's result shapes, positional extract alignment ("Extract
+backend returned no result for this URL"), redirect-target re-gating, vendor
+error texts, and the search-only extract refusal. `web.search_backend` /
+`web.extract_backend` pin one capability, `web.backend` serves both (`nous`
+maps to Firecrawl), and with nothing stored the first credentialed backend wins
+(tavily, perplexity, exa, parallel, keenable, firecrawl, searxng, brave-free,
+else firecrawl). A stored name the port lacks fails with the strict-selection
+error. Credentials resolve through `credentials::secret`; the `web` config
+section is read from the profile's `config.yaml`
+(`hermes_config::web::WebConfig`). Tests drive each backend against loopback
+servers (`web/backend_tests.rs`).
+
+Open gaps: DDGS, xAI, OpenAI-native and the Nous Tool Gateway / managed
+Perplexity; the keyless tiers (Tavily/Exa/Parallel/Keenable without a key
+report the missing-key error) and `web.provider_tier`; Exa and Parallel are
+spoken to over REST rather than their SDKs, so SDK-specific error wording
+differs (`<Vendor> <kind> failed: HTTP <code>: <body>`); config values for credentials (the selected profile `.env` and process environment are read); the
 `security.website_blocklist` policy and `security.allow_private_urls` /
 `fake_ip_ranges` config; the keyless rescue ring and keyless Firecrawl cloud;
 search memo, bucketed limits, and the extract disk cache; storing the full text
