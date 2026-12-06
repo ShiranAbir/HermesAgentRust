@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod auxiliary;
+mod background_review;
 mod compaction;
 mod credentials;
 mod cron_list;
@@ -484,6 +485,7 @@ async fn main() -> Result<()> {
             let route_ttl_ceilings = profile_config.route_ttl_ceilings.clone();
             let compaction = Some(compaction::policy(&profile_config));
             let mut provider_name: Option<String> = None;
+            let mut review_main: Option<background_review::MainRoute> = None;
             let mut model = match fixture {
                 Some(path) => ChatModel::Fixture(FixtureModel::open(&path)?),
                 None => {
@@ -535,6 +537,15 @@ async fn main() -> Result<()> {
                         Some(route) => providers::finish(built, route)?,
                         None => built,
                     };
+                    review_main = Some(background_review::MainRoute {
+                        base_url: base_url.clone(),
+                        model: main_model_name.clone(),
+                        mode: api_mode,
+                        cache_ttl,
+                        route_ttl_ceilings: route_ttl_ceilings.clone(),
+                        reasoning: profile_config.reasoning_for_model(&main_model_name),
+                        custom: custom.map(std::sync::Arc::new),
+                    });
                     auxiliary::apply(built, &main_model_name, compression, &custom_providers)
                 }
             };
@@ -543,6 +554,15 @@ async fn main() -> Result<()> {
                 .map_err(anyhow::Error::from_boxed)
                 .context("open session")?;
             if interactive_chat {
+                let reviewer = review_main.map(|main| {
+                    background_review::Reviewer::new(background_review::ReviewSetup {
+                        root: root.clone(),
+                        main,
+                        custom_providers: profile_config.custom_providers.clone(),
+                        memory_available: tools.has_tool("memory"),
+                        skills_available: tools.has_tool(skill_manage::TOOL),
+                    })
+                });
                 interactive::run(interactive::Setup {
                     root,
                     session,
@@ -553,6 +573,7 @@ async fn main() -> Result<()> {
                     json,
                     provider: provider_name,
                     stream,
+                    reviewer,
                 })
                 .await?;
             } else {
