@@ -444,6 +444,7 @@ async fn main() -> Result<()> {
                     let api_mode =
                         ApiMode::resolve(api_mode, config.api_mode.as_deref(), &base_url)?;
                     let definitions = tools.definitions()?;
+                    let summary_model = config.compression.summary_model.clone();
                     match api_mode {
                         ApiMode::ChatCompletions => {
                             ChatModel::Completions(Completions::with_system_prompt(
@@ -475,6 +476,7 @@ async fn main() -> Result<()> {
                             .with_reasoning(reasoning),
                         ),
                     }
+                    .with_summary_model(summary_model)
                 }
             };
             let mut session = SqliteSession::open(root.clone(), id, is_resume)

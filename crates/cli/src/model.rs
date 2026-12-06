@@ -8,7 +8,8 @@ use async_trait::async_trait;
 use eventsource_stream::{Event, EventStreamError, Eventsource};
 use futures_util::{Stream, StreamExt, stream};
 use hermes_contracts::{Message, ModelReply, TokenUsage, ToolCall};
-use hermes_runtime::{AdapterError, Model, TextOutput};
+use hermes_runtime::compaction::{FailureKind, ModelFailure};
+use hermes_runtime::{AdapterError, Model, SummaryRoute, TextOutput};
 use reqwest::{Client, Url};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -23,6 +24,23 @@ pub use anthropic::Messages;
 pub use responses::Responses;
 
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+/// `_TRUNCATED_SUMMARY_MARKER` wording: the classifier keys on `finish_reason=length`.
+const TRUNCATED_SUMMARY: &str = "summary was truncated (finish_reason=length): generation hit the output token cap and the summary is incomplete";
+
+impl ChatModel {
+    /// Apply `auxiliary.compression.model`: summary calls go to it, with one retry on the main
+    /// model when it fails.
+    #[must_use]
+    pub fn with_summary_model(self, model: Option<String>) -> Self {
+        match self {
+            Self::Fixture(fixture) => Self::Fixture(fixture),
+            Self::Completions(inner) => Self::Completions(inner.with_summary_model(model)),
+            Self::Messages(inner) => Self::Messages(inner.with_summary_model(model)),
+            Self::Responses(inner) => Self::Responses(inner.with_summary_model(model)),
+        }
+    }
+}
 
 pub enum ChatModel {
     Fixture(FixtureModel),
@@ -40,6 +58,7 @@ pub struct Completions {
     tools: Vec<Value>,
     system_prompt: Option<String>,
     reasoning_route: reasoning_replay::ChatRoute,
+    summary_model: Option<String>,
 }
 
 impl Completions {
@@ -79,46 +98,76 @@ impl Completions {
             tools,
             system_prompt,
             reasoning_route,
+            summary_model: None,
         })
+    }
+
+    /// Route summary calls to `auxiliary.compression.model`; a model equal to the main one is
+    /// not distinct.
+    #[must_use]
+    pub fn with_summary_model(mut self, model: Option<String>) -> Self {
+        self.summary_model = model.filter(|name| !name.trim().is_empty() && *name != self.model);
+        self
+    }
+
+    fn summary_model_name(&self, route: SummaryRoute) -> &str {
+        match (route, &self.summary_model) {
+            (SummaryRoute::Configured, Some(model)) => model,
+            _ => &self.model,
+        }
+    }
+
+    pub(super) fn summary_billing_route(
+        &self,
+        route: SummaryRoute,
+    ) -> hermes_runtime::pricing::BillingRoute {
+        let mut billing = self.billing_route();
+        self.summary_model_name(route)
+            .clone_into(&mut billing.model);
+        billing
     }
 
     /// One non-streaming, tool-less summary call (`_call_summary_llm`: no `max_tokens`).
     async fn summarize(
         &self,
+        route: SummaryRoute,
         messages: &[Value],
     ) -> Result<(String, Option<TokenUsage>), AdapterError> {
-        let body = json!({"model": self.model, "messages": messages});
+        let body = json!({"model": self.summary_model_name(route), "messages": messages});
         let mut request = self.client.post(self.endpoint.clone()).json(&body);
         if let Some(key) = &self.key {
             request = request.bearer_auth(key);
         }
-        let response = request.send().await.map_err(reqwest::Error::without_url)?;
+        let response = request.send().await.map_err(transport_failure)?;
         if !response.status().is_success() {
-            return Err(
-                io::Error::other(format!("model HTTP status {}", response.status())).into(),
-            );
+            return Err(http_failure(response.status()));
         }
         let body = read_response(response).await?;
-        let completion: Completion = serde_json::from_slice(&body)
-            .map_err(|_| io::Error::other("invalid model response"))?;
+        let completion: Completion = serde_json::from_slice(&body).map_err(|_| {
+            summary_failure(FailureKind::InvalidJson, "invalid model response", None)
+        })?;
         let usage = normalize_usage(completion.usage.as_ref(), UsageMode::Chat);
-        let choice = completion
-            .choices
-            .into_iter()
-            .next()
-            .ok_or_else(|| io::Error::other("model response has no choices"))?;
+        let choice = completion.choices.into_iter().next().ok_or_else(|| {
+            summary_failure(FailureKind::Empty, "model response has no choices", usage)
+        })?;
         if choice
             .finish_reason
             .as_deref()
             .is_some_and(|reason| reason.eq_ignore_ascii_case("length"))
         {
-            return Err(io::Error::other("summary was truncated").into());
+            return Err(summary_failure(
+                FailureKind::Truncated,
+                TRUNCATED_SUMMARY,
+                usage,
+            ));
         }
         let text = choice
             .message
             .content
             .filter(|text| !text.trim().is_empty())
-            .ok_or_else(|| io::Error::other("summary response was empty"))?;
+            .ok_or_else(|| {
+                summary_failure(FailureKind::Empty, "summary response was empty", usage)
+            })?;
         Ok((text, usage))
     }
 
@@ -263,13 +312,49 @@ fn model_endpoint(base_url: &str) -> Result<(Client, Url)> {
     Ok((client, endpoint))
 }
 
+/// A transport error typed the way upstream's classifier reads it: timeouts, TLS certificate
+/// failures and every other connection failure.
+pub(super) fn transport_failure(error: reqwest::Error) -> AdapterError {
+    let error = error.without_url();
+    let kind = if error.is_timeout() {
+        FailureKind::Timeout
+    } else if is_certificate_error(&error) {
+        FailureKind::Certificate
+    } else {
+        FailureKind::Connection
+    };
+    ModelFailure::new(kind, error.to_string()).into()
+}
+
+fn is_certificate_error(error: &reqwest::Error) -> bool {
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        if cause.to_string().to_lowercase().contains("certificate") {
+            return true;
+        }
+        source = cause.source();
+    }
+    false
+}
+
+/// A non-success HTTP status carries its code to the compaction guard.
+pub(super) fn http_failure(status: reqwest::StatusCode) -> AdapterError {
+    ModelFailure::http(status.as_u16(), format!("model HTTP status {status}")).into()
+}
+
+/// A summary response that arrived but cannot be used. Its usage is kept: upstream records
+/// the call when the response arrives, before it validates the content.
+pub(super) fn summary_failure(
+    kind: FailureKind,
+    message: &str,
+    usage: Option<TokenUsage>,
+) -> AdapterError {
+    ModelFailure::new(kind, message).with_usage(usage).into()
+}
+
 async fn read_response(mut response: reqwest::Response) -> Result<Vec<u8>, AdapterError> {
     let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(reqwest::Error::without_url)?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(transport_failure)? {
         if chunk.len() > MAX_RESPONSE_BYTES - body.len() {
             return Err(io::Error::other("model response exceeds size limit").into());
         }
@@ -530,11 +615,41 @@ impl Model for ChatModel {
         &mut self,
         messages: &[Value],
     ) -> Result<(String, Option<TokenUsage>), AdapterError> {
+        self.summarize_counted_on(SummaryRoute::Configured, messages)
+            .await
+    }
+
+    fn has_distinct_summary_model(&self) -> bool {
+        match self {
+            Self::Fixture(_) => false,
+            Self::Completions(model) => model.summary_model.is_some(),
+            Self::Messages(model) => model.summary_model.is_some(),
+            Self::Responses(model) => model.summary_model.is_some(),
+        }
+    }
+
+    async fn summarize_counted_on(
+        &mut self,
+        route: SummaryRoute,
+        messages: &[Value],
+    ) -> Result<(String, Option<TokenUsage>), AdapterError> {
         match self {
             Self::Fixture(model) => Ok((model.summarize(messages).await?, None)),
-            Self::Completions(model) => model.summarize(messages).await,
-            Self::Messages(model) => model.summarize(messages).await,
-            Self::Responses(model) => model.summarize(messages).await,
+            Self::Completions(model) => model.summarize(route, messages).await,
+            Self::Messages(model) => model.summarize(route, messages).await,
+            Self::Responses(model) => model.summarize(route, messages).await,
+        }
+    }
+
+    fn summary_billing_route(
+        &self,
+        route: SummaryRoute,
+    ) -> Option<hermes_runtime::pricing::BillingRoute> {
+        match self {
+            Self::Fixture(_) => None,
+            Self::Completions(model) => Some(model.summary_billing_route(route)),
+            Self::Messages(model) => Some(model.summary_billing_route(route)),
+            Self::Responses(model) => Some(model.summary_billing_route(route)),
         }
     }
 

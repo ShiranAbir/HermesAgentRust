@@ -31,6 +31,9 @@ async fn compaction_guard_survives_a_reopen_and_is_per_session() {
         truncation_failures: 0,
         overload_aborts: 1,
         verify_pending: true,
+        structural_backoff_until: 1_900_000_100.5,
+        structural_len: 7,
+        fallback_probe_at: 1_900_000_200.0,
     };
     session.save_compaction_guard(&guard).await.unwrap();
     let mut updated = guard.clone();

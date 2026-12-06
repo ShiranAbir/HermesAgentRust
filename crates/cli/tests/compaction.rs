@@ -365,3 +365,173 @@ fn responses_summary_request_has_instructions_store_false_and_no_tools() {
     let next = requests[1]["input"].to_string();
     assert!(next.contains("NATIVE RESPONSES SUMMARY"), "{next}");
 }
+
+/// Seed a session past the trigger with the fixture model, then resume it against a loopback
+/// Chat Completions endpoint that answers `responses` (status, body) in order. The profile
+/// config points at the endpoint, so `extra_config` (for example `auxiliary.compression`)
+/// applies. Returns the request bodies, the state directory's session id and its root.
+fn scripted_endpoint(
+    extra_config: &str,
+    responses: Vec<(u16, Value)>,
+) -> (Vec<Value>, String, TempDir) {
+    let directory = TempDir::new().expect("temporary profile");
+    let root = directory.path();
+    std::fs::create_dir_all(root.join("state")).unwrap();
+    std::fs::write(
+        root.join("state/config.yaml"),
+        "model: {context_length: 4000}\ncompression: {protect_first_n: 1}\n",
+    )
+    .unwrap();
+    let first = chat(root, None, &query(0), json!([self::reply("answer 0")]));
+    let session = first["session_id"].as_str().unwrap().to_owned();
+    for index in 1..5 {
+        chat(
+            root,
+            Some(&session),
+            &query(index),
+            json!([self::reply("answer")]),
+        );
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    std::fs::write(
+        root.join("state/config.yaml"),
+        format!(
+            "model: {{default: main-model, base_url: '{base}', context_length: 4000}}\ncompression: {{protect_first_n: 1}}\n{extra_config}"
+        ),
+    )
+    .unwrap();
+    let count = responses.len();
+    let server = thread::spawn(move || {
+        let mut requests = Vec::new();
+        for (status, body) in responses {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            requests.push(read_request(&socket));
+            let body = body.to_string();
+            write!(
+                socket,
+                "HTTP/1.1 {status} Status\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+        requests
+    });
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hermes"));
+    command
+        .env_clear()
+        .env("HERMES_CHAT_COMPLETIONS_API_KEY", "loopback-key");
+    for name in ["SystemRoot", "WINDIR", "PATH"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    let output = command
+        .arg("--state-dir")
+        .arg(root.join("state"))
+        .args(["chat", "-q", &query(5), "--resume", &session, "--json"])
+        .output()
+        .unwrap();
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), count);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    (requests, session, directory)
+}
+
+fn completion(content: &str, finish: &str) -> Value {
+    json!({
+        "choices": [{"message": {"role": "assistant", "content": content}, "finish_reason": finish}],
+        "usage": {"prompt_tokens": 1200, "completion_tokens": 30}
+    })
+}
+
+#[test]
+fn a_failed_summary_model_is_retried_once_on_the_main_model() {
+    let summary = "## Historical Task Snapshot\nStale task\n\n## Goal\nMAIN MODEL SUMMARY";
+    let (requests, _, _directory) = scripted_endpoint(
+        "auxiliary: {compression: {provider: auto, model: cheap-summarizer}}\n",
+        vec![
+            (500, json!({"error": "aux down"})),
+            (200, completion(summary, "stop")),
+            (200, completion("done", "stop")),
+        ],
+    );
+    assert_eq!(requests[0]["model"], "cheap-summarizer");
+    assert_eq!(requests[1]["model"], "main-model");
+    assert_eq!(requests[0]["messages"], requests[1]["messages"]);
+    assert_eq!(requests[2]["model"], "main-model");
+    assert!(
+        requests[2]["messages"]
+            .to_string()
+            .contains("MAIN MODEL SUMMARY")
+    );
+}
+
+#[test]
+fn a_status_error_without_a_summary_model_is_not_retried_and_access_errors_keep_the_history() {
+    let (requests, session, directory) = scripted_endpoint(
+        "",
+        vec![
+            (401, json!({"error": "bad key"})),
+            (200, completion("done", "stop")),
+        ],
+    );
+    assert_eq!(requests[0]["model"], "main-model");
+    assert!(
+        !requests[1]["messages"]
+            .to_string()
+            .contains("REFERENCE ONLY")
+    );
+    let connection =
+        rusqlite::Connection::open(directory.path().join("state/sessions.sqlite3")).unwrap();
+    let compactions: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM compactions WHERE session_id = ?1",
+            [&session],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(compactions, 0);
+    let payload: String = connection
+        .query_row(
+            "SELECT payload FROM compaction_guards WHERE session_id = ?1",
+            [&session],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(payload.contains("HTTP status 401"), "{payload}");
+}
+
+#[test]
+fn a_truncated_summary_response_still_records_its_usage_and_keeps_the_history() {
+    let (requests, session, directory) = scripted_endpoint(
+        "",
+        vec![
+            (200, completion("partial", "length")),
+            (200, completion("done", "stop")),
+        ],
+    );
+    assert!(
+        !requests[1]["messages"]
+            .to_string()
+            .contains("REFERENCE ONLY")
+    );
+    let connection =
+        rusqlite::Connection::open(directory.path().join("state/sessions.sqlite3")).unwrap();
+    let (calls, input): (i64, i64) = connection
+        .query_row(
+            "SELECT api_call_count, input_tokens FROM session_model_usage \
+             WHERE session_id = ?1 AND task = 'compression'",
+            [&session],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((calls, input), (1, 1200));
+}

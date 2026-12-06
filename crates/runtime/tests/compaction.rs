@@ -1,15 +1,18 @@
 #![forbid(unsafe_code)]
 
+use std::collections::VecDeque;
 use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use hermes_contracts::{Message, ModelReply, SessionId, TokenUsage, ToolCall};
-use hermes_runtime::compaction::{self, Compaction, CompactionGuard, CompactionPolicy};
+use hermes_runtime::compaction::{
+    self, Compaction, CompactionGuard, CompactionPolicy, FailureKind, ModelFailure,
+};
 use hermes_runtime::{
-    AdapterError, Model, Session, TextOutput, ToolDispatcher, ToolPreparation, TurnInput,
-    TurnLimits, run_turn,
+    AdapterError, Model, Session, SummaryRoute, TextOutput, ToolDispatcher, ToolPreparation,
+    TurnInput, TurnLimits, run_turn,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -105,6 +108,10 @@ struct Script {
     usage: Option<TokenUsage>,
     summary_usage: Option<TokenUsage>,
     swaps: Vec<(String, String)>,
+    /// Scripted summary outcomes consumed before `summary`.
+    queue: VecDeque<Result<(String, Option<TokenUsage>), AdapterError>>,
+    routes: Vec<SummaryRoute>,
+    distinct: bool,
 }
 
 impl Script {
@@ -117,6 +124,21 @@ impl Script {
             usage: None,
             summary_usage: None,
             swaps: Vec::new(),
+            queue: VecDeque::new(),
+            routes: Vec::new(),
+            distinct: false,
+        }
+    }
+
+    /// A model whose summary calls follow `outcomes`, with a distinct summary model or not.
+    fn queued(
+        outcomes: Vec<Result<(String, Option<TokenUsage>), AdapterError>>,
+        distinct: bool,
+    ) -> Self {
+        Self {
+            queue: outcomes.into(),
+            distinct,
+            ..Self::new(None, text("fine"))
         }
     }
 }
@@ -153,6 +175,23 @@ impl Model for Script {
     ) -> Result<(String, Option<TokenUsage>), AdapterError> {
         let usage = self.summary_usage;
         Ok((self.summarize(messages).await?, usage))
+    }
+
+    fn has_distinct_summary_model(&self) -> bool {
+        self.distinct
+    }
+
+    async fn summarize_counted_on(
+        &mut self,
+        route: SummaryRoute,
+        messages: &[Value],
+    ) -> Result<(String, Option<TokenUsage>), AdapterError> {
+        self.routes.push(route);
+        if let Some(next) = self.queue.pop_front() {
+            self.requests.push(messages.to_vec());
+            return next;
+        }
+        self.summarize_counted(messages).await
     }
 }
 
@@ -547,6 +586,7 @@ async fn an_expired_cooldown_allows_summarizing_and_success_clears_it() {
             cooldown_until: now() - 1.0,
             timeout_failures: 2,
             fallback_streak: 3,
+            fallback_probe_at: now() - 1.0,
             ..CompactionGuard::default()
         },
     );
@@ -776,4 +816,432 @@ async fn no_compaction_means_no_prompt_rebuild() {
     turn_with_tools(&mut session, &mut model, &tools, None).await;
     assert_eq!(state.lock().unwrap().prompt.as_deref(), Some("OLD PROMPT"));
     assert!(model.swaps.is_empty());
+}
+
+fn failure(kind: FailureKind, status: Option<u16>, text: &str) -> AdapterError {
+    let mut failure = ModelFailure::new(kind, text);
+    failure.status = status;
+    failure.into()
+}
+
+fn summary_ok(text: &str) -> Result<(String, Option<TokenUsage>), AdapterError> {
+    Ok((text.to_owned(), None))
+}
+
+async fn failed_summary_turn(
+    error: AdapterError,
+    policy: CompactionPolicy,
+) -> (Arc<Mutex<State>>, Script) {
+    let (mut session, state) = store(history());
+    let mut model = Script::queued(vec![Err(error)], false);
+    model.reply = Some(text("fine"));
+    turn(&mut session, &mut model, "next question", Some(policy))
+        .await
+        .unwrap();
+    (state, model)
+}
+
+#[tokio::test]
+async fn typed_statuses_classify_without_reading_the_message() {
+    // Access and quota statuses abort; the text says nothing about them.
+    for status in [401, 402, 403] {
+        let (state, _) = failed_summary_turn(
+            failure(FailureKind::Http, Some(status), "request rejected"),
+            policy(),
+        )
+        .await;
+        assert!(state.lock().unwrap().compaction.is_none(), "{status}");
+        assert_eq!(saved_guard(&state).fallback_streak, 0, "{status}");
+    }
+    // 429 and 502/504 walk the timeout ladder and fall back, even with quota wording.
+    for status in [408, 429, 502, 504] {
+        let (state, _) = failed_summary_turn(
+            failure(
+                FailureKind::Http,
+                Some(status),
+                if status == 429 {
+                    "quota exceeded for this key"
+                } else {
+                    "slow upstream"
+                },
+            ),
+            policy(),
+        )
+        .await;
+        let guard = saved_guard(&state);
+        assert!(state.lock().unwrap().compaction.is_some(), "{status}");
+        assert_eq!(guard.timeout_failures, 1, "{status}");
+        assert!(guard.cooldown_until - now() <= 60.0, "{status}");
+    }
+    // A plain server error is not terminal.
+    let (state, _) =
+        failed_summary_turn(failure(FailureKind::Http, Some(500), "boom"), policy()).await;
+    assert!(state.lock().unwrap().compaction.is_some());
+    // 503 is an overload: the first strike aborts, like upstream's `overloaded` verdict.
+    let (state, _) = failed_summary_turn(
+        failure(FailureKind::Http, Some(503), "unavailable"),
+        policy(),
+    )
+    .await;
+    assert!(state.lock().unwrap().compaction.is_none());
+    assert_eq!(saved_guard(&state).overload_aborts, 1);
+}
+
+#[tokio::test]
+async fn typed_kinds_classify_without_reading_the_message() {
+    for kind in [
+        FailureKind::Connection,
+        FailureKind::Certificate,
+        FailureKind::Truncated,
+        FailureKind::Empty,
+        FailureKind::Refusal,
+    ] {
+        let (state, _) = failed_summary_turn(failure(kind, None, "opaque"), policy()).await;
+        assert!(state.lock().unwrap().compaction.is_none(), "{kind:?}");
+    }
+    for kind in [FailureKind::Timeout, FailureKind::InvalidJson] {
+        let (state, _) = failed_summary_turn(failure(kind, None, "opaque"), policy()).await;
+        assert!(state.lock().unwrap().compaction.is_some(), "{kind:?}");
+    }
+    let (state, _) =
+        failed_summary_turn(failure(FailureKind::NoProvider, None, "x"), policy()).await;
+    assert!(state.lock().unwrap().compaction.is_some());
+    assert!(saved_guard(&state).cooldown_until - now() > 500.0);
+}
+
+#[tokio::test]
+async fn a_failed_distinct_summary_model_retries_once_on_the_main_model() {
+    let (mut session, state) = store(history());
+    let mut model = Script::queued(
+        vec![
+            Err(failure(FailureKind::Http, Some(500), "aux down")),
+            summary_ok("SUMMARY BODY"),
+        ],
+        true,
+    );
+    turn(&mut session, &mut model, "next question", Some(policy()))
+        .await
+        .unwrap();
+    assert_eq!(model.routes, [SummaryRoute::Configured, SummaryRoute::Main]);
+    assert_eq!(model.requests[0], model.requests[1]);
+    assert!(model.views[0].iter().any(carries_summary));
+    let guard = saved_guard(&state);
+    assert_eq!(guard.cooldown_until, 0.0);
+    assert_eq!(guard.fallback_streak, 0);
+}
+
+#[tokio::test]
+async fn the_main_model_retry_clears_the_aux_failure_state_and_keeps_an_access_verdict() {
+    // The aux 401 is terminal even if the main model then fails with something benign.
+    let (mut session, state) = store(history());
+    let mut model = Script::queued(
+        vec![
+            Err(failure(FailureKind::Http, Some(401), "aux key")),
+            Err(failure(FailureKind::Http, Some(500), "main down")),
+        ],
+        true,
+    );
+    turn(&mut session, &mut model, "next question", Some(policy()))
+        .await
+        .unwrap();
+    assert_eq!(model.routes.len(), 2);
+    assert!(state.lock().unwrap().compaction.is_none());
+    assert_eq!(
+        saved_guard(&state).cooldown_error.as_deref(),
+        Some("main down")
+    );
+
+    // Without a benign-looking main failure the fallback applies, and the cooldown comes from
+    // the main attempt only (the aux timeout rung was cleared).
+    let (mut session, state) = store(history());
+    let mut model = Script::queued(
+        vec![
+            Err(failure(FailureKind::Timeout, None, "aux timed out")),
+            Err(failure(FailureKind::Timeout, None, "main timed out")),
+        ],
+        true,
+    );
+    turn(&mut session, &mut model, "next question", Some(policy()))
+        .await
+        .unwrap();
+    let guard = saved_guard(&state);
+    assert_eq!(guard.timeout_failures, 1);
+    assert!(state.lock().unwrap().compaction.is_some());
+    assert_eq!(guard.fallback_streak, 1);
+}
+
+#[tokio::test]
+async fn no_provider_and_a_single_route_skip_the_main_model_retry() {
+    let (mut session, _) = store(history());
+    let mut model = Script::queued(
+        vec![Err(failure(FailureKind::NoProvider, None, "no provider"))],
+        true,
+    );
+    turn(&mut session, &mut model, "next question", Some(policy()))
+        .await
+        .unwrap();
+    assert_eq!(model.routes, [SummaryRoute::Configured]);
+
+    let (mut session, _) = store(history());
+    let mut model = Script::queued(
+        vec![Err(failure(FailureKind::Http, Some(500), "down"))],
+        false,
+    );
+    turn(&mut session, &mut model, "next question", Some(policy()))
+        .await
+        .unwrap();
+    assert_eq!(model.routes, [SummaryRoute::Configured]);
+}
+
+#[tokio::test]
+async fn structural_no_op_backs_off_until_the_transcript_grows() {
+    let short: Vec<Message> = history().into_iter().take(4).collect();
+    let (mut session, state) = store(short);
+    let mut model = Script::new(None, text("fine"));
+    // Enough text to cross the trigger, but too few messages to hold a window.
+    let tiny = CompactionPolicy {
+        context_length: 400,
+        ..policy()
+    };
+    turn(
+        &mut session,
+        &mut model,
+        "next question",
+        Some(tiny.clone()),
+    )
+    .await
+    .unwrap();
+    let guard = saved_guard(&state);
+    assert!(guard.structural_backoff_until - now() > 290.0);
+    assert_eq!(guard.structural_len, 5);
+    assert_eq!(guard.ineffective_count, 0);
+
+    // Same shape, next turn: skipped without even planning, and the verdict survives.
+    let mut model = Script::new(None, text("fine"));
+    turn(&mut session, &mut model, "again", Some(tiny.clone()))
+        .await
+        .unwrap();
+    assert!(model.requests.is_empty());
+}
+
+#[tokio::test]
+async fn a_grown_transcript_lifts_the_structural_backoff() {
+    let (mut session, state) = store(history());
+    with_guard(
+        &state,
+        CompactionGuard {
+            structural_backoff_until: now() + 200.0,
+            structural_len: 3,
+            ..CompactionGuard::default()
+        },
+    );
+    let mut model = Script::new(Some(Ok("SUMMARY BODY".into())), text("fine"));
+    turn(&mut session, &mut model, "next question", Some(policy()))
+        .await
+        .unwrap();
+    assert_eq!(model.requests.len(), 1);
+    assert_eq!(saved_guard(&state).structural_backoff_until, 0.0);
+
+    // An unchanged length keeps the backoff.
+    let (mut session, state) = store(history());
+    with_guard(
+        &state,
+        CompactionGuard {
+            structural_backoff_until: now() + 200.0,
+            structural_len: 500,
+            ..CompactionGuard::default()
+        },
+    );
+    let mut model = Script::new(None, text("fine"));
+    turn(&mut session, &mut model, "next question", Some(policy()))
+        .await
+        .unwrap();
+    assert!(model.requests.is_empty());
+}
+
+#[tokio::test]
+async fn two_fallbacks_in_a_row_bench_the_summary_model_until_the_probe() {
+    let (mut session, state) = store(history());
+    with_guard(
+        &state,
+        CompactionGuard {
+            fallback_streak: 2,
+            ..CompactionGuard::default()
+        },
+    );
+    // No summary is scripted: a call would panic. The skip compacts deterministically.
+    let mut model = Script::new(None, text("fine"));
+    turn(&mut session, &mut model, "next question", Some(policy()))
+        .await
+        .unwrap();
+    assert!(model.requests.is_empty());
+    assert!(state.lock().unwrap().compaction.is_some());
+    let guard = saved_guard(&state);
+    // Streak-neutral, the probe window is armed, and the real-usage verdict is.
+    assert_eq!(guard.fallback_streak, 2);
+    assert!(guard.fallback_probe_at - now() > 290.0);
+    assert!(guard.verify_pending);
+    let view = &model.views[0];
+    let carrier = view
+        .iter()
+        .map(|message| format!("{message:?}"))
+        .find(|text| text.contains("REFERENCE ONLY"))
+        .expect("handoff row");
+    assert!(carrier.contains("deterministic fallback"), "{carrier}");
+    assert!(!carrier.contains("Summary failure reason"), "{carrier}");
+}
+
+#[tokio::test]
+async fn a_streak_skip_ignores_abort_on_summary_failure_and_a_due_probe_calls_the_model() {
+    let (mut session, state) = store(history());
+    with_guard(
+        &state,
+        CompactionGuard {
+            fallback_streak: 2,
+            ..CompactionGuard::default()
+        },
+    );
+    let aborting = CompactionPolicy {
+        abort_on_summary_failure: true,
+        ..policy()
+    };
+    let mut model = Script::new(None, text("fine"));
+    turn(&mut session, &mut model, "next question", Some(aborting))
+        .await
+        .unwrap();
+    assert!(state.lock().unwrap().compaction.is_some());
+
+    // The probe is due: the real summary is requested again and a healthy one resets the streak.
+    let (mut session, state) = store(history());
+    with_guard(
+        &state,
+        CompactionGuard {
+            fallback_streak: 2,
+            fallback_probe_at: now() - 1.0,
+            ..CompactionGuard::default()
+        },
+    );
+    let mut model = Script::new(Some(Ok("SUMMARY BODY".into())), text("fine"));
+    turn(&mut session, &mut model, "next question", Some(policy()))
+        .await
+        .unwrap();
+    assert_eq!(model.requests.len(), 1);
+    let guard = saved_guard(&state);
+    assert_eq!(guard.fallback_streak, 0);
+    assert_eq!(guard.fallback_probe_at, 0.0);
+}
+
+#[tokio::test]
+async fn a_small_middle_after_an_ineffective_strike_skips_the_summary_call() {
+    // A 40K window triggers at 30,000 tokens; the middle is a few thousand characters.
+    let wide = CompactionPolicy {
+        context_length: 40_000,
+        ..CompactionPolicy::default()
+    };
+    let rows: Vec<Message> = (0..16)
+        .map(|index| {
+            let content = format!("{index}: {}", "alpha beta gamma delta ".repeat(45));
+            if index % 2 == 0 {
+                Message::User { content }
+            } else {
+                Message::Assistant {
+                    content,
+                    reasoning: Vec::new(),
+                }
+            }
+        })
+        .collect();
+    let big = "lorem ipsum dolor ".repeat(8_000);
+    let mut planned = rows.clone();
+    planned.push(Message::User {
+        content: big.clone(),
+    });
+    let window = compaction::plan_window(&planned, &wide).unwrap();
+    let middle = compaction::estimate_messages_tokens(&window.turns);
+    assert!(middle < wide.threshold_tokens() / 10, "{middle}");
+
+    // One ineffectiveness strike plus a small middle: no summary call, deterministic fallback.
+    let (mut session, state) = store(rows.clone());
+    with_guard(
+        &state,
+        CompactionGuard {
+            ineffective_count: 1,
+            ..CompactionGuard::default()
+        },
+    );
+    let mut model = Script::new(None, text("fine"));
+    turn(&mut session, &mut model, &big, Some(wide.clone()))
+        .await
+        .unwrap();
+    assert!(model.requests.is_empty());
+    assert!(state.lock().unwrap().compaction.is_some());
+    let guard = saved_guard(&state);
+    // Streak-neutral, with the real-usage verdict armed.
+    assert_eq!(guard.fallback_streak, 0);
+    assert!(guard.verify_pending);
+
+    // Without the strike the same transcript asks the summary model.
+    let (mut session, state) = store(rows);
+    let mut model = Script::new(Some(Ok("SUMMARY BODY".into())), text("fine"));
+    turn(&mut session, &mut model, &big, Some(wide))
+        .await
+        .unwrap();
+    assert_eq!(model.requests.len(), 1);
+    assert!(state.lock().unwrap().compaction.is_some());
+}
+
+#[tokio::test]
+async fn a_failure_after_a_response_still_records_the_summary_usage() {
+    let usage = TokenUsage {
+        input_tokens: 900,
+        output_tokens: 40,
+        ..TokenUsage::default()
+    };
+    for error in [
+        ModelFailure::new(FailureKind::Empty, "summary response was empty"),
+        ModelFailure::new(FailureKind::Truncated, "finish_reason=length"),
+        ModelFailure::new(FailureKind::Refusal, "refusal content"),
+    ] {
+        let (mut session, state) = store(history());
+        let mut model = Script::queued(vec![Err(error.with_usage(Some(usage)).into())], false);
+        turn(&mut session, &mut model, "next question", Some(policy()))
+            .await
+            .unwrap();
+        let state = state.lock().unwrap();
+        assert_eq!(state.auxiliary.len(), 1);
+        assert_eq!(state.auxiliary[0].0, "compression");
+        assert_eq!(state.auxiliary[0].1.usage.input_tokens, 900);
+    }
+    // A failure with no response (a transport error) records nothing.
+    let (mut session, state) = store(history());
+    let mut model = Script::queued(
+        vec![Err(failure(FailureKind::Connection, None, "reset"))],
+        false,
+    );
+    turn(&mut session, &mut model, "next question", Some(policy()))
+        .await
+        .unwrap();
+    assert!(state.lock().unwrap().auxiliary.is_empty());
+}
+
+#[tokio::test]
+async fn both_attempts_of_a_main_model_retry_record_their_usage() {
+    let usage = TokenUsage {
+        input_tokens: 10,
+        ..TokenUsage::default()
+    };
+    let (mut session, state) = store(history());
+    let mut model = Script::queued(
+        vec![
+            Err(ModelFailure::new(FailureKind::Empty, "empty")
+                .with_usage(Some(usage))
+                .into()),
+            Ok(("SUMMARY BODY".to_owned(), Some(usage))),
+        ],
+        true,
+    );
+    turn(&mut session, &mut model, "next question", Some(policy()))
+        .await
+        .unwrap();
+    assert_eq!(state.lock().unwrap().auxiliary.len(), 2);
 }

@@ -4,7 +4,8 @@ use std::io;
 use anyhow::{Context, Result, ensure};
 use hermes_config::model::CacheTtl;
 use hermes_contracts::{Message, ModelReply, ToolCall};
-use hermes_runtime::{AdapterError, TextOutput};
+use hermes_runtime::compaction::FailureKind;
+use hermes_runtime::{AdapterError, SummaryRoute, TextOutput};
 use reqwest::header::HeaderValue;
 use reqwest::{Client, Url};
 use serde::Deserialize;
@@ -26,6 +27,7 @@ pub struct Messages {
     stream: bool,
     pub(super) system_prompt: Option<String>,
     thinking: ThinkingReplay,
+    pub(super) summary_model: Option<String>,
 }
 
 impl Messages {
@@ -98,7 +100,33 @@ impl Messages {
             tools,
             stream,
             system_prompt,
+            summary_model: None,
         })
+    }
+
+    /// Route summary calls to `auxiliary.compression.model`; a model equal to the main one is
+    /// not distinct.
+    #[must_use]
+    pub fn with_summary_model(mut self, model: Option<String>) -> Self {
+        self.summary_model = model.filter(|name| !name.trim().is_empty() && *name != self.model);
+        self
+    }
+
+    fn summary_model_name(&self, route: SummaryRoute) -> &str {
+        match (route, &self.summary_model) {
+            (SummaryRoute::Configured, Some(model)) => model,
+            _ => &self.model,
+        }
+    }
+
+    pub(super) fn summary_billing_route(
+        &self,
+        route: SummaryRoute,
+    ) -> hermes_runtime::pricing::BillingRoute {
+        let mut billing = self.billing_route();
+        self.summary_model_name(route)
+            .clone_into(&mut billing.model);
+        billing
     }
 
     /// Apply `prompt_caching.cache_ttl` from the profile; the default is `auto`.
@@ -151,9 +179,13 @@ impl Messages {
     /// `[system, ...]` with `max_tokens=None` (the model's output limit) and no tools.
     pub async fn summarize(
         &self,
+        route: SummaryRoute,
         wire: &[Value],
     ) -> Result<(String, Option<hermes_contracts::TokenUsage>), AdapterError> {
-        let body = self.summary_body(wire)?;
+        let mut body = self.summary_body(wire)?;
+        let model = self.summary_model_name(route);
+        body["model"] = json!(model);
+        body["max_tokens"] = json!(output_limit(model));
         let mut request = self
             .client
             .post(self.endpoint.clone())
@@ -162,18 +194,21 @@ impl Messages {
         if let Some(key) = &self.key {
             request = request.header("x-api-key", key);
         }
-        let response = request.send().await.map_err(reqwest::Error::without_url)?;
+        let response = request.send().await.map_err(super::transport_failure)?;
         if !response.status().is_success() {
-            return Err(
-                io::Error::other(format!("model HTTP status {}", response.status())).into(),
-            );
+            return Err(super::http_failure(response.status()));
         }
         let bytes = read_response(response).await?;
-        let reply: SummaryReply = serde_json::from_slice(&bytes)
-            .map_err(|_| io::Error::other("invalid model response"))?;
+        let reply: SummaryReply = serde_json::from_slice(&bytes).map_err(|_| {
+            super::summary_failure(FailureKind::InvalidJson, "invalid model response", None)
+        })?;
         let usage = super::normalize_usage(reply.usage.as_ref(), super::UsageMode::Anthropic);
         if reply.stop_reason.as_deref() == Some("max_tokens") {
-            return Err(io::Error::other("summary was truncated").into());
+            return Err(super::summary_failure(
+                FailureKind::Truncated,
+                super::TRUNCATED_SUMMARY,
+                usage,
+            ));
         }
         let text: String = reply
             .content
@@ -185,7 +220,11 @@ impl Messages {
             .collect::<Vec<_>>()
             .join("\n");
         if text.trim().is_empty() {
-            return Err(io::Error::other("summary response was empty").into());
+            return Err(super::summary_failure(
+                FailureKind::Empty,
+                "summary response was empty",
+                usage,
+            ));
         }
         Ok((text, usage))
     }

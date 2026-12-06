@@ -8,11 +8,13 @@
 use hermes_contracts::{Message, ToolCall};
 use serde_json::{Value, json};
 
+pub mod failure;
 mod fallback;
 pub mod guard;
 mod scaffold;
 mod summarize;
 
+pub use failure::{FailureKind, ModelFailure, SummaryFailure};
 pub use fallback::build_static_fallback_summary;
 pub use guard::CompactionGuard;
 

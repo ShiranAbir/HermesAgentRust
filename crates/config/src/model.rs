@@ -22,6 +22,9 @@ pub struct CompressionConfig {
     pub protect_first_n: Option<usize>,
     pub protect_last_n: Option<usize>,
     pub abort_on_summary_failure: Option<bool>,
+    /// `auxiliary.compression.model` on the main route (provider `auto`, no `base_url` or
+    /// `api_key`): the distinct summary model. Other routes are not ported and leave it unset.
+    pub summary_model: Option<String>,
 }
 
 /// `prompt_caching.cache_ttl` (`agent_init._init_prompt_cache_config`).
@@ -65,9 +68,30 @@ fn positive(node: &Yaml<'_>) -> Option<u64> {
     }
 }
 
+/// The summary model of `auxiliary.compression`, when it names a model on the main route.
+fn parse_summary_model(root: &Yaml<'_>) -> Option<String> {
+    let route = field(field(root, "auxiliary")?, "compression")?;
+    let setting = |key| {
+        field(route, key)
+            .and_then(text)
+            .filter(|v| !v.trim().is_empty())
+    };
+    if setting("provider").is_some_and(|provider| !provider.trim().eq_ignore_ascii_case("auto"))
+        || setting("base_url").is_some()
+        || setting("api_key").is_some()
+    {
+        return None;
+    }
+    setting("model").map(|model| model.trim().to_owned())
+}
+
 fn parse_compression(root: &Yaml<'_>) -> CompressionConfig {
+    let summary_model = parse_summary_model(root);
     let Some(section) = field(root, "compression") else {
-        return CompressionConfig::default();
+        return CompressionConfig {
+            summary_model,
+            ..CompressionConfig::default()
+        };
     };
     let number = |key| match field(section, key).and_then(scalar)? {
         Scalar::FloatingPoint(value) => Some(value.into_inner()),
@@ -92,6 +116,7 @@ fn parse_compression(root: &Yaml<'_>) -> CompressionConfig {
             Some(Scalar::Boolean(value)) => Some(value),
             _ => None,
         },
+        summary_model,
     }
 }
 
@@ -353,6 +378,29 @@ mod tests {
         assert_eq!(config.compression.protect_last_n, Some(5));
         let defaults = ModelConfig::parse("model: m").unwrap();
         assert!(defaults.compression.enabled.is_none() && defaults.context_length.is_none());
+    }
+
+    #[test]
+    fn reads_the_summary_model_from_the_main_route_only() {
+        let parse = |yaml: &str| ModelConfig::parse(yaml).unwrap().compression.summary_model;
+        assert_eq!(
+            parse("auxiliary: {compression: {provider: auto, model: cheap}}"),
+            Some("cheap".to_owned())
+        );
+        assert_eq!(
+            parse("compression: {enabled: true}\nauxiliary: {compression: {model: ' cheap '}}"),
+            Some("cheap".to_owned())
+        );
+        assert_eq!(parse("auxiliary: {compression: {model: ''}}"), None);
+        assert_eq!(
+            parse("auxiliary: {compression: {provider: openrouter, model: cheap}}"),
+            None
+        );
+        assert_eq!(
+            parse("auxiliary: {compression: {base_url: 'http://x', model: cheap}}"),
+            None
+        );
+        assert_eq!(parse("model: m"), None);
     }
 
     #[test]

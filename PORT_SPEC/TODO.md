@@ -241,9 +241,12 @@ Track the port against Nous Research Hermes Agent at
   - [x] Read skill-scaffold user turns (`/skill`, bundle, auto-load) as typed in the anchor index,
     task snapshot, focus hint and fallback summary.
   - [ ] Finish context compaction: stubs for tools the port lacks (browser, web, delegate, execute_code,
-    skill, vision, clarify, cronjob), duplicate-result back-references, image stripping, archive
-    pointers, the main-model retry, structural no-op backoff, fallback-streak and feasibility
-    skips, and status-code failure classification.
+    skill, vision, clarify, cronjob), duplicate-result back-references, image stripping and archive
+    pointers.
+  - [x] Classify summary failures by typed class and HTTP status carried from the provider adapters,
+    retry once on the main model after a distinct `auxiliary.compression.model` fails, back off after a
+    structural no-op, skip the summary call after two fallbacks in a row or a feasibility strike, and
+    record usage for summary calls that fail after a response.
   - [x] Send compaction summary requests through the Anthropic Messages and
     Responses adapters (upstream request body per api_mode, tool history as
     text on Messages) and compact gateway turns with the profile's
