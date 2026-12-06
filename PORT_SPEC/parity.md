@@ -1685,7 +1685,35 @@ refuse links. The pinned catalog comparison checks shared name, description,
 and category fields. `--enabled-only` follows global and platform disable lists.
 The `all` and `local` sources expose profile-local results. The hub and builtin
 source flags return empty results until their catalogs are ported. Skill
-installation and invocation remain open.
+installation remains open.
+
+## Model-facing skills tools
+
+`--toolset skills` (and the gateway default, `platform_toolsets.api_server` including
+`skills`) offers upstream's `skills_list` and `skill_view` with the pinned schemas.
+`skills_list` returns name, description and category of enabled, platform-compatible skills
+sorted by category then name, with the optional `category` filter and upstream's empty
+message. `skill_view` resolves a name, directory name or relative path (a duplicate name is
+refused as ambiguous, `plugin:skill` falls back to `plugin/skill`) and returns SKILL.md with
+tags, related skills, linked `references`, `templates`, `assets` and `scripts` and the
+`metadata` and `compatibility` fields. A second call with `file_path` reads one linked file.
+Absolute paths, `..` components and symbolic links are refused with upstream's error texts,
+a missing file lists `available_files`, and disabled or unsupported skills return upstream's
+errors. Files over the 256 KiB skill cap are refused; that text is a Rust addition. Output
+uses Python `json.dumps` separators and key order.
+
+The persisted per-session system prompt gains upstream's `## Skills` index between the tool
+guidance and the memory blocks, only when a skills tool is offered. Rows are grouped by
+category, one-skill categories print a bare row, descriptions are clipped at a word boundary
+to `skills.index_desc_limit` (60 to 1024, default 60), and `metadata.hermes` activation
+conditions follow the offered tools. A `chat -q` session uses the shorter one-shot wording.
+The index is built once and persisted, so later skill edits do not change a stored prompt.
+
+`skill_manage` ships in upstream's default toolsets but is not ported, so the index still
+names `skill_manage(action='patch')` as upstream does. Also open: plugin, external and
+project skill roots and tiers, readiness reporting (`required_environment_variables` are
+always empty and `setup_needed` false), SKILL.md preprocessing, the discovery cache, usage
+counters, view de-duplication, `skills.auto_load`, and the hermes-agent help guidance.
 
 Authenticated gateway chat uses the same profile persona reader in all three
 provider modes. The pinned gateway comparison verifies that unauthorized

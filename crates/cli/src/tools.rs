@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::memory_tool::{self, MemoryStore, Target};
+use crate::skills_tool::{self, SkillsTool};
 use crate::terminal::{self, Terminal, background::Registry, process};
 use crate::web::{self, Web};
 use crate::write_file::ApprovalContext;
@@ -23,6 +24,7 @@ pub enum Toolset {
     Terminal,
     Memory,
     Web,
+    Skills,
 }
 
 enum Tool {
@@ -43,6 +45,8 @@ enum Tool {
     Process(Arc<Registry>),
     WebSearch(Arc<Web>),
     WebExtract(Arc<Web>),
+    SkillsList(Arc<SkillsTool>),
+    SkillView(Arc<SkillsTool>),
 }
 
 impl Tool {
@@ -59,6 +63,8 @@ impl Tool {
             Self::Process(_) => process::TOOL,
             Self::WebSearch(_) => web::SEARCH_TOOL,
             Self::WebExtract(_) => web::EXTRACT_TOOL,
+            Self::SkillsList(_) => skills_tool::LIST_TOOL,
+            Self::SkillView(_) => skills_tool::VIEW_TOOL,
         }
     }
 
@@ -68,6 +74,8 @@ impl Tool {
             Self::Process(_) => process::definition(),
             Self::WebSearch(_) => web::search_definition(),
             Self::WebExtract(_) => web::extract_definition(),
+            Self::SkillsList(_) => skills_tool::list_definition(),
+            Self::SkillView(_) => skills_tool::view_definition(),
             Self::FixtureEcho => json!({
                 "name": self.name(),
                 "description": "Return the supplied text unchanged.",
@@ -181,6 +189,11 @@ impl Tools {
             && let Some(store) = &memory
         {
             tools.push(Tool::Memory(Arc::clone(store)));
+        }
+        if toolsets.contains(&Toolset::Skills) {
+            let skills = Arc::new(SkillsTool::new(profile));
+            tools.push(Tool::SkillsList(Arc::clone(&skills)));
+            tools.push(Tool::SkillView(skills));
         }
         if toolsets.contains(&Toolset::Web) {
             let web = Arc::new(Web::new());
@@ -399,9 +412,23 @@ impl Tools {
     /// guidance, then the frozen memory blocks.
     pub fn system_prompt(&self, soul: Option<String>) -> Option<String> {
         join_prompt(
-            join_prompt(soul, self.memory_guidance()),
+            join_prompt(
+                join_prompt(soul, self.memory_guidance()),
+                self.skills_index(),
+            ),
             self.memory_blocks(),
         )
+    }
+
+    /// The `## Skills` index, offered only with a skills tool. Upstream places it before
+    /// the memory blocks and uses a shorter variant for a single-query (`chat -q`) session.
+    pub fn skills_index(&self) -> Option<String> {
+        let skills = self.tools.iter().find_map(|tool| match tool {
+            Tool::SkillsList(skills) | Tool::SkillView(skills) => Some(skills),
+            _ => None,
+        })?;
+        let names: Vec<&str> = self.tools.iter().map(Tool::name).collect();
+        skills.index_prompt(&names, self.context == ApprovalContext::SingleQuery)
     }
 
     /// The system prompt rebuilt at a compaction boundary: the persona is read again and the
@@ -417,8 +444,14 @@ impl Tools {
             (!blocks.is_empty()).then(|| blocks.join("\n\n"))
         });
         let soul = profiles::read_soul(&self.profile).ok().flatten();
-        join_prompt(join_prompt(soul, self.memory_guidance()), blocks)
-            .filter(|prompt| !prompt.is_empty())
+        join_prompt(
+            join_prompt(
+                join_prompt(soul, self.memory_guidance()),
+                self.skills_index(),
+            ),
+            blocks,
+        )
+        .filter(|prompt| !prompt.is_empty())
     }
 
     pub fn definitions(&self) -> Result<Vec<Value>, serde_json::Error> {
@@ -477,6 +510,8 @@ impl ToolDispatcher for Tools {
             Tool::Process(_) => Ok(()),
             // Read-only external requests: no approval, and a replay only repeats a read.
             Tool::WebSearch(_) | Tool::WebExtract(_) => Ok(()),
+            // Local reads of profile files: a replay only repeats the read.
+            Tool::SkillsList(_) | Tool::SkillView(_) => Ok(()),
             Tool::TodoList => Ok(()),
         };
         if let Err(error) = path_result {
@@ -523,6 +558,8 @@ impl ToolDispatcher for Tools {
             Some(Tool::Process(registry)) => Ok(process::invoke(registry, &call.arguments).await),
             Some(Tool::WebSearch(web)) => Ok(web.search(&call.arguments).await),
             Some(Tool::WebExtract(web)) => Ok(web.extract(&call.arguments).await),
+            Some(Tool::SkillsList(skills)) => Ok(skills.list(&call.arguments)),
+            Some(Tool::SkillView(skills)) => Ok(skills.view(&call.arguments)),
             None => Err(io::Error::other("cannot dispatch an unavailable tool").into()),
         }
     }

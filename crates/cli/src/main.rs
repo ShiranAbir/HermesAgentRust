@@ -20,6 +20,7 @@ mod save_transcript;
 mod search_files;
 mod session_prompt;
 mod skills_list;
+mod skills_tool;
 mod slash;
 mod slash_registry;
 mod terminal;

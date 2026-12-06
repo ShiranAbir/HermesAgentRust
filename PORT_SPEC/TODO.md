@@ -303,6 +303,11 @@ Track the port against Nous Research Hermes Agent at
   - [x] List bounded profile-local skill metadata through the native CLI.
   - [x] Inspect installed profile-local skill metadata and preview without executing it.
     Upstream registry inspection remains open.
+  - [x] Offer `skills_list` and `skill_view` (`--toolset skills`, gateway default) with
+    progressive disclosure, linked files under the skill directory, enablement filtering and the
+    persisted `## Skills` prompt index. Open: `skill_manage` (in upstream's default toolsets),
+    plugin skills, external/project skill roots, readiness env capture and preprocessing, the
+    per-session catalog cache, and the hermes-agent help guidance.
   - [x] Filter the local catalog by source and profile skill enablement.
   - [x] List configured MCP servers from the selected profile without contacting them.
 - [ ] **Client rewrites.** Port the TUI, dashboard, and desktop shell using the

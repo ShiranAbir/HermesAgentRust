@@ -629,6 +629,9 @@ fn gateway_tools(profile_root: &Path, source: &str) -> Result<Tools> {
     if enabled("memory") {
         toolsets.push(Toolset::Memory);
     }
+    if enabled("skills") {
+        toolsets.push(Toolset::Skills);
+    }
     // An explicit `web` entry always offers the tools; the default set offers them only when
     // a Firecrawl backend is configured, as upstream's `check_fn` does.
     let explicit_web = selected

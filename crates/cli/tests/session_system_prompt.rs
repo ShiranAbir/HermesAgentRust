@@ -327,3 +327,43 @@ fn a_cron_run_persists_the_prompt_it_sent() {
     assert!(id.starts_with("cron-"));
     assert_eq!(stored.as_deref(), Some(sent.as_str()));
 }
+
+#[test]
+fn the_skills_index_joins_the_persisted_prompt_and_is_reused_after_skills_change() {
+    let home = tempfile::tempdir().unwrap();
+    seed(home.path());
+    let skill = home.path().join("skills/ops/deploy");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: deploy\ndescription: Ship it.\n---\nSteps\n",
+    )
+    .unwrap();
+    let (base, server) = serve(vec![answer()]);
+    assert!(
+        chat(home.path(), &base, &["--toolset", "skills"])
+            .status
+            .success()
+    );
+    let requests = server.join().unwrap();
+    let first = system(&requests[0]);
+    assert!(first.contains("<available_skills>\n  - deploy: Ship it.\n</available_skills>"));
+    assert!(first.find("## Skills").unwrap() < first.find("Fact A").unwrap());
+    let names: Vec<&str> = requests[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["skills_list", "skill_view"]);
+    let id = only_session(home.path());
+    assert_eq!(
+        stored_prompt(home.path(), &id).as_deref(),
+        Some(first.as_str())
+    );
+
+    // Without the toolset no index is offered.
+    let (base, server) = serve(vec![answer()]);
+    assert!(chat(home.path(), &base, &[]).status.success());
+    assert!(!system(&server.join().unwrap()[0]).contains("## Skills"));
+}

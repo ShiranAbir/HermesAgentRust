@@ -313,6 +313,8 @@ async fn gateway_chat_completions_uses_profile_provider_and_commits_session() {
                     "patch",
                     "read_file",
                     "search_files",
+                    "skill_view",
+                    "skills_list",
                     "todo_list",
                     "write_file"
                 ]
