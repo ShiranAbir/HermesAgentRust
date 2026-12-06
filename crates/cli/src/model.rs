@@ -79,7 +79,10 @@ impl Completions {
     }
 
     /// One non-streaming, tool-less summary call (`_call_summary_llm`: no `max_tokens`).
-    async fn summarize(&self, messages: &[Value]) -> Result<String, AdapterError> {
+    async fn summarize(
+        &self,
+        messages: &[Value],
+    ) -> Result<(String, Option<TokenUsage>), AdapterError> {
         let body = json!({"model": self.model, "messages": messages});
         let mut request = self.client.post(self.endpoint.clone()).json(&body);
         if let Some(key) = &self.key {
@@ -94,6 +97,7 @@ impl Completions {
         let body = read_response(response).await?;
         let completion: Completion = serde_json::from_slice(&body)
             .map_err(|_| io::Error::other("invalid model response"))?;
+        let usage = normalize_usage(completion.usage.as_ref(), UsageMode::Chat);
         let choice = completion
             .choices
             .into_iter()
@@ -106,11 +110,12 @@ impl Completions {
         {
             return Err(io::Error::other("summary was truncated").into());
         }
-        choice
+        let text = choice
             .message
             .content
             .filter(|text| !text.trim().is_empty())
-            .ok_or_else(|| io::Error::other("summary response was empty").into())
+            .ok_or_else(|| io::Error::other("summary response was empty"))?;
+        Ok((text, usage))
     }
 
     async fn complete(
@@ -279,9 +284,16 @@ pub(super) async fn report_normalized_usage(
     usage: Option<&Value>,
     mode: UsageMode,
 ) -> Result<(), AdapterError> {
-    let Some(usage) = usage.filter(|usage| usage.is_object()) else {
+    let Some(usage) = normalize_usage(usage, mode) else {
         return Ok(());
     };
+    output.report_usage(usage).await.map_err(io::Error::other)?;
+    Ok(())
+}
+
+/// The provider's usage object as normalized counters; `None` without an object.
+pub(super) fn normalize_usage(usage: Option<&Value>, mode: UsageMode) -> Option<TokenUsage> {
+    let usage = usage.filter(|usage| usage.is_object())?;
     let (raw_input, output_tokens, cache_read_tokens, cache_write_tokens) = match mode {
         UsageMode::Chat => (
             first_nonzero(usage, &[&["prompt_tokens"], &["input_tokens"]]),
@@ -346,18 +358,14 @@ pub(super) async fn report_normalized_usage(
     let cache_write_1h_tokens =
         first_nonzero(usage, &[&["cache_creation", "ephemeral_1h_input_tokens"]])
             .min(cache_write_tokens);
-    output
-        .report_usage(TokenUsage {
-            input_tokens,
-            output_tokens,
-            cache_read_tokens,
-            cache_write_tokens,
-            reasoning_tokens,
-            cache_write_1h_tokens,
-        })
-        .await
-        .map_err(io::Error::other)?;
-    Ok(())
+    Some(TokenUsage {
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+        reasoning_tokens,
+        cache_write_1h_tokens,
+    })
 }
 
 fn first_nonzero(value: &Value, paths: &[&[&str]]) -> u64 {
@@ -455,8 +463,15 @@ impl Model for ChatModel {
     }
 
     async fn summarize(&mut self, messages: &[Value]) -> Result<String, AdapterError> {
+        Ok(self.summarize_counted(messages).await?.0)
+    }
+
+    async fn summarize_counted(
+        &mut self,
+        messages: &[Value],
+    ) -> Result<(String, Option<TokenUsage>), AdapterError> {
         match self {
-            Self::Fixture(model) => model.summarize(messages).await,
+            Self::Fixture(model) => Ok((model.summarize(messages).await?, None)),
             Self::Completions(model) => model.summarize(messages).await,
             Self::Messages(model) => model.summarize(messages).await,
             Self::Responses(model) => model.summarize(messages).await,

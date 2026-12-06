@@ -161,9 +161,12 @@ Track the port against Nous Research Hermes Agent at
   - [x] Include normalized cache-read and cache-write counters in usage events.
   - [x] Report the 1-hour cache tier and reasoning tokens, price each call from a
     bundled official-docs subset, and accumulate durable per-session usage.
+  - [x] Port `session_model_usage` (per-model breakdown split on mid-session
+    model switches), gateway durable accounting through the CLI per-call path, and
+    compaction-summary (`compression` task) auxiliary usage.
   - [ ] Port the remaining pricing routes (live catalogs, Bedrock, Fireworks,
-    MiniMax, fast and served service tiers), `session_model_usage`, and gateway
-    durable accounting.
+    MiniMax, fast and served service tiers), actual cost, auxiliary usage for
+    other tasks, and a one-time seed of `session_model_usage` for older sessions.
 - [ ] **Agent behavior.** Port prompts, context assembly and compaction, memory,
   budgets, delegation, and recovery. Compare replay, ordering, and persisted
   results at public entry points.

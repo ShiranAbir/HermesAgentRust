@@ -1170,6 +1170,25 @@ or `thinking_tokens`; part of output, never priced twice) and
 `cache_write_1h_tokens` (Anthropic `cache_creation.ephemeral_1h_input_tokens`)
 only when non-zero.
 
+`session_model_usage` ports upstream's table (primary key session, model,
+provider, base URL, billing mode, task) and `_record_model_usage`: every
+incremental update also adds its delta to the row of the route active for that
+call, so a mid-session model switch is split correctly while the session row
+keeps its first route. A missing route falls back to the session row for main
+rows (`task` empty); auxiliary rows never inherit it and stay `unknown`/empty.
+Pinned upstream sends the gateway through the same per-call incremental
+`update_token_counts` as the CLI (no pinned main-loop caller passes
+`absolute=True`; only the worker `usage.main` payload can), so the native gateway
+now forwards `record_usage` through its client-history wrapper and persists the
+same row; `SqliteSession::set_usage_absolute` ports the absolute variant (sets
+counters, cost and call count, skips the breakdown) for callers that need it.
+Compaction summary calls report their provider usage and are recorded with
+`record_auxiliary_usage` under task `compression` (breakdown only, session
+counters untouched, as upstream's aux accounting). A summary that fails (for
+example truncated) records nothing, unlike upstream, which records at response
+validation. Covered by `crates/sqlite/tests/usage_accounting.rs`, a runtime
+compaction test, and `crates/cli/tests/gateway_usage.rs`.
+
 Pricing ports `estimate_usage_cost` over a bundled subset of the official-docs
 snapshot: Anthropic, OpenAI (GPT-5.6 and the older table), DeepSeek and Google
 Gemini rows with exact integer-thousandth arithmetic, Anthropic dotted and
@@ -1183,9 +1202,9 @@ rates, tiers, normalization and host inference, and
 calls, turns and resume, unpriced routes, and imported rows. Open: GPT-6
 tiers and Ultrafast/priority/fast service tiers, Bedrock, Fireworks and
 MiniMax rows, OpenRouter/Nous/models.dev/endpoint catalogs, the 30m/12h
-OpenAI cache write tiers, the `session_model_usage` per-model breakdown, absolute
-(gateway) updates and gateway durable accounting, auxiliary-call (compaction
-summary) usage, actual cost, and any CLI display of cost; there is no
+OpenAI cache write tiers, actual cost, auxiliary usage for tasks other than
+compaction, the v20 seed of `session_model_usage` from older session aggregates,
+and any CLI display of cost; there is no
 differential script against `update_token_counts` yet.
 
 ```sh

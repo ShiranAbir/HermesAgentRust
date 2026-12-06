@@ -1033,7 +1033,30 @@ CREATE TABLE IF NOT EXISTS session_metadata (
     parent_session_id TEXT,
     started_at REAL,
     ended_at REAL
-);";
+);
+CREATE TABLE IF NOT EXISTS session_model_usage (
+    session_id TEXT NOT NULL,
+    model TEXT NOT NULL,
+    billing_provider TEXT NOT NULL DEFAULT '',
+    billing_base_url TEXT NOT NULL DEFAULT '',
+    billing_mode TEXT NOT NULL DEFAULT '',
+    task TEXT NOT NULL DEFAULT '',
+    api_call_count INTEGER NOT NULL DEFAULT 0,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+    estimated_cost_usd REAL NOT NULL DEFAULT 0,
+    actual_cost_usd REAL NOT NULL DEFAULT 0,
+    cost_status TEXT,
+    cost_source TEXT,
+    first_seen REAL,
+    last_seen REAL,
+    PRIMARY KEY (session_id, model, billing_provider, billing_base_url, billing_mode, task)
+);
+CREATE INDEX IF NOT EXISTS idx_session_model_usage_session ON session_model_usage(session_id);
+CREATE INDEX IF NOT EXISTS idx_session_model_usage_model ON session_model_usage(model);";
 
 fn initialize_session_schema(transaction: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
     transaction.execute_batch(SESSION_SCHEMA)?;
@@ -1295,6 +1318,40 @@ impl Session for SqliteSession {
         .await?
     }
 
+    /// Port of `record_auxiliary_usage`: one `session_model_usage` delta under `task`,
+    /// leaving the session's own counters and route untouched.
+    async fn record_auxiliary_usage(
+        &mut self,
+        task: &str,
+        record: &UsageRecord,
+    ) -> Result<(), AdapterError> {
+        if task.is_empty() {
+            return Ok(());
+        }
+        let path = self.db_path.clone();
+        let id = self.id.to_string();
+        let task = task.to_owned();
+        let mut record = record.clone();
+        // Upstream's auxiliary recorder takes no billing mode.
+        record.billing_mode = None;
+        let lock = Arc::clone(&self.lock);
+        tokio::task::spawn_blocking(move || {
+            let _lock = lock;
+            let mut connection = connect(&path)?;
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            transaction.execute(
+                "INSERT INTO session_metadata(session_id) VALUES (?1) \
+                 ON CONFLICT(session_id) DO NOTHING",
+                [&id],
+            )?;
+            record_model_usage(&transaction, &id, &task, &record, 1)?;
+            transaction.commit()?;
+            Ok(())
+        })
+        .await?
+    }
+
     async fn record_usage(&mut self, record: &UsageRecord) -> Result<(), AdapterError> {
         let path = self.db_path.clone();
         let id = self.id.to_string();
@@ -1305,7 +1362,7 @@ impl Session for SqliteSession {
             let mut connection = connect(&path)?;
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            apply_usage_delta(&transaction, &id, &record)?;
+            apply_usage(&transaction, &id, &record, None)?;
             transaction.commit()?;
             Ok(())
         })
@@ -1423,13 +1480,19 @@ fn count(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
 
-/// Port of upstream's incremental `update_token_counts` for the main loop: counters and
-/// cost add to the stored totals, and the route columns fill only while empty. The first
-/// accounted call of a session (no recorded API calls) replaces the requested route.
-fn apply_usage_delta(
+/// Port of upstream's `update_token_counts` for the main loop. With `absolute` unset
+/// (the per-call path every pinned caller uses, CLI and gateway alike) counters and cost
+/// add to the stored totals; with `Some(api_calls)` (the cumulative path) the counters,
+/// cost and call count are set directly. The route columns fill only while empty, and
+/// the first accounted call of a session (no recorded API calls) replaces the requested
+/// route. Incremental updates also add to the `session_model_usage` row of the route
+/// active for that call, so a mid-session model switch is split correctly; absolute
+/// updates cannot be split back into routes and skip it.
+fn apply_usage(
     transaction: &rusqlite::Transaction<'_>,
     id: &str,
     record: &UsageRecord,
+    absolute: Option<i64>,
 ) -> rusqlite::Result<()> {
     transaction.execute(
         "INSERT INTO session_metadata(session_id) VALUES (?1) ON CONFLICT(session_id) DO NOTHING",
@@ -1460,23 +1523,50 @@ fn apply_usage_delta(
         )?;
     }
     let usage = &record.usage;
-    transaction.execute(
-        "UPDATE session_metadata SET \
-            input_tokens = COALESCE(input_tokens, 0) + ?2, \
-            output_tokens = COALESCE(output_tokens, 0) + ?3, \
-            cache_read_tokens = COALESCE(cache_read_tokens, 0) + ?4, \
-            cache_write_tokens = COALESCE(cache_write_tokens, 0) + ?5, \
-            reasoning_tokens = COALESCE(reasoning_tokens, 0) + ?6, \
-            estimated_cost_usd = COALESCE(estimated_cost_usd, 0) + COALESCE(?7, 0), \
+    let columns = [
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "cache_write_tokens",
+        "reasoning_tokens",
+    ];
+    let mut assignments: Vec<String> = columns
+        .iter()
+        .enumerate()
+        .map(|(index, column)| {
+            let slot = index + 2;
+            if absolute.is_some() {
+                format!("{column} = ?{slot}")
+            } else {
+                format!("{column} = COALESCE({column}, 0) + ?{slot}")
+            }
+        })
+        .collect();
+    assignments.push(if absolute.is_some() {
+        "estimated_cost_usd = COALESCE(?7, 0)".to_owned()
+    } else {
+        "estimated_cost_usd = COALESCE(estimated_cost_usd, 0) + COALESCE(?7, 0)".to_owned()
+    });
+    assignments.push(if absolute.is_some() {
+        "api_call_count = ?15".to_owned()
+    } else {
+        "api_call_count = COALESCE(api_call_count, 0) + ?15".to_owned()
+    });
+    let sql = format!(
+        "UPDATE session_metadata SET {}, \
             cost_status = COALESCE(?8, cost_status), \
             cost_source = COALESCE(?9, cost_source), \
             pricing_version = COALESCE(?10, pricing_version), \
             billing_provider = COALESCE(billing_provider, ?11), \
             billing_base_url = COALESCE(billing_base_url, ?12), \
             billing_mode = COALESCE(billing_mode, ?13), \
-            model = COALESCE(model, ?14), \
-            api_call_count = COALESCE(api_call_count, 0) + 1 \
+            model = COALESCE(model, ?14) \
          WHERE session_id = ?1",
+        assignments.join(", "),
+    );
+    let api_calls = absolute.unwrap_or(1);
+    transaction.execute(
+        &sql,
         params![
             id,
             count(usage.input_tokens),
@@ -1492,9 +1582,119 @@ fn apply_usage_delta(
             record.billing_base_url,
             record.billing_mode,
             record.model,
+            api_calls,
+        ],
+    )?;
+    if absolute.is_none() {
+        record_model_usage(transaction, id, "", record, api_calls)?;
+    }
+    Ok(())
+}
+
+/// Port of `_record_model_usage`: add one usage delta to the `session_model_usage` row of
+/// `(model, provider, base URL, billing mode, task)`. A main-loop row (`task` empty) falls
+/// back to the session's route for what the record omits, after the session update; an
+/// auxiliary row never inherits the main-loop route, so missing fields stay
+/// `unknown`/empty.
+fn record_model_usage(
+    transaction: &rusqlite::Transaction<'_>,
+    id: &str,
+    task: &str,
+    record: &UsageRecord,
+    api_calls: i64,
+) -> rusqlite::Result<()> {
+    type Route = (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let session: Route = if task.is_empty() {
+        transaction
+            .query_row(
+                "SELECT model, billing_provider, billing_base_url, billing_mode \
+                 FROM session_metadata WHERE session_id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?
+            .unwrap_or_default()
+    } else {
+        (None, None, None, None)
+    };
+    let pick = |own: &Option<String>, fallback: Option<String>| {
+        own.clone()
+            .filter(|value| !value.is_empty())
+            .or(fallback.filter(|value| !value.is_empty()))
+    };
+    let model = pick(&record.model, session.0).unwrap_or_else(|| "unknown".to_owned());
+    let provider = pick(&record.billing_provider, session.1).unwrap_or_default();
+    let base_url = pick(&record.billing_base_url, session.2).unwrap_or_default();
+    let mode = pick(&record.billing_mode, session.3).unwrap_or_default();
+    let usage = &record.usage;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |elapsed| elapsed.as_secs_f64());
+    transaction.execute(
+        "INSERT INTO session_model_usage (\
+            session_id, model, billing_provider, billing_base_url, billing_mode, task, \
+            api_call_count, input_tokens, output_tokens, cache_read_tokens, \
+            cache_write_tokens, reasoning_tokens, estimated_cost_usd, actual_cost_usd, \
+            cost_status, cost_source, first_seen, last_seen) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, ?14, ?15, ?16, ?16) \
+         ON CONFLICT(session_id, model, billing_provider, billing_base_url, billing_mode, task) \
+         DO UPDATE SET \
+            api_call_count = api_call_count + excluded.api_call_count, \
+            input_tokens = input_tokens + excluded.input_tokens, \
+            output_tokens = output_tokens + excluded.output_tokens, \
+            cache_read_tokens = cache_read_tokens + excluded.cache_read_tokens, \
+            cache_write_tokens = cache_write_tokens + excluded.cache_write_tokens, \
+            reasoning_tokens = reasoning_tokens + excluded.reasoning_tokens, \
+            estimated_cost_usd = estimated_cost_usd + excluded.estimated_cost_usd, \
+            actual_cost_usd = actual_cost_usd + excluded.actual_cost_usd, \
+            cost_status = COALESCE(excluded.cost_status, cost_status), \
+            cost_source = COALESCE(excluded.cost_source, cost_source), \
+            last_seen = excluded.last_seen",
+        params![
+            id,
+            model,
+            provider,
+            base_url,
+            mode,
+            task,
+            api_calls,
+            count(usage.input_tokens),
+            count(usage.output_tokens),
+            count(usage.cache_read_tokens),
+            count(usage.cache_write_tokens),
+            count(usage.reasoning_tokens),
+            record.estimated_cost_usd.unwrap_or(0.0),
+            record.cost_status,
+            record.cost_source,
+            now,
         ],
     )?;
     Ok(())
+}
+
+/// One `session_model_usage` row: the usage of one route (and task) inside a session.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ModelUsageRow {
+    pub model: String,
+    pub billing_provider: String,
+    pub billing_base_url: String,
+    pub billing_mode: String,
+    /// Empty for the main loop; auxiliary calls name their task (`compression`).
+    pub task: String,
+    pub api_call_count: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub reasoning_tokens: i64,
+    pub estimated_cost_usd: f64,
+    pub cost_status: Option<String>,
+    pub cost_source: Option<String>,
 }
 
 /// Durable per-session usage counters as stored in `session_metadata`.
@@ -1516,6 +1716,67 @@ pub struct SessionUsageTotals {
 }
 
 impl SqliteSession {
+    /// The per-route breakdown of this session's usage, ordered by task, model and route.
+    pub async fn model_usage(&self) -> Result<Vec<ModelUsageRow>, AdapterError> {
+        let path = self.db_path.clone();
+        let id = self.id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let connection = connect(&path)?;
+            let mut statement = connection.prepare(
+                "SELECT model, billing_provider, billing_base_url, billing_mode, task, \
+                 api_call_count, input_tokens, output_tokens, cache_read_tokens, \
+                 cache_write_tokens, reasoning_tokens, estimated_cost_usd, cost_status, \
+                 cost_source FROM session_model_usage WHERE session_id = ?1 \
+                 ORDER BY task, model, billing_provider, billing_base_url, billing_mode",
+            )?;
+            let rows = statement.query_map([id], |row| {
+                Ok(ModelUsageRow {
+                    model: row.get(0)?,
+                    billing_provider: row.get(1)?,
+                    billing_base_url: row.get(2)?,
+                    billing_mode: row.get(3)?,
+                    task: row.get(4)?,
+                    api_call_count: row.get(5)?,
+                    input_tokens: row.get(6)?,
+                    output_tokens: row.get(7)?,
+                    cache_read_tokens: row.get(8)?,
+                    cache_write_tokens: row.get(9)?,
+                    reasoning_tokens: row.get(10)?,
+                    estimated_cost_usd: row.get(11)?,
+                    cost_status: row.get(12)?,
+                    cost_source: row.get(13)?,
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await?
+    }
+
+    /// Upstream's `update_token_counts(absolute=True)`: set the session counters, cost and
+    /// call count to cumulative totals (the record carries the totals, not a delta). It
+    /// writes no `session_model_usage` row because cumulative totals cannot be split back
+    /// into routes.
+    pub async fn set_usage_absolute(
+        &mut self,
+        record: &UsageRecord,
+        api_call_count: u64,
+    ) -> Result<(), AdapterError> {
+        let path = self.db_path.clone();
+        let id = self.id.to_string();
+        let record = record.clone();
+        let lock = Arc::clone(&self.lock);
+        tokio::task::spawn_blocking(move || {
+            let _lock = lock;
+            let mut connection = connect(&path)?;
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            apply_usage(&transaction, &id, &record, Some(count(api_call_count)))?;
+            transaction.commit()?;
+            Ok(())
+        })
+        .await?
+    }
+
     /// The accumulated usage counters of this session; zero when nothing was recorded.
     pub async fn usage_totals(&self) -> Result<SessionUsageTotals, AdapterError> {
         let path = self.db_path.clone();

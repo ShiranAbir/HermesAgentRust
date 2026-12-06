@@ -20,6 +20,7 @@ struct State {
     rows: Vec<Message>,
     compaction: Option<Compaction>,
     guard: Option<CompactionGuard>,
+    auxiliary: Vec<(String, hermes_runtime::pricing::UsageRecord)>,
 }
 
 struct Store(SessionId, Arc<Mutex<State>>);
@@ -57,6 +58,19 @@ impl Session for Store {
         Ok(())
     }
 
+    async fn record_auxiliary_usage(
+        &mut self,
+        task: &str,
+        usage: &hermes_runtime::pricing::UsageRecord,
+    ) -> Result<(), AdapterError> {
+        self.1
+            .lock()
+            .unwrap()
+            .auxiliary
+            .push((task.to_owned(), usage.clone()));
+        Ok(())
+    }
+
     async fn started_tool(&self) -> Result<Option<String>, AdapterError> {
         Ok(None)
     }
@@ -78,6 +92,7 @@ struct Script {
     requests: Vec<Vec<Value>>,
     views: Vec<Vec<Message>>,
     usage: Option<TokenUsage>,
+    summary_usage: Option<TokenUsage>,
 }
 
 impl Script {
@@ -88,6 +103,7 @@ impl Script {
             requests: Vec::new(),
             views: Vec::new(),
             usage: None,
+            summary_usage: None,
         }
     }
 }
@@ -112,6 +128,14 @@ impl Model for Script {
             .take()
             .expect("unexpected summary request")
             .map_err(|error| io::Error::other(error).into())
+    }
+
+    async fn summarize_counted(
+        &mut self,
+        messages: &[Value],
+    ) -> Result<(String, Option<TokenUsage>), AdapterError> {
+        let usage = self.summary_usage;
+        Ok((self.summarize(messages).await?, usage))
     }
 }
 
@@ -221,6 +245,7 @@ fn store(rows: Vec<Message>) -> (Store, Arc<Mutex<State>>) {
         rows,
         compaction: None,
         guard: None,
+        auxiliary: Vec::new(),
     }));
     (
         Store(SessionId::new_interactive(), Arc::clone(&state)),
@@ -633,4 +658,23 @@ fn protected_tool_group_is_never_split() {
     let compacted = compaction::assemble(&rows, &window, "BODY");
     assert_paired(&compacted);
     assert!(compacted.iter().any(carries_summary));
+}
+
+#[tokio::test]
+async fn compaction_summary_usage_is_recorded_as_auxiliary_compression_usage() {
+    let (mut session, state) = store(history());
+    let mut model = Script::new(Some(Ok("SUMMARY BODY".into())), text("fine"));
+    model.summary_usage = Some(TokenUsage {
+        input_tokens: 300,
+        output_tokens: 40,
+        ..TokenUsage::default()
+    });
+    turn(&mut session, &mut model, "next question", Some(policy()))
+        .await
+        .unwrap();
+    let state = state.lock().unwrap();
+    assert_eq!(state.auxiliary.len(), 1);
+    assert_eq!(state.auxiliary[0].0, "compression");
+    assert_eq!(state.auxiliary[0].1.usage.input_tokens, 300);
+    assert_eq!(state.auxiliary[0].1.usage.output_tokens, 40);
 }

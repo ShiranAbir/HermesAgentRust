@@ -513,6 +513,23 @@ impl Session for ClientHistory {
         self.inner.save_compaction_guard(guard).await
     }
 
+    /// Gateway turns account through the same per-call path as CLI turns, as upstream's
+    /// shared `update_token_counts` chokepoint does.
+    async fn record_usage(
+        &mut self,
+        usage: &hermes_runtime::pricing::UsageRecord,
+    ) -> Result<(), AdapterError> {
+        self.inner.record_usage(usage).await
+    }
+
+    async fn record_auxiliary_usage(
+        &mut self,
+        task: &str,
+        usage: &hermes_runtime::pricing::UsageRecord,
+    ) -> Result<(), AdapterError> {
+        self.inner.record_auxiliary_usage(task, usage).await
+    }
+
     async fn started_tool(&self) -> Result<Option<String>, AdapterError> {
         self.inner.started_tool().await
     }

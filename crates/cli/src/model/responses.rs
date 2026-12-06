@@ -111,7 +111,10 @@ impl Responses {
     /// One non-streaming, tool-less summary call: upstream's `_CodexCompletionsAdapter` body
     /// (`instructions` from the system message, shared chat-to-Responses input, `store: false`;
     /// no reasoning, `include`, tools or output cap).
-    pub async fn summarize(&self, wire: &[Value]) -> Result<String, AdapterError> {
+    pub async fn summarize(
+        &self,
+        wire: &[Value],
+    ) -> Result<(String, Option<hermes_contracts::TokenUsage>), AdapterError> {
         let body = self.summary_body(wire)?;
         let mut request = self.client.post(self.endpoint.clone()).json(&body);
         if let Some(key) = &self.key {
@@ -126,6 +129,7 @@ impl Responses {
         let bytes = read_response(response).await?;
         let response: ApiResponse = serde_json::from_slice(&bytes)
             .map_err(|_| io::Error::other("invalid Responses API response"))?;
+        let usage = super::normalize_usage(response.usage.as_ref(), super::UsageMode::Responses);
         if !response
             .status
             .as_deref()
@@ -154,7 +158,7 @@ impl Responses {
         if text.trim().is_empty() {
             return Err(io::Error::other("summary response was empty").into());
         }
-        Ok(text)
+        Ok((text, usage))
     }
 
     /// Mirrors upstream's recovery for turns that carry only reasoning: the
