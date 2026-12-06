@@ -161,7 +161,8 @@ impl Recovery {
                 let reply = self.stitch(reply);
                 if let ModelReply::Text { chunks, .. } = &reply {
                     let joined = strip_think_blocks(&chunks.concat()).trim().to_owned();
-                    if joined.chars().count() >= STOP_PATH_MIN_CHARS && is_runaway_repetition(&joined)
+                    if joined.chars().count() >= STOP_PATH_MIN_CHARS
+                        && is_runaway_repetition(&joined)
                     {
                         return Ok(Step::Done(self.notice(repetition_stopped(), output).await?));
                     }

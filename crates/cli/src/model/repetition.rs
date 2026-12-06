@@ -207,7 +207,12 @@ mod tests {
     #[test]
     fn varied_prose_is_not_dominated() {
         let text: String = (0..80)
-            .map(|i| format!("Sentence number {i} says something entirely different about topic {}.\n", i * 7))
+            .map(|i| {
+                format!(
+                    "Sentence number {i} says something entirely different about topic {}.\n",
+                    i * 7
+                )
+            })
             .collect();
         assert!(!is_repetition_dominated(&text));
     }
@@ -235,7 +240,10 @@ mod tests {
         assert!(at >= STOP_PATH_MIN_CHARS - line.len());
         let mut calm = RunawayStreamWatch::new();
         for i in 0..2000 {
-            assert!(!calm.feed(&format!("distinct sentence {i} about unrelated subject {}.\n", i * i)));
+            assert!(!calm.feed(&format!(
+                "distinct sentence {i} about unrelated subject {}.\n",
+                i * i
+            )));
         }
     }
 }

@@ -468,10 +468,17 @@ fn repetition_dominated_truncation_aborts_before_any_continuation() {
 #[test]
 fn short_repetitive_truncation_is_still_continued() {
     for wire in WIRES {
-        let stop = if wire == Wire::Chat { "stop" } else { "end_turn" };
+        let stop = if wire == Wire::Chat {
+            "stop"
+        } else {
+            "end_turn"
+        };
         let (reply, requests) = run(
             wire,
-            vec![say(LENGTH(wire), "ha ha ha ha ha ha ha ha"), say(stop, "done")],
+            vec![
+                say(LENGTH(wire), "ha ha ha ha ha ha ha ha"),
+                say(stop, "done"),
+            ],
             false,
         );
         assert_eq!(requests.len(), 2);
@@ -482,10 +489,17 @@ fn short_repetitive_truncation_is_still_continued() {
 #[test]
 fn runaway_completed_reply_is_discarded_at_stop_scale() {
     for wire in WIRES {
-        let stop = if wire == Wire::Chat { "stop" } else { "end_turn" };
+        let stop = if wire == Wire::Chat {
+            "stop"
+        } else {
+            "end_turn"
+        };
         let (reply, _) = run(wire, vec![say(stop, looped(20_000))], false);
         let text = reply["response"].as_str().unwrap();
-        assert!(text.contains("so the repeated output was discarded"), "{text}");
+        assert!(
+            text.contains("so the repeated output was discarded"),
+            "{text}"
+        );
         // Below runaway scale an asked-for repeat is delivered.
         let (reply, _) = run(wire, vec![say(stop, looped(4_000))], false);
         assert!(reply["response"].as_str().unwrap().len() >= 4_000);
@@ -497,5 +511,8 @@ fn live_chat_stream_loop_is_cut() {
     let (reply, requests) = run(Wire::Chat, vec![say("stop", looped(20_000))], true);
     assert_eq!(requests.len(), 1);
     let text = reply["response"].as_str().unwrap();
-    assert!(text.contains("the stream was stopped instead of running on"), "{text}");
+    assert!(
+        text.contains("the stream was stopped instead of running on"),
+        "{text}"
+    );
 }

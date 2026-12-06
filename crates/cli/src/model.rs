@@ -18,8 +18,8 @@ use truncation::{Attempt, Recovery, Step};
 
 mod anthropic;
 mod reasoning_replay;
-mod responses;
 mod repetition;
+mod responses;
 mod truncation;
 
 pub use anthropic::Messages;
