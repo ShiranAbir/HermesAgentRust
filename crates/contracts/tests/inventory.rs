@@ -36,7 +36,10 @@ fn inventory_rows_are_well_formed() {
             rows += 1;
             let cols: Vec<&str> = line.split('\t').collect();
             if cols.len() != 6 {
-                problems.push(format!("{name}:{row}: expected 6 columns, got {}", cols.len()));
+                problems.push(format!(
+                    "{name}:{row}: expected 6 columns, got {}",
+                    cols.len()
+                ));
                 continue;
             }
             if cols[0].is_empty() || cols[1].is_empty() || cols[2].is_empty() {
@@ -49,12 +52,19 @@ fn inventory_rows_are_well_formed() {
                 problems.push(format!("{name}:{row}: invalid status {:?}", cols[3]));
             }
             if cols[3] == "done" && cols[4].trim().is_empty() {
-                problems.push(format!("{name}:{row}: done row {} has empty port_ref", cols[0]));
+                problems.push(format!(
+                    "{name}:{row}: done row {} has empty port_ref",
+                    cols[0]
+                ));
             }
         }
         if rows == 0 {
             problems.push(format!("{name}: no rows"));
         }
     }
-    assert!(problems.is_empty(), "inventory problems:\n{}", problems.join("\n"));
+    assert!(
+        problems.is_empty(),
+        "inventory problems:\n{}",
+        problems.join("\n")
+    );
 }
