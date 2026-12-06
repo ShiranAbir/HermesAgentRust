@@ -110,7 +110,9 @@ fn yolo_on_skips_the_dangerous_command_prompt() {
     let output = fixture.run(&[], &[rm_build(), text("done")], "/yolo\nclean\n");
     let text = out(&output);
     assert!(!text.contains("DANGEROUS COMMAND"), "{text}");
-    assert!(!fixture.root().join("work/build").exists());
+    let build = fixture.root().join("work/build");
+    // The approval layer runs on every platform. Shell execution is Unix-only.
+    assert_eq!(build.exists(), !cfg!(unix));
 }
 
 #[test]
