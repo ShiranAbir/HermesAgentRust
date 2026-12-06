@@ -1,0 +1,20 @@
+//! Model provider layer: wire clients (chat completions, Anthropic messages, Responses), the
+//! provider registry, `api_mode` resolution, named custom providers and `auxiliary.<task>` routing.
+//!
+//! This crate owns no CLI, terminal or gateway concerns, so the gateway, TUI RPC, ACP and desktop
+//! front ends can all build model clients through it.
+#![forbid(unsafe_code)]
+
+pub mod api_mode;
+pub mod auxiliary;
+pub mod custom;
+mod fixture;
+pub mod model;
+pub mod profiles;
+pub mod registry;
+pub mod transports;
+
+pub use api_mode::ApiMode;
+pub use fixture::FixtureModel;
+pub use model::{ChatModel, Completions, Messages, Responses, summary_wire_body};
+pub use registry::{Build, ProviderProfile, Transport};

@@ -12,12 +12,9 @@ use anyhow::Result;
 use hermes_config::model::ModelConfig;
 use hermes_config::providers::{CustomProvider, CustomProviders};
 
-use crate::ApiMode;
-use crate::credentials;
+use crate::api_mode::ApiMode;
 use crate::model::ChatModel;
-
-/// Names of the built-in direct providers; only a keyed `providers:` entry may take one over.
-const BUILTIN_NAMES: [&str; 3] = ["openai", "anthropic", "openrouter"];
+use hermes_config::credentials;
 
 /// The credential upstream sends when a named custom provider declares none.
 const PLACEHOLDER_KEY: &str = "no-key-required";
@@ -71,7 +68,7 @@ fn usable_secret(value: &str) -> bool {
 /// The entry `name` selects, if any. Built-in names defer to the built-in unless a keyed
 /// `providers:` entry spells the name.
 pub fn find<'a>(providers: &'a CustomProviders, name: &str) -> Option<&'a CustomProvider> {
-    let builtin = BUILTIN_NAMES.contains(&hermes_config::providers::normalize_name(name).as_str());
+    let builtin = crate::registry::is_builtin_name(&hermes_config::providers::normalize_name(name));
     if providers.legacy_is_mapping {
         eprintln!(
             "Warning: custom_providers in config.yaml is a dict, not a list. Each entry must be prefixed with '-' in YAML. Run 'hermes doctor' for details."
@@ -152,41 +149,29 @@ pub fn main_route(
     Some(route(entry, explicit_base_url, None, explicit_mode, None))
 }
 
-/// Upstream's alias table for the built-in direct providers: `hermes_cli.providers`
-/// (`openai` is a legacy alias of `openrouter`) and `auth._PROVIDER_ALIASES` (`claude`).
-fn builtin_canonical(name: &str) -> Option<&'static str> {
-    match hermes_config::providers::normalize_name(name).as_str() {
-        "openrouter" | "openai" => Some("openrouter"),
-        "anthropic" | "claude" | "claude-code" => Some("anthropic"),
-        _ => None,
-    }
-}
-
 /// The route a built-in `--provider` slug or alias selects: the provider's public endpoint and
 /// the key its standard variable resolves to (`OPENROUTER_BASE_URL` overrides the endpoint).
 /// `Ok(None)` when the name is not a built-in; an error when its credential is missing.
 pub fn builtin_route(name: &str) -> Result<Option<Route>, String> {
-    let Some(canonical) = builtin_canonical(name) else {
+    // Upstream's alias table for the built-in direct providers: `hermes_cli.providers`
+    // (`openai` is a legacy alias of `openrouter`) and `auth._PROVIDER_ALIASES` (`claude`).
+    let normalized = hermes_config::providers::normalize_name(name);
+    let Some(profile) = crate::registry::route_profile(&normalized) else {
         return Ok(None);
     };
-    let Some((_, default_url, variable)) = crate::auxiliary::NAMED_PROVIDERS
-        .iter()
-        .find(|entry| entry.0 == canonical)
-    else {
-        return Ok(None);
-    };
+    let canonical = profile.name;
+    let variable = profile.key_env;
     let key = credentials::secret(variable)
         .filter(|key| usable_secret(key))
         .ok_or_else(|| {
             format!("No credentials found for provider '{canonical}'. Set {variable}.")
         })?;
-    let base_url = match canonical {
-        "openrouter" => credentials::secret("OPENROUTER_BASE_URL")
-            .map(|url| url.trim_end_matches('/').to_owned())
-            .filter(|url| !url.is_empty()),
-        _ => None,
-    }
-    .unwrap_or_else(|| (*default_url).to_owned());
+    let base_url = profile
+        .route_base_url_env
+        .and_then(credentials::secret)
+        .map(|url| url.trim_end_matches('/').to_owned())
+        .filter(|url| !url.is_empty())
+        .unwrap_or_else(|| profile.base_url.to_owned());
     let mode = ApiMode::infer_from_url(&base_url);
     Ok(Some(Route {
         provider: canonical.to_owned(),
@@ -198,70 +183,18 @@ pub fn builtin_route(name: &str) -> Result<Option<Route>, String> {
     }))
 }
 
-/// What `build` needs to construct a wire client for a route.
-pub struct Build<'a> {
-    pub base_url: &'a str,
-    pub model: String,
-    pub mode: ApiMode,
-    pub stream: bool,
-    pub definitions: Vec<serde_json::Value>,
-    pub system_prompt: Option<String>,
-    pub cache_ttl: hermes_config::model::CacheTtl,
-    pub route_ttl_ceilings: &'a hermes_config::model::CacheTtlCeilings,
-    pub reasoning: Option<hermes_config::model::ReasoningConfig>,
-}
+pub use crate::registry::Build;
 
 /// The client for `args.mode`, shared by startup and the interactive `/model` switch.
 pub fn build(args: Build<'_>) -> Result<ChatModel> {
-    use crate::model::{Completions, Messages, Responses};
-    let Build {
-        base_url,
-        model,
-        mode,
-        stream,
-        definitions,
-        system_prompt,
-        cache_ttl,
-        route_ttl_ceilings,
-        reasoning,
-    } = args;
-    Ok(match mode {
-        ApiMode::ChatCompletions => ChatModel::Completions(Completions::with_system_prompt(
-            base_url,
-            model,
-            stream,
-            definitions,
-            system_prompt,
-        )?),
-        ApiMode::AnthropicMessages => ChatModel::Messages(
-            Messages::with_system_prompt(base_url, model, stream, definitions, system_prompt)?
-                .with_prompt_caching(cache_ttl, route_ttl_ceilings)
-                .with_reasoning(reasoning.clone()),
-        ),
-        ApiMode::CodexResponses => ChatModel::Responses(
-            Responses::with_system_prompt(base_url, model, stream, definitions, system_prompt)?
-                .with_reasoning(reasoning),
-        ),
-    })
+    crate::registry::transport(args.mode).build(args)
 }
 
 /// Give `model` the route's credential and `extra_headers`.
 pub fn finish(model: ChatModel, route: &Route) -> Result<ChatModel> {
-    let key = route.key.clone();
-    Ok(match model {
-        ChatModel::Completions(inner) => {
-            ChatModel::Completions(inner.with_api_key(key).with_extra_headers(&route.headers)?)
-        }
-        ChatModel::Messages(inner) => ChatModel::Messages(
-            inner
-                .with_api_key(&key)?
-                .with_extra_headers(&route.headers)?,
-        ),
-        ChatModel::Responses(inner) => {
-            ChatModel::Responses(inner.with_api_key(key).with_extra_headers(&route.headers)?)
-        }
-        other => other,
-    })
+    let transport = crate::registry::transport(route.mode);
+    let model = transport.with_key(model, route.key.clone())?;
+    transport.with_headers(model, &route.headers)
 }
 
 #[cfg(test)]

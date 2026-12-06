@@ -64,11 +64,11 @@ impl Responses {
             .map_err(|()| anyhow::anyhow!("invalid model base path"))?
             .pop_if_empty()
             .push("responses");
-        let key = crate::credentials::get("HERMES_RESPONSES_API_KEY")
+        let key = hermes_config::credentials::get("HERMES_RESPONSES_API_KEY")
             .filter(|key| !key.is_empty())
             .or_else(|| {
                 if official_openai_api_host(base_url) {
-                    crate::credentials::get("OPENAI_API_KEY").filter(|key| !key.is_empty())
+                    hermes_config::credentials::get("OPENAI_API_KEY").filter(|key| !key.is_empty())
                 } else {
                     None
                 }

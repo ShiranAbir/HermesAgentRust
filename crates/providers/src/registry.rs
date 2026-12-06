@@ -1,0 +1,99 @@
+//! The provider registry seam, modelled on upstream `providers/base.py` + the plugin registry.
+//!
+//! Two tables drive provider selection, so adding a provider or wire protocol means adding a
+//! module and one table entry rather than editing a central `match`:
+//!
+//! * [`ProviderProfile`] (one module under `profiles/`): a direct provider's name, endpoint,
+//!   credential variable and aliases, listed in [`crate::profiles::ALL`].
+//! * [`Transport`] (one module under `transports/`): how an [`ApiMode`] builds and authorizes a
+//!   wire client, listed in [`crate::transports::ALL`].
+
+use anyhow::Result;
+
+use crate::api_mode::ApiMode;
+use crate::model::ChatModel;
+
+/// A built-in direct provider.
+#[derive(Debug)]
+pub struct ProviderProfile {
+    pub name: &'static str,
+    /// Extra spellings that select this provider as a `--provider` route.
+    pub aliases: &'static [&'static str],
+    /// When set, a `--provider` route naming this provider resolves to the named profile instead
+    /// (upstream treats `openai` as a legacy alias of `openrouter`).
+    pub route_as: Option<&'static str>,
+    pub base_url: &'static str,
+    pub key_env: &'static str,
+    /// Variable that overrides `base_url` for an `auxiliary.<task>` route.
+    pub aux_base_url_env: Option<&'static str>,
+    /// Variable that overrides `base_url` for a `--provider` route.
+    pub route_base_url_env: Option<&'static str>,
+}
+
+/// How an [`ApiMode`] builds and authorizes its wire client.
+pub trait Transport: Sync {
+    fn mode(&self) -> ApiMode;
+
+    /// A client with the caller's full configuration.
+    fn build(&self, args: Build<'_>) -> Result<ChatModel>;
+
+    /// A plain (non-streaming, uncached) client, as `auxiliary.<task>` routes use.
+    fn plain(
+        &self,
+        base_url: &str,
+        model: String,
+        definitions: Vec<serde_json::Value>,
+        system_prompt: Option<String>,
+    ) -> Result<ChatModel>;
+
+    fn with_key(&self, model: ChatModel, key: String) -> Result<ChatModel>;
+
+    fn with_headers(&self, model: ChatModel, headers: &[(String, String)]) -> Result<ChatModel>;
+}
+
+/// What [`Transport::build`] needs to construct a wire client for a route.
+pub struct Build<'a> {
+    pub base_url: &'a str,
+    pub model: String,
+    pub mode: ApiMode,
+    pub stream: bool,
+    pub definitions: Vec<serde_json::Value>,
+    pub system_prompt: Option<String>,
+    pub cache_ttl: hermes_config::model::CacheTtl,
+    pub route_ttl_ceilings: &'a hermes_config::model::CacheTtlCeilings,
+    pub reasoning: Option<hermes_config::model::ReasoningConfig>,
+}
+
+/// The transport that speaks `mode`.
+pub fn transport(mode: ApiMode) -> &'static dyn Transport {
+    crate::transports::ALL
+        .iter()
+        .copied()
+        .find(|transport| transport.mode() == mode)
+        .expect("every ApiMode has a registered transport")
+}
+
+/// The built-in provider spelled exactly `name`.
+pub fn profile(name: &str) -> Option<&'static ProviderProfile> {
+    crate::profiles::ALL
+        .iter()
+        .copied()
+        .find(|profile| profile.name == name)
+}
+
+/// The built-in provider a `--provider` slug or alias selects (`name` already normalized).
+pub fn route_profile(name: &str) -> Option<&'static ProviderProfile> {
+    let found = crate::profiles::ALL
+        .iter()
+        .copied()
+        .find(|profile| profile.name == name || profile.aliases.contains(&name))?;
+    match found.route_as {
+        Some(target) => profile(target),
+        None => Some(found),
+    }
+}
+
+/// Whether `name` (already normalized) is a built-in provider name.
+pub fn is_builtin_name(name: &str) -> bool {
+    profile(name).is_some()
+}

@@ -41,11 +41,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::ApiMode;
 use crate::memory_tool::MemoryStore;
-use crate::model::ChatModel;
 use crate::skill_manage::{self, ReadMarks, SkillManage};
 use crate::skills_tool::{self, SkillsTool};
 use crate::workspace::Workspace;
 use crate::{auxiliary, memory_tool, profiles, providers, read_file, search_files};
+use hermes_providers::ChatModel;
 
 /// `_REVIEW_MAX_ITERATIONS`.
 const MAX_MODEL_CALLS: usize = 16;
