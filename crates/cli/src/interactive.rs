@@ -18,7 +18,7 @@ use hermes_runtime::approval::{
 };
 use hermes_runtime::compaction::CompactionPolicy;
 use hermes_runtime::{
-    AdapterError, ApprovalDecision, Model, Session, ToolDispatcher, ToolPreparation,
+    AdapterError, ApprovalDecision, Model, Session, SummaryRoute, ToolDispatcher, ToolPreparation,
 };
 use hermes_sqlite::{SqliteApprovalGrants, SqliteSession};
 use tokio::sync::{Mutex, mpsc};
@@ -577,6 +577,31 @@ impl Repl {
         Ok(())
     }
 
+    /// One summary call on `route`, recording its spend under the `compression` task whenever
+    /// the provider answered, including a response that then failed validation.
+    async fn summarize_on(
+        &mut self,
+        route: SummaryRoute,
+        request: &[serde_json::Value],
+    ) -> Result<(String, Option<hermes_contracts::TokenUsage>), AdapterError> {
+        let outcome = self.model.summarize_counted_on(route, request).await;
+        let usage = match &outcome {
+            Ok((_, usage)) => *usage,
+            Err(error) => hermes_runtime::compaction::failure::failure_usage(&**error),
+        };
+        if let Some(usage) = usage {
+            let record = hermes_runtime::pricing::usage_record(
+                self.model.summary_billing_route(route).as_ref(),
+                usage,
+            );
+            let _ = self
+                .session
+                .record_auxiliary_usage("compression", &record)
+                .await;
+        }
+        outcome
+    }
+
     /// `/compress` without arguments: summarize the whole history now. Unlike the automatic
     /// pass this ignores the threshold and the summary-failure cooldown.
     async fn compress(&mut self, args: &str) -> Result<()> {
@@ -655,14 +680,14 @@ impl Repl {
                 return Ok(());
             }
         };
-        let outcome = self.model.summarize_counted(&request).await;
-        if let Ok((_, Some(usage))) = &outcome {
-            let record =
-                hermes_runtime::pricing::usage_record(self.model.billing_route().as_ref(), *usage);
-            let _ = self
-                .session
-                .record_auxiliary_usage("compression", &record)
-                .await;
+        // Same routing as automatic compaction: the configured summary route first, then one
+        // main-model retry when a distinct summary model failed for any reason but no-provider.
+        let mut outcome = self.summarize_on(SummaryRoute::Configured, &request).await;
+        if let Err(error) = &outcome
+            && self.model.has_distinct_summary_model()
+            && !c::SummaryFailure::from_error(&**error).is_no_provider()
+        {
+            outcome = self.summarize_on(SummaryRoute::Main, &request).await;
         }
         let failure = match outcome {
             Ok((summary, _)) if !summary.trim().is_empty() => {
