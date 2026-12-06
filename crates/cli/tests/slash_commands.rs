@@ -269,7 +269,7 @@ fn resume_exact_id_switches_to_existing_history() {
         "{out}"
     );
     assert!(out.contains("continued target"), "{out}");
-    assert_eq!(Fixture::sessions(&output), [target_id.clone()]);
+    assert_eq!(Fixture::sessions(&output), std::slice::from_ref(&target_id));
     assert_eq!(fixture.transcript(&target_id).len(), 4);
 }
 
