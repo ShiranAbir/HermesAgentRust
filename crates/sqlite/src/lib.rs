@@ -292,8 +292,14 @@ pub fn list_sessions(
         } else {
             "NULL"
         };
+        // A rewound row (`active = 0`) no longer counts toward the live message total.
+        let active_filter = if message_columns.contains("active") {
+            "WHERE active IS NOT 0 "
+        } else {
+            ""
+        };
         format!(
-            "SELECT session_id, COUNT(*) AS actual_count, {timestamp} AS message_time, {sequence} AS message_sequence FROM messages GROUP BY session_id"
+            "SELECT session_id, COUNT(*) AS actual_count, {timestamp} AS message_time, {sequence} AS message_sequence FROM messages {active_filter}GROUP BY session_id"
         )
     } else {
         "SELECT NULL AS session_id, 0 AS actual_count, NULL AS message_time, NULL AS message_sequence WHERE 0".to_owned()
@@ -382,7 +388,7 @@ type ImportedSession = (
 );
 
 /// Columns added to `session_metadata` after the lineage slice: (name, SQL type).
-const EXTRA_METADATA_COLUMNS: [(&str, &str); 36] = [
+const EXTRA_METADATA_COLUMNS: [(&str, &str); 37] = [
     ("source", "TEXT"),
     ("title", "TEXT"),
     ("model", "TEXT"),
@@ -419,6 +425,7 @@ const EXTRA_METADATA_COLUMNS: [(&str, &str); 36] = [
     ("archived", "INTEGER NOT NULL DEFAULT 0"),
     ("auto_archived", "INTEGER NOT NULL DEFAULT 0"),
     ("pinned", "INTEGER NOT NULL DEFAULT 0"),
+    ("rewind_count", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
 /// Read the pinned Python Hermes SQLite session format without opening it for writes.
@@ -1450,6 +1457,18 @@ fn initialize_session_schema(transaction: &rusqlite::Transaction<'_>) -> rusqlit
             )?;
         }
     }
+    let active_present: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name = 'active')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !active_present {
+        // Soft-delete flag set by a rewind; rows stay for audit like upstream's `active = 0`.
+        transaction.execute(
+            "ALTER TABLE messages ADD COLUMN active INTEGER NOT NULL DEFAULT 1",
+            [],
+        )?;
+    }
     for (name, sql_type) in EXTRA_METADATA_COLUMNS {
         let present: bool = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('session_metadata') WHERE name = ?1)",
@@ -1743,8 +1762,10 @@ impl Session for SqliteSession {
         let id = self.id.to_string();
         tokio::task::spawn_blocking(move || {
             let connection = connect(&path)?;
-            let mut statement = connection
-                .prepare("SELECT payload FROM messages WHERE session_id = ?1 ORDER BY sequence")?;
+            let mut statement = connection.prepare(
+                "SELECT payload FROM messages WHERE session_id = ?1 AND active = 1 \
+                 ORDER BY sequence",
+            )?;
             let rows = statement.query_map([id], |row| row.get::<_, String>(0))?;
             rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
         })
@@ -2007,7 +2028,7 @@ fn bump_session_counters(
         return Ok(());
     }
     let mut statement =
-        transaction.prepare("SELECT payload FROM messages WHERE session_id = ?1")?;
+        transaction.prepare("SELECT payload FROM messages WHERE session_id = ?1 AND active = 1")?;
     let payloads = statement
         .query_map([id], |row| row.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
@@ -2483,6 +2504,140 @@ impl SqliteSession {
             bump_session_counters(&transaction, &id, appended, appended_calls)?;
             transaction.commit()?;
             Ok(())
+        })
+        .await?
+    }
+}
+
+/// A rewind the store declines; nothing changes.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum RewindRefused {
+    /// The session holds no user message.
+    #[error("no user message found to rewind")]
+    NoUserMessage,
+    /// Every remaining user turn lies inside the compacted prefix, so the summary that replaced
+    /// it would no longer match the stored rows.
+    #[error("target user message is no longer in session history")]
+    BeforeCompaction,
+}
+
+/// What a durable rewind removed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rewound {
+    /// The soft-deleted messages, oldest first; the first is the user turn that was backed up.
+    pub removed: Vec<Message>,
+    /// User turns actually undone (`turns` clamped to the oldest rewindable turn).
+    pub turns_undone: usize,
+}
+
+impl SqliteSession {
+    /// Port of `SessionDB.rewind_user_turn` for `/undo N` and `/retry` (N = 1): soft-delete
+    /// (`active = 0`) the Nth-from-last user message and every row after it, clamping to the
+    /// oldest rewindable turn. A user turn inside the compacted prefix is not rewindable:
+    /// the compaction keeps its `covered` count valid because only rows at or after it go.
+    /// In the same transaction a checkpoint for a tool call that was removed is dropped, the
+    /// live message and tool-call counters are recounted from the remaining rows, and
+    /// `rewind_count` increments. Usage totals are real spend and stay untouched.
+    pub async fn rewind_user_turns(&mut self, turns: usize) -> Result<Rewound, AdapterError> {
+        let path = self.db_path.clone();
+        let id = self.id.to_string();
+        let lock = Arc::clone(&self.lock);
+        tokio::task::spawn_blocking(move || {
+            let _lock = lock;
+            let mut connection = connect(&path)?;
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let rows = {
+                let mut statement = transaction.prepare(
+                    "SELECT sequence, payload FROM messages \
+                     WHERE session_id = ?1 AND active = 1 ORDER BY sequence",
+                )?;
+                let rows = statement
+                    .query_map([&id], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                rows.into_iter()
+                    .map(|(sequence, payload)| {
+                        Ok((sequence, serde_json::from_str::<Message>(&payload)?))
+                    })
+                    .collect::<Result<Vec<_>, AdapterError>>()?
+            };
+            let covered: i64 = transaction
+                .query_row(
+                    "SELECT covered FROM compactions WHERE session_id = ?1 \
+                     ORDER BY sequence DESC LIMIT 1",
+                    [&id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .unwrap_or(0);
+            let covered = usize::try_from(covered)?;
+            let users: Vec<usize> = rows
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, message))| matches!(message, Message::User { .. }))
+                .map(|(index, _)| index)
+                .collect();
+            if users.is_empty() {
+                return Err(RewindRefused::NoUserMessage.into());
+            }
+            let eligible: Vec<usize> = users
+                .into_iter()
+                .filter(|index| *index >= covered)
+                .collect();
+            if eligible.is_empty() {
+                return Err(RewindRefused::BeforeCompaction.into());
+            }
+            let turns_undone = turns.max(1).min(eligible.len());
+            let target = eligible[eligible.len() - turns_undone];
+            let first_sequence = rows[target].0;
+            let removed: Vec<Message> = rows[target..]
+                .iter()
+                .map(|(_, message)| message.clone())
+                .collect();
+            transaction.execute(
+                "UPDATE messages SET active = 0 \
+                 WHERE session_id = ?1 AND sequence >= ?2 AND active = 1",
+                params![id, first_sequence],
+            )?;
+            let started: Option<String> = transaction
+                .query_row(
+                    "SELECT call_id FROM started_tools WHERE session_id = ?1",
+                    [&id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(call_id) = started
+                && removed.iter().any(|message| match message {
+                    Message::AssistantToolCalls { calls, .. } => {
+                        calls.iter().any(|call| call.id == call_id)
+                    }
+                    _ => false,
+                })
+            {
+                transaction.execute("DELETE FROM started_tools WHERE session_id = ?1", [&id])?;
+            }
+            let kept = &rows[..target];
+            let kept_calls: usize = kept
+                .iter()
+                .map(|(_, message)| tool_call_total(std::slice::from_ref(message)))
+                .sum();
+            transaction.execute(
+                "INSERT INTO session_metadata(session_id) VALUES (?1) \
+                 ON CONFLICT(session_id) DO NOTHING",
+                [&id],
+            )?;
+            transaction.execute(
+                "UPDATE session_metadata SET message_count = ?2, tool_call_count = ?3, \
+                 rewind_count = COALESCE(rewind_count, 0) + 1 WHERE session_id = ?1",
+                params![id, count(kept.len() as u64), count(kept_calls as u64)],
+            )?;
+            transaction.commit()?;
+            Ok(Rewound {
+                removed,
+                turns_undone,
+            })
         })
         .await?
     }

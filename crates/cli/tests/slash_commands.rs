@@ -125,10 +125,10 @@ fn stderr(output: &Output) -> String {
 fn unported_slash_commands_are_not_sent_to_the_model() {
     let fixture = Fixture::new("{}\n");
     let replies = fixture.replies(&[text("ok")]);
-    let output = fixture.run(&replies, false, "/retry\n/undo 2\nreal\n");
+    let output = fixture.run(&replies, false, "/branch\n/rewind 2\nreal\n");
     let err = stderr(&output);
-    assert!(err.contains("/retry is not supported"), "{err}");
-    assert!(err.contains("/undo is not supported"), "{err}");
+    assert!(err.contains("/branch is not supported"), "{err}");
+    assert!(err.contains("/rewind is not supported"), "{err}");
     let messages = fixture.transcript(&Fixture::sessions(&output)[0]);
     assert_eq!(messages[0]["content"], "real");
     assert_eq!(messages.len(), 2);
@@ -208,7 +208,8 @@ fn help_lists_the_ported_commands_in_upstream_layout() {
     assert!(out.contains("/exit"), "{out}");
     assert!(out.contains("/version"), "{out}");
     // Commands this port does not run are not advertised.
-    assert!(!out.contains("/retry"), "{out}");
+    assert!(!out.contains("/branch"), "{out}");
+    assert!(out.contains("/retry") && out.contains("/undo"), "{out}");
     let out = stdout(&fixture.run(&replies, false, "/help skills\n/help compact\n"));
     assert!(out.contains("No skill commands installed."), "{out}");
     assert!(out.contains("/compact"), "{out}");
@@ -844,4 +845,117 @@ fn quit_delete_removes_the_session_and_other_arguments_keep_it_open() {
         2,
         "a plain /quit keeps the session"
     );
+}
+
+#[test]
+fn undo_backs_up_a_turn_and_the_conversation_continues() {
+    let fixture = Fixture::new("{}\n");
+    let replies = fixture.replies(&[text("a1"), text("a2"), text("a3")]);
+    let output = fixture.run(
+        &replies,
+        false,
+        "/undo\n/retry\nfirst\nsecond\n/undo\nthird\n/undo 9\n/undo x\n",
+    );
+    let out = stdout(&output);
+    for expected in [
+        "(._.) No messages to undo.",
+        "(._.) No messages to retry.",
+        "(^_^)b Undid 1 turn (2 message(s)). Backed up to: \"second\"",
+        "  2 message(s) remaining in history.",
+        "(^_^)b Undid 2 turns (4 message(s)). Backed up to: \"first\"",
+        "Invalid count \"x\" \u{2014} use /undo or /undo N.",
+    ] {
+        assert!(out.contains(expected), "{expected:?} missing from\n{out}");
+    }
+    let session = Fixture::sessions(&output)[0].clone();
+    // Everything was undone; the rows stay soft-deleted for audit.
+    assert!(fixture.transcript(&session).is_empty());
+    let (active, total): (i64, i64) = fixture
+        .database()
+        .query_row(
+            "SELECT COALESCE(SUM(active), 0), COUNT(*) FROM messages WHERE session_id = ?1",
+            [&session],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((active, total), (0, 6));
+    let (count, rewinds): (i64, i64) = fixture
+        .database()
+        .query_row(
+            "SELECT message_count, rewind_count FROM session_metadata WHERE session_id = ?1",
+            [&session],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((count, rewinds), (0, 2));
+}
+
+#[test]
+fn undo_then_a_new_message_continues_from_the_rewound_history() {
+    let fixture = Fixture::new("{}\n");
+    let replies = fixture.replies(&[text("a1"), text("a2"), text("a3")]);
+    let output = fixture.run(&replies, false, "one\ntwo\n/undo\nthree\n");
+    let session = Fixture::sessions(&output)[0].clone();
+    let messages = fixture.transcript(&session);
+    let contents: Vec<&str> = messages
+        .iter()
+        .map(|message| message["content"].as_str().unwrap())
+        .collect();
+    assert_eq!(contents, ["one", "a1", "three", "a3"]);
+}
+
+#[test]
+fn retry_resends_the_last_user_message() {
+    let fixture = Fixture::new("{}\n");
+    let replies = fixture.replies(&[text("bad"), text("good")]);
+    let output = fixture.run(&replies, false, "hello there\n/retry\n");
+    let out = stdout(&output);
+    assert!(out.contains("(^_^)b Retrying: \"hello there\""), "{out}");
+    let session = Fixture::sessions(&output)[0].clone();
+    let messages = fixture.transcript(&session);
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    assert_eq!(messages[0]["content"], "hello there");
+    assert_eq!(messages[1]["content"], "good");
+}
+
+#[test]
+fn undo_across_a_compaction_boundary_is_refused_with_its_text() {
+    let fixture = Fixture::new(
+        "model: {context_length: 4000}\ncompression: {protect_first_n: 1, protect_last_n: 1}\n",
+    );
+    let long = "lorem ipsum dolor sit amet ".repeat(85);
+    let mut replies: Vec<Value> = (0..4).map(|n| text(&format!("answer {n}"))).collect();
+    replies.push(json!({"summary": "## Goal\nSCRIPTED SUMMARY"}));
+    replies.push(text("answer after"));
+    let replies = fixture.replies(&replies);
+    let input: String = (0..4).map(|n| format!("question {n} {long}\n")).collect();
+    let output = fixture.run(
+        &replies,
+        false,
+        &format!("{input}/compress\nafter compaction\n/undo\n/undo\n/retry\n"),
+    );
+    let out = stdout(&output);
+    assert!(
+        out.contains("(^_^)b Undid 1 turn (2 message(s)). Backed up to: \"after compaction\""),
+        "{out}"
+    );
+    assert!(
+        out.contains("(x_x) Undo failed; history was not changed: target user message is no longer in session history"),
+        "{out}"
+    );
+    assert!(
+        out.contains("(x_x) Retry rewind failed; history was not changed: target user message is no longer in session history"),
+        "{out}"
+    );
+    let session = Fixture::sessions(&output)[0].clone();
+    assert_eq!(fixture.transcript(&session).len(), 8);
+    let covered: i64 = fixture
+        .database()
+        .query_row(
+            "SELECT covered FROM compactions WHERE session_id = ?1",
+            [&session],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(covered, 8);
 }

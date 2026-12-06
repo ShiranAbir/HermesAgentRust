@@ -549,9 +549,28 @@ Gaps: `/resume` accepts unique prefixes for Rust IDs as well as Python local IDs
 Title prefixes remain open. It does not display the recent-session picker or accept a numbered choice,
 and does not redirect a compression-lineage head to the transcript-bearing tip.
 Startup and in-REPL resume both use the Rust store's current row-level history.
+- `/undo [N]` and `/retry` port `cli_session_mixin.undo_last`/`retry_last` over
+  `SqliteSession::rewind_user_turns` (upstream `rewind_user_turn` /
+  `rewind_in_transaction`): the Nth-from-last user message and every later row get
+  `messages.active = 0` (rows stay for audit; every load and count reads active rows
+  only), N clamps to the oldest rewindable turn, and in the same transaction a
+  `started_tools` checkpoint whose call was removed is dropped,
+  `message_count`/`tool_call_count` are recounted and `rewind_count` increments. Token
+  and cost totals and `session_model_usage` are real spend and stay untouched.
+  `/undo` prints upstream's `undo_ok_*`/`undo_remaining` texts, `/retry` prints
+  `Retrying: "..."` and sends the removed user message as a new turn; the empty-history,
+  no-user-message, failure and `Invalid count` texts match `locales/en.yaml`.
+  Compaction: a user turn inside the compacted prefix (`covered`) is not rewindable,
+  so `/undo`/`/retry` print `... history was not changed: target user message is no
+  longer in session history` (upstream's `RewindTargetUnavailableError` text) instead
+  of upstream's compaction-carrier split that keeps the handoff scaffold; turns after
+  the boundary rewind normally and the compaction stays valid. Gaps: no composer
+  prefill (the line REPL only prints the backed-up text), no destructive-slash
+  confirmation, no memory-provider `rewound` hook, file-checkpoint rollback hint or
+  friction recording, no media/non-text retry check, and no user;user alternation
+  repair when addressing turns.
 Every other registry command prints a notice and is not sent to the
-model, notably `/retry` and `/undo` (they need upstream's soft-delete rewind
-of stored rows, which the Rust store does not have), `/model <name>` switching and the
+model, notably `/model <name>` switching and the
 picker, `/approvals <mode>` persistence, `/yolo`, `/memory` (no pending-write
 review gate), `/status`, expanded `/context all`, `/save`, `/rewind`, `/branch`,
 and the rest. `/compress here [N]`, a focus topic and `--preview`

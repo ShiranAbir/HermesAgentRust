@@ -61,8 +61,10 @@ Track the port against Nous Research Hermes Agent at
         `/new` (`/reset`), `/clear`, `/history`, `/usage`, `/compress`
         (`/compact`), `/model` (show), `/approvals` (show), `/resume <exact-id>`, `/quit --delete`,
         plus the registry, prefix expansion and unknown-command hints.
-      - [ ] Port the remaining slash commands: `/retry` and `/undo` (need a
-        durable soft-delete rewind in the session store), `/model`
+      - [x] Port `/retry` and `/undo [N]` over a durable soft-delete session rewind
+        (`SqliteSession::rewind_user_turns`; compaction-prefix turns are refused).
+      - [ ] Port the remaining slash commands:
+        `/model`
         switching, `/approvals <mode>`, `/yolo`, `/memory`, `/status`,
         expanded `/context all`, full `/save` metadata and force-mode redaction, picker/number resume selection, and
         `/compress here|focus|--preview`.
