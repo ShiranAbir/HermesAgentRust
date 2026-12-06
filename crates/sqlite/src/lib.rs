@@ -1424,6 +1424,44 @@ impl Session for SqliteSession {
         .await?
     }
 
+    async fn replace_system_prompt(
+        &mut self,
+        prompt: &str,
+    ) -> Result<Option<String>, AdapterError> {
+        if prompt.is_empty() {
+            return Ok(None);
+        }
+        let path = self.db_path.clone();
+        let id = self.id.to_string();
+        let prompt = prompt.to_owned();
+        let lock = Arc::clone(&self.lock);
+        tokio::task::spawn_blocking(move || {
+            let _lock = lock;
+            let mut connection = connect(&path)?;
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            transaction.execute(
+                "INSERT INTO session_metadata(session_id) VALUES (?1) \
+                 ON CONFLICT(session_id) DO NOTHING",
+                [id.as_str()],
+            )?;
+            let previous: Option<String> = transaction.query_row(
+                "SELECT system_prompt FROM session_metadata WHERE session_id = ?1",
+                [id.as_str()],
+                |row| row.get(0),
+            )?;
+            if previous.as_deref() != Some(prompt.as_str()) {
+                transaction.execute(
+                    "UPDATE session_metadata SET system_prompt = ?2 WHERE session_id = ?1",
+                    params![id, prompt],
+                )?;
+            }
+            transaction.commit()?;
+            Ok(Some(previous.unwrap_or_default()))
+        })
+        .await?
+    }
+
     async fn save_compaction(&mut self, compaction: &Compaction) -> Result<(), AdapterError> {
         let path = self.db_path.clone();
         let id = self.id.to_string();

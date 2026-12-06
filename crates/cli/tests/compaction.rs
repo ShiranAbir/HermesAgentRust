@@ -126,6 +126,58 @@ fn long_session_is_summarized_and_resumes_from_the_compacted_history() {
 }
 
 #[test]
+fn compaction_rebuilds_the_stored_system_prompt_from_the_current_persona_and_memory() {
+    let directory = TempDir::new().expect("temporary profile");
+    let root = directory.path();
+    let state = root.join("state");
+    std::fs::create_dir_all(state.join("memories")).unwrap();
+    std::fs::write(
+        state.join("config.yaml"),
+        "model: {context_length: 4000}\ncompression: {protect_first_n: 1}\n",
+    )
+    .unwrap();
+    std::fs::write(state.join("SOUL.md"), "PERSONA_ONE\n").unwrap();
+    std::fs::write(state.join("memories/MEMORY.md"), "Fact A").unwrap();
+
+    let first = chat(root, None, &query(0), json!([reply("answer 0")]));
+    let session = first["session_id"].as_str().unwrap().to_owned();
+    let stored = |session: &str| -> String {
+        rusqlite::Connection::open(state.join("sessions.sqlite3"))
+            .unwrap()
+            .query_row(
+                "SELECT system_prompt FROM session_metadata WHERE session_id = ?1",
+                [session],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    let original = stored(&session);
+    assert!(original.starts_with("PERSONA_ONE") && original.contains("Fact A"));
+    for index in 1..5 {
+        chat(
+            root,
+            Some(&session),
+            &query(index),
+            json!([reply(&format!("answer {index}"))]),
+        );
+    }
+    // Edits never reach an uncompacted session.
+    std::fs::write(state.join("SOUL.md"), "PERSONA_TWO\n").unwrap();
+    std::fs::write(state.join("memories/MEMORY.md"), "Fact B").unwrap();
+    assert_eq!(stored(&session), original);
+
+    chat(
+        root,
+        Some(&session),
+        &query(5),
+        json!([{"summary": "## Goal\nSCRIPTED SUMMARY"}, reply("answer 5")]),
+    );
+    let rebuilt = stored(&session);
+    assert!(rebuilt.starts_with("PERSONA_TWO"), "{rebuilt}");
+    assert!(rebuilt.contains("Fact B") && !rebuilt.contains("Fact A"));
+}
+
+#[test]
 fn disabled_compression_sends_the_full_history() {
     let directory = TempDir::new().expect("temporary profile");
     let root = directory.path();

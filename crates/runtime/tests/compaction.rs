@@ -21,6 +21,7 @@ struct State {
     compaction: Option<Compaction>,
     guard: Option<CompactionGuard>,
     auxiliary: Vec<(String, hermes_runtime::pricing::UsageRecord)>,
+    prompt: Option<String>,
 }
 
 struct Store(SessionId, Arc<Mutex<State>>);
@@ -47,6 +48,16 @@ impl Session for Store {
     async fn save_compaction(&mut self, compaction: &Compaction) -> Result<(), AdapterError> {
         self.1.lock().unwrap().compaction = Some(compaction.clone());
         Ok(())
+    }
+
+    async fn replace_system_prompt(
+        &mut self,
+        prompt: &str,
+    ) -> Result<Option<String>, AdapterError> {
+        let mut state = self.1.lock().unwrap();
+        Ok(Some(
+            state.prompt.replace(prompt.to_owned()).unwrap_or_default(),
+        ))
     }
 
     async fn compaction_guard(&self) -> Result<Option<CompactionGuard>, AdapterError> {
@@ -93,6 +104,7 @@ struct Script {
     views: Vec<Vec<Message>>,
     usage: Option<TokenUsage>,
     summary_usage: Option<TokenUsage>,
+    swaps: Vec<(String, String)>,
 }
 
 impl Script {
@@ -104,12 +116,17 @@ impl Script {
             views: Vec::new(),
             usage: None,
             summary_usage: None,
+            swaps: Vec::new(),
         }
     }
 }
 
 #[async_trait]
 impl Model for Script {
+    fn replace_system_prompt(&mut self, previous: &str, rebuilt: &str) {
+        self.swaps.push((previous.to_owned(), rebuilt.to_owned()));
+    }
+
     async fn reply(
         &mut self,
         messages: &[Message],
@@ -150,6 +167,50 @@ impl ToolDispatcher for NoTools {
     async fn invoke(&self, _: &ToolCall, _: &[Message]) -> Result<String, AdapterError> {
         unreachable!()
     }
+}
+
+/// Tools that rebuild the system prompt at a compaction boundary.
+struct Rebuilding(Option<&'static str>);
+
+#[async_trait]
+impl ToolDispatcher for Rebuilding {
+    fn prepare(&self, _: &ToolCall) -> Result<ToolPreparation, AdapterError> {
+        Ok(ToolPreparation::Blocked("no tools".into()))
+    }
+
+    fn rebuild_system_prompt(&self) -> Option<String> {
+        self.0.map(str::to_owned)
+    }
+
+    async fn invoke(&self, _: &ToolCall, _: &[Message]) -> Result<String, AdapterError> {
+        unreachable!()
+    }
+}
+
+async fn turn_with_tools(
+    store: &mut Store,
+    model: &mut Script,
+    tools: &Rebuilding,
+    policy: Option<CompactionPolicy>,
+) {
+    let (sender, mut receiver) = mpsc::channel(32);
+    let drain = tokio::spawn(async move { while receiver.recv().await.is_some() {} });
+    run_turn(
+        store,
+        model,
+        tools,
+        TurnInput::New("next question".to_owned()),
+        sender,
+        CancellationToken::new(),
+        TurnLimits {
+            max_model_calls: 4,
+            timeout: Duration::from_secs(5),
+            compaction: policy,
+        },
+    )
+    .await
+    .unwrap();
+    drain.await.unwrap();
 }
 
 fn policy() -> CompactionPolicy {
@@ -246,6 +307,7 @@ fn store(rows: Vec<Message>) -> (Store, Arc<Mutex<State>>) {
         compaction: None,
         guard: None,
         auxiliary: Vec::new(),
+        prompt: None,
     }));
     (
         Store(SessionId::new_interactive(), Arc::clone(&state)),
@@ -677,4 +739,41 @@ async fn compaction_summary_usage_is_recorded_as_auxiliary_compression_usage() {
     assert_eq!(state.auxiliary[0].0, "compression");
     assert_eq!(state.auxiliary[0].1.usage.input_tokens, 300);
     assert_eq!(state.auxiliary[0].1.usage.output_tokens, 40);
+}
+
+#[tokio::test]
+async fn compaction_rebuilds_and_persists_the_system_prompt_for_the_model() {
+    let (mut session, state) = store(history());
+    state.lock().unwrap().prompt = Some("OLD PROMPT".into());
+    let mut model = Script::new(Some(Ok("SUMMARY BODY".into())), text("fine"));
+    let tools = Rebuilding(Some("NEW PROMPT"));
+    turn_with_tools(&mut session, &mut model, &tools, Some(policy())).await;
+    assert!(state.lock().unwrap().compaction.is_some());
+    assert_eq!(state.lock().unwrap().prompt.as_deref(), Some("NEW PROMPT"));
+    assert_eq!(
+        model.swaps,
+        [("OLD PROMPT".to_owned(), "NEW PROMPT".to_owned())]
+    );
+}
+
+#[tokio::test]
+async fn an_unchanged_rebuilt_prompt_leaves_the_model_alone() {
+    let (mut session, state) = store(history());
+    state.lock().unwrap().prompt = Some("SAME".into());
+    let mut model = Script::new(Some(Ok("SUMMARY BODY".into())), text("fine"));
+    let tools = Rebuilding(Some("SAME"));
+    turn_with_tools(&mut session, &mut model, &tools, Some(policy())).await;
+    assert!(model.swaps.is_empty());
+    assert_eq!(state.lock().unwrap().prompt.as_deref(), Some("SAME"));
+}
+
+#[tokio::test]
+async fn no_compaction_means_no_prompt_rebuild() {
+    let (mut session, state) = store(history());
+    state.lock().unwrap().prompt = Some("OLD PROMPT".into());
+    let mut model = Script::new(None, text("fine"));
+    let tools = Rebuilding(Some("NEW PROMPT"));
+    turn_with_tools(&mut session, &mut model, &tools, None).await;
+    assert_eq!(state.lock().unwrap().prompt.as_deref(), Some("OLD PROMPT"));
+    assert!(model.swaps.is_empty());
 }

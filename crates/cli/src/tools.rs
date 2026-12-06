@@ -140,6 +140,7 @@ pub struct Tools {
     /// The session's pinned memory blocks, overriding the freshly loaded ones.
     frozen_memory: Option<String>,
     context: ApprovalContext,
+    profile: PathBuf,
 }
 
 /// What a trusted prompt shows for one external call, and its grant identity.
@@ -195,6 +196,7 @@ impl Tools {
             memory,
             frozen_memory: None,
             context: ApprovalContext::SingleQuery,
+            profile: profile.to_owned(),
         }
     }
 
@@ -331,6 +333,23 @@ impl Tools {
         )
     }
 
+    /// The system prompt rebuilt at a compaction boundary: the persona is read again and the
+    /// memory blocks are reloaded from disk, replacing any snapshot pinned from an older build.
+    pub fn rebuilt_system_prompt(&self) -> Option<String> {
+        let blocks = self.memory.as_ref().and_then(|store| {
+            let mut store = lock(store);
+            store.reload();
+            let blocks: Vec<String> = [Target::Memory, Target::User]
+                .into_iter()
+                .filter_map(|target| store.format_for_system_prompt(target))
+                .collect();
+            (!blocks.is_empty()).then(|| blocks.join("\n\n"))
+        });
+        let soul = profiles::read_soul(&self.profile).ok().flatten();
+        join_prompt(join_prompt(soul, self.memory_guidance()), blocks)
+            .filter(|prompt| !prompt.is_empty())
+    }
+
     pub fn definitions(&self) -> Result<Vec<Value>, serde_json::Error> {
         self.tools.iter().map(|tool| tool.definition()).collect()
     }
@@ -344,6 +363,10 @@ impl Tools {
 
 #[async_trait]
 impl ToolDispatcher for Tools {
+    fn rebuild_system_prompt(&self) -> Option<String> {
+        self.rebuilt_system_prompt()
+    }
+
     fn prepare(&self, call: &ToolCall) -> Result<ToolPreparation, AdapterError> {
         let Some(tool) = self.selected(&call.name) else {
             return Ok(ToolPreparation::Blocked(format!(
