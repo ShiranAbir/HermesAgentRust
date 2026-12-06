@@ -53,7 +53,7 @@ pub const REGISTRY: &[CommandDef] = &[
     CommandDef { name: "whoami", description: "Show your slash command access (admin / user)", category: "Info", aliases: &[], args_hint: "", gateway_only: false },
     CommandDef { name: "profile", description: "Show active profile name and home directory", category: "Info", aliases: &[], args_hint: "", gateway_only: false },
     CommandDef { name: "sethome", description: "Set this chat as the home channel", category: "Session", aliases: &[], args_hint: "", gateway_only: true },
-    CommandDef { name: "resume", description: "Browse previous sessions or resume one", category: "Session", aliases: &[], args_hint: "[name|id|number | all | full | search <query>]", gateway_only: false },
+    CommandDef { name: "resume", description: "Resume an existing session by exact ID", category: "Session", aliases: &[], args_hint: "<session-id>", gateway_only: false },
     CommandDef { name: "config", description: "Show current configuration", category: "Configuration", aliases: &[], args_hint: "", gateway_only: false },
     CommandDef { name: "model", description: "Switch model (session-scoped; --global to persist)", category: "Configuration", aliases: &[], args_hint: "[model|reset] [--provider name] [--reasoning level] [--global|--session] [--refresh] | --runtime [auto|codex_app_server]", gateway_only: false },
     CommandDef { name: "personality", description: "Set a predefined personality", category: "Configuration", aliases: &[], args_hint: "[name]", gateway_only: false },

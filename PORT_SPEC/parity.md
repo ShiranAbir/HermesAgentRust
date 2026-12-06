@@ -511,15 +511,36 @@ gateway-only notice match `process_command`. Ported, with upstream strings from
 - `/title [name]` prints the active session ID and title, or sanitizes and saves
   a unique title in `session_metadata`; before the first message it queues the
   title in memory and applies it after the session row is created.
+- `/resume <exact-session-id>` opens an existing profile-local session with
+  `SqliteSession::open(..., resume=true)`, so the target's SQLite session lease
+  is acquired before any live REPL state changes. The target's stored prompt
+  (or a prompt rebuilt from its legacy memory snapshot) is prepared first. On
+  success, the REPL swaps the session and prompt, starts a new duration clock,
+  clears pending title/agent state and workspace read baselines, resets the
+  current tool approval context and memory snapshot, scopes terminal process
+  management to the target ID, and binds in-memory approvals to that ID. The
+  old process registry remains alive under the REPL root, so its processes keep
+  running but are hidden from the target and become visible again if switching
+  back to their owning session.
+  Missing, locked, or prompt-unreadable targets leave the active session in
+  place; missing IDs do not create a metadata/transcript row. Opening a missing
+  target can still create its per-ID lock file through the existing session
+  opener. The root registry kills its tracked child process groups when the
+  REPL exits, matching the current registry's drop behavior.
 - `/quit` and `/exit`: `--delete` / `-d` removes the session's rows (messages,
   compactions, guard, started tool, metadata, per-route usage); any other
   argument prints the upstream notice and keeps the session open.
 
 ```sh
 cargo test --locked -p hermes-cli --test slash_commands
+cargo test --locked -p hermes-cli --test session_system_prompt
 ```
 
-Gaps: every other registry command prints a notice and is not sent to the
+Gaps: `/resume` currently requires an exact session ID. It does not resolve
+title prefixes, display the recent-session picker or accept a numbered choice,
+and does not redirect a compression-lineage head to the transcript-bearing tip.
+Startup and in-REPL resume both use the Rust store's current row-level history.
+Every other registry command prints a notice and is not sent to the
 model, notably `/retry` and `/undo` (they need upstream's soft-delete rewind
 of stored rows, which the Rust store does not have), `/model <name>` switching and the
 picker, `/approvals <mode>` persistence, `/yolo`, `/memory` (no pending-write

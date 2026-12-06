@@ -20,7 +20,7 @@ use hermes_runtime::compaction::CompactionPolicy;
 use hermes_runtime::{
     AdapterError, ApprovalDecision, Model, Session, SummaryRoute, ToolDispatcher, ToolPreparation,
 };
-use hermes_sqlite::{SqliteApprovalGrants, SqliteSession};
+use hermes_sqlite::{SessionNotFound, SqliteApprovalGrants, SqliteSession};
 use tokio::sync::{Mutex, mpsc};
 
 use crate::model::ChatModel;
@@ -459,6 +459,10 @@ impl Repl {
                 }
                 Ok(Flow::Continue)
             }
+            "resume" => {
+                self.resume_session(args).await?;
+                Ok(Flow::Continue)
+            }
             "clear" => {
                 self.new_session().await?;
                 if io::stdout().is_terminal() && !self.json {
@@ -530,6 +534,139 @@ impl Repl {
         self.pending_title = None;
         self.started = Instant::now();
         self.agent_started = false;
+        Ok(())
+    }
+
+    /// Switch to an existing session by exact ID. The new lease and its prompt are prepared
+    /// before replacing any live REPL state, so missing, locked, or unreadable targets leave
+    /// the current session usable.
+    async fn resume_session(&mut self, raw_target: &str) -> Result<()> {
+        let raw_target = raw_target.trim();
+        let target = if raw_target.len() >= 2 {
+            let first = raw_target.as_bytes()[0] as char;
+            let last = raw_target.as_bytes()[raw_target.len() - 1] as char;
+            if matches!(
+                (first, last),
+                ('<', '>') | ('[', ']') | ('"', '"') | ('\'', '\'')
+            ) {
+                raw_target[1..raw_target.len() - 1].trim()
+            } else {
+                raw_target
+            }
+        } else {
+            raw_target
+        };
+        if target.is_empty() {
+            say(self.json, "  Usage: /resume <exact-session-id>");
+            return Ok(());
+        }
+        let id = match target.parse::<SessionId>() {
+            Ok(id) => id,
+            Err(_) => {
+                say(
+                    self.json,
+                    "  Session ID must be nonempty and contain no NUL bytes.",
+                );
+                return Ok(());
+            }
+        };
+        if &id == self.session.id() {
+            say(
+                self.json,
+                &format!("  Already on session {}.", id.as_str().escape_debug()),
+            );
+            return Ok(());
+        }
+        let session = match SqliteSession::open(self.root.clone(), id.clone(), true).await {
+            Ok(session) => session,
+            Err(error) => {
+                if error.downcast_ref::<SessionNotFound>().is_some() {
+                    say(
+                        self.json,
+                        &format!("  No session '{}'.", id.as_str().escape_debug()),
+                    );
+                } else {
+                    say(
+                        self.json,
+                        &format!(
+                            "  Could not resume session '{}': {error}",
+                            id.as_str().escape_debug()
+                        ),
+                    );
+                }
+                return Ok(());
+            }
+        };
+
+        // The prompt resolver may pin a legacy memory snapshot on Tools. Temporarily clear the
+        // current session's snapshot and restore it if target preparation fails.
+        let soul = match crate::profiles::read_soul(&self.root) {
+            Ok(soul) => soul,
+            Err(error) => {
+                say(
+                    self.json,
+                    &format!("  Could not read profile prompt files: {error:#}"),
+                );
+                return Ok(());
+            }
+        };
+        let previous_memory = self.tools.inner.frozen_memory_snapshot();
+        self.tools.inner.clear_frozen_memory();
+        let target_prompt = match crate::session_prompt::resolve(
+            &self.root,
+            &id,
+            &mut self.tools.inner,
+            soul,
+        )
+        .await
+        {
+            Ok(prompt) => prompt,
+            Err(error) => {
+                self.tools.inner.clear_frozen_memory();
+                if let Some(snapshot) = previous_memory {
+                    self.tools.inner.pin_memory_snapshot(snapshot);
+                }
+                say(
+                    self.json,
+                    &format!(
+                        "  Could not prepare session '{}': {error:#}",
+                        id.as_str().escape_debug()
+                    ),
+                );
+                return Ok(());
+            }
+        };
+        let target_memory = self.tools.inner.frozen_memory_snapshot();
+        if let Err(error) = self.tools.inner.reset_session_state() {
+            self.tools.inner.clear_frozen_memory();
+            if let Some(snapshot) = previous_memory {
+                self.tools.inner.pin_memory_snapshot(snapshot);
+            }
+            say(
+                self.json,
+                &format!("  Could not reset session tool state: {error}"),
+            );
+            return Ok(());
+        }
+        if let Some(snapshot) = target_memory {
+            self.tools.inner.pin_memory_snapshot(snapshot);
+        }
+        self.tools.inner.scope_process_registry(&id);
+
+        self.model.set_system_prompt(target_prompt);
+        self.tools.approvals = SessionApprovals::with_shared_grants(
+            id.clone(),
+            self.timeout,
+            Arc::clone(&self.grants) as _,
+        );
+        self.session = session;
+        self.pending_title = None;
+        self.started = Instant::now();
+        self.agent_started = false;
+        say(
+            self.json,
+            &format!("  Resumed session {}.", id.as_str().escape_debug()),
+        );
         Ok(())
     }
 
@@ -967,6 +1104,8 @@ pub async fn run(setup: Setup) -> Result<()> {
             .context("open profile approval store")?,
     );
     let lines = spawn_reader();
+    let mut tools = tools;
+    tools.scope_process_registry(session.id());
     let tools = InteractiveTools {
         inner: tools,
         approvals: SessionApprovals::with_shared_grants(

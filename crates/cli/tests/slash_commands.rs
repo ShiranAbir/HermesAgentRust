@@ -2,7 +2,7 @@
 
 //! Interactive `hermes chat` slash commands, driven through piped stdin.
 
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
@@ -187,6 +187,12 @@ fn help_lists_the_ported_commands_in_upstream_layout() {
     );
     assert!(
         out.contains(
+            "/resume         - Resume an existing session by exact ID (usage: /resume <session-id>)"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains(
             "    /reset          - Start a new session (fresh session ID + history) (alias for /new)"
         ),
         "{out}"
@@ -234,6 +240,147 @@ fn new_and_reset_start_a_fresh_session_with_empty_history() {
     // The history shown is the new session's, not the first one's.
     assert!(out.contains("[You #1]\n    third"), "{out}");
     assert!(!out.contains("    first"), "{out}");
+}
+
+#[test]
+fn resume_exact_id_switches_to_existing_history() {
+    let fixture = Fixture::new("{}\n");
+    let created = fixture.replies(&[text("stored answer")]);
+    let target_output = fixture.run(&created, false, "target question\n/exit\n");
+    let target_id = Fixture::sessions(&target_output)[0].clone();
+
+    let continuation = json!({
+        "expected_messages": [
+            {"role":"user", "content":"target question"},
+            {"role":"assistant", "content":"stored answer"},
+            {"role":"user", "content":"continue target"}
+        ],
+        "reply": {"type":"text", "chunks":["continued target"]}
+    });
+    let replies = fixture.replies(&[continuation]);
+    let output = fixture.run(
+        &replies,
+        false,
+        &format!("/resume {target_id}\ncontinue target\n/exit\n"),
+    );
+    let out = stdout(&output);
+    assert!(
+        out.contains(&format!("Resumed session {target_id}.")),
+        "{out}"
+    );
+    assert!(out.contains("continued target"), "{out}");
+    assert_eq!(Fixture::sessions(&output), std::slice::from_ref(&target_id));
+    assert_eq!(fixture.transcript(&target_id).len(), 4);
+}
+
+#[test]
+fn missing_or_locked_resume_target_keeps_current_session_and_creates_no_target() {
+    let fixture = Fixture::new("{}\n");
+    let missing_replies = fixture.replies(&[json!({
+        "expected_messages": [{"role":"user", "content":"keep this session"}],
+        "reply": {"type":"text", "chunks":["still here"]}
+    })]);
+    let missing_output = fixture.run(
+        &missing_replies,
+        false,
+        "/resume never-created-id\nkeep this session\n/exit\n",
+    );
+    let missing_text = stdout(&missing_output);
+    assert!(
+        missing_text.contains("No session 'never-created-id'."),
+        "{missing_text}"
+    );
+    let current = Fixture::sessions(&missing_output)[0].clone();
+    assert_eq!(
+        fixture.transcript(&current)[0]["content"],
+        "keep this session"
+    );
+    let has_missing: bool = fixture
+        .database()
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM session_metadata WHERE session_id = 'never-created-id')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!has_missing);
+
+    let target_replies = fixture.replies(&[text("locked target")]);
+    let target_output = fixture.run(&target_replies, false, "target lock\n/exit\n");
+    let target_id = Fixture::sessions(&target_output)[0].clone();
+    let idle = fixture.replies(&[]);
+    let mut holder = fixture
+        .chat(&idle, false)
+        .arg("--resume")
+        .arg(&target_id)
+        .spawn()
+        .unwrap();
+    let mut holder_stdin = holder.stdin.take().unwrap();
+    let mut holder_stdout = BufReader::new(holder.stdout.take().unwrap());
+    holder_stdin.write_all(b"/title\n").unwrap();
+    let mut line = String::new();
+    while !line.contains("Session ID:") {
+        line.clear();
+        assert_ne!(
+            holder_stdout.read_line(&mut line).unwrap(),
+            0,
+            "holder exited before session lock was acquired"
+        );
+    }
+
+    let still_current = fixture.replies(&[json!({
+        "expected_messages": [{"role":"user", "content":"remain on current"}],
+        "reply": {"type":"text", "chunks":["current preserved"]}
+    })]);
+    let switched = fixture.run(
+        &still_current,
+        false,
+        &format!("/resume {target_id}\nremain on current\n/exit\n"),
+    );
+    let switched_text = stdout(&switched);
+    assert!(
+        switched_text.contains("Could not resume session"),
+        "{switched_text}"
+    );
+    let current = Fixture::sessions(&switched)[0].clone();
+    assert_ne!(current, target_id);
+    assert_eq!(
+        fixture.transcript(&current)[0]["content"],
+        "remain on current"
+    );
+
+    holder_stdin.write_all(b"/exit\n").unwrap();
+    drop(holder_stdin);
+    let status = holder.wait().unwrap();
+    assert!(status.success());
+}
+
+#[test]
+fn resume_clears_workspace_read_baselines_from_the_previous_session() {
+    let fixture = Fixture::new("approvals: {mode: off}\n");
+    std::fs::write(fixture.home.join("notes.txt"), "private old read\n").unwrap();
+    let target_replies = fixture.replies(&[text("target stored")]);
+    let target_output = fixture.run(&target_replies, false, "target session\n/exit\n");
+    let target_id = Fixture::sessions(&target_output)[0].clone();
+
+    let replies = fixture.replies(&[
+        json!({"reply":{"type":"tool_calls","calls":[
+            {"id":"read-old","name":"read_file","arguments":{"path":"notes.txt"}}
+        ]}}),
+        text("read complete"),
+        write_call("write-new", "notes.txt"),
+        text("write attempted"),
+    ]);
+    let output = fixture.run(
+        &replies,
+        true,
+        &format!("read notes\n/resume {target_id}\nwrite notes\n/exit\n"),
+    );
+    assert!(stdout(&output).contains(&format!("Resumed session {target_id}.")));
+    assert_eq!(
+        std::fs::read_to_string(fixture.home.join("notes.txt")).unwrap(),
+        "private old read\n"
+    );
 }
 
 #[test]

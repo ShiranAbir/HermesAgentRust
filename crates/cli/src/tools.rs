@@ -144,6 +144,9 @@ impl Tool {
 
 pub struct Tools {
     tools: Vec<Tool>,
+    /// CLI-owned root. Session-scoped views prevent one REPL session from managing another's
+    /// process IDs while keeping the root alive until the REPL exits.
+    process_registry_root: Option<Arc<Registry>>,
     memory: Option<Arc<Mutex<MemoryStore>>>,
     /// The session's pinned memory blocks, overriding the freshly loaded ones.
     frozen_memory: Option<String>,
@@ -166,6 +169,7 @@ impl Tools {
         profile: &Path,
     ) -> Self {
         let mut tools = Vec::new();
+        let mut process_registry_root = None;
         let memory = load_memory(profile);
         if fixture_echo {
             tools.push(Tool::FixtureEcho);
@@ -200,12 +204,14 @@ impl Tools {
             if toolsets.contains(&Toolset::Terminal) {
                 let terminal = Terminal::new(workspace.root_path().to_owned(), profile.to_owned());
                 let registry = terminal.registry();
+                process_registry_root = Some(Arc::clone(&registry));
                 tools.push(Tool::Terminal(terminal));
                 tools.push(Tool::Process(registry));
             }
         }
         Self {
             tools,
+            process_registry_root,
             memory,
             frozen_memory: None,
             context: ApprovalContext::SingleQuery,
@@ -217,6 +223,7 @@ impl Tools {
     /// registries owned by this tool set, so they outlive it.
     pub fn with_process_registry(mut self, registry: Registry) -> Self {
         let registry = Arc::new(registry);
+        self.process_registry_root = None;
         for tool in &mut self.tools {
             match tool {
                 Tool::Terminal(terminal) => terminal.use_registry(Arc::clone(&registry)),
@@ -335,6 +342,43 @@ impl Tools {
     /// Replace the loaded blocks with a snapshot an older build pinned to the session.
     pub fn pin_memory_snapshot(&mut self, snapshot: String) {
         self.frozen_memory = Some(snapshot);
+    }
+
+    pub fn frozen_memory_snapshot(&self) -> Option<String> {
+        self.frozen_memory.clone()
+    }
+
+    pub fn clear_frozen_memory(&mut self) {
+        self.frozen_memory = None;
+    }
+
+    /// Drop state that belongs to one live conversation before switching sessions.
+    pub fn reset_session_state(&mut self) -> io::Result<()> {
+        if let Some(workspace) = self.tools.iter().find_map(|tool| match tool {
+            Tool::ReadFile(workspace) | Tool::SearchFiles(workspace) => Some(workspace),
+            Tool::WriteFile { workspace, .. } | Tool::Patch { workspace, .. } => Some(workspace),
+            _ => None,
+        }) {
+            workspace.reset_session_state()?;
+        }
+        self.frozen_memory = None;
+        self.context = ApprovalContext::SingleQuery;
+        Ok(())
+    }
+
+    /// Scope the terminal and process tools to the selected chat session.
+    pub fn scope_process_registry(&mut self, session: &SessionId) {
+        let Some(root) = &self.process_registry_root else {
+            return;
+        };
+        let registry = Arc::new(root.scoped(session.as_str()));
+        for tool in &mut self.tools {
+            match tool {
+                Tool::Terminal(terminal) => terminal.use_registry(Arc::clone(&registry)),
+                Tool::Process(current) => *current = Arc::clone(&registry),
+                _ => {}
+            }
+        }
     }
 
     /// The frozen MEMORY.md and USER.md blocks captured when this tool set was built.
