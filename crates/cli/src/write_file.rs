@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::profiles;
 use crate::read_file::{MAX_FILE_BYTES, UNCHANGED_MESSAGE};
-use crate::workspace::{Workspace, WorkspaceWrite};
+use crate::workspace::{Workspace, WorkspaceRead, WorkspaceWrite};
 
 pub fn preflight(arguments: &Value) -> io::Result<()> {
     let (path, content) = validate(arguments)?;
@@ -175,6 +175,24 @@ pub fn validate_syntax(path: &Path, content: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// The file's current text when upstream would capture it before a write
+/// (`want_pre`: only in-process linted extensions), for the lint delta.
+pub fn lint_pre_content(workspace: &Workspace, rel: &Path) -> Option<String> {
+    if !crate::lint::wants_pre_content(rel) {
+        return None;
+    }
+    match workspace.read(rel, MAX_FILE_BYTES) {
+        Ok(WorkspaceRead::File(snapshot)) => String::from_utf8(snapshot.bytes).ok(),
+        _ => None,
+    }
+}
+
+/// Upstream's post-write `LintResult.to_dict()` (`_check_lint_delta`) for the
+/// file now at `resolved`, run through the installed linters.
+pub fn lint_result(resolved: &Path, pre: Option<&str>, post: Option<&str>) -> Value {
+    crate::lint::check_delta(&crate::lint::Toolchain::system(), resolved, pre, post).to_value()
+}
+
 /// The approval settings that approve without asking: `HERMES_YOLO_MODE` or
 /// `approvals.mode: off`, the first checks of upstream's `_run_approval_gate`.
 pub async fn bypasses_prompt(profile: PathBuf) -> bool {
@@ -254,6 +272,7 @@ pub async fn invoke(workspace: Arc<Workspace>, arguments: &Value) -> Result<Stri
     let cancel = CancellationToken::new();
     let _cancel_on_drop = cancel.clone().drop_guard();
     let result = tokio::task::spawn_blocking(move || {
+        let pre = lint_pre_content(&workspace, &path);
         match workspace.write_file(&path, content.as_bytes(), MAX_FILE_BYTES, &cancel) {
             Ok(WorkspaceWrite::Written {
                 path: resolved,
@@ -264,6 +283,7 @@ pub async fn invoke(workspace: Arc<Workspace>, arguments: &Value) -> Result<Stri
                 "verified": true,
                 "resolved_path": resolved,
                 "files_modified": [resolved],
+                "lint": lint_result(&resolved, pre.as_deref(), Some(&content)),
             }),
             Ok(WorkspaceWrite::NeedsRead(resolved)) => {
                 stale_refusal(&raw, &resolved, "the full current file has not been read")
@@ -311,6 +331,31 @@ mod tests {
             assert!(validate_syntax(Path::new(name), valid).is_ok());
             assert!(validate_syntax(Path::new(name), invalid).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn write_and_patch_results_carry_a_lint_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let workspace = Arc::new(Workspace::open(&project, &dir.path().join("state")).unwrap());
+        let written = invoke(
+            workspace.clone(),
+            &json!({"path": "a.md", "content": "one\n"}),
+        )
+        .await
+        .unwrap();
+        let written: Value = serde_json::from_str(&written).unwrap();
+        let expected = json!({"status": "skipped", "message": "No linter for .md files"});
+        assert_eq!(written["lint"], expected);
+        let patched = crate::patch::invoke(
+            workspace,
+            &json!({"path": "a.md", "old_string": "one", "new_string": "two"}),
+        )
+        .await
+        .unwrap();
+        let patched: Value = serde_json::from_str(&patched).unwrap();
+        assert_eq!(patched["lint"], expected, "{patched}");
     }
 
     #[tokio::test]

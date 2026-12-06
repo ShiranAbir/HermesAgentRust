@@ -482,7 +482,8 @@ fn validate(workspace: &Workspace, planned: &[Planned]) -> Vec<String> {
                         overlay.removed.insert(op.rel.clone());
                     }
                     Err(error) if error.starts_with("file exceeds") => {
-                        errors.push(format!("{}: {error}", op.shown));
+                        overlay.content.remove(&op.rel);
+                        overlay.removed.insert(op.rel.clone());
                     }
                     Err(_) => errors.push(format!("{}: file not found for deletion", op.shown)),
                 }
@@ -709,8 +710,21 @@ fn apply_op(
             )))
         }
         Kind::Delete => {
-            let Ok(WorkspaceRead::File(snapshot)) = workspace.read(&op.rel, MAX_FILE_BYTES) else {
-                return failed(format!("Cannot delete {}: file not found", op.shown));
+            let snapshot = match workspace.read(&op.rel, MAX_FILE_BYTES) {
+                Ok(WorkspaceRead::File(snapshot)) => snapshot,
+                Err(error) if error.kind() == io::ErrorKind::FileTooLarge => {
+                    // Delete needs no content: a file past the read limit stays deletable.
+                    return match workspace.remove_unread(&op.rel, cancel)? {
+                        WorkspaceWrite::Written { .. } => {
+                            Ok(Outcome::Applied(format!("# Deleted: {}", op.shown)))
+                        }
+                        _ => failed(
+                            "The file changed during patch. Read the current file and retry the edit."
+                                .to_owned(),
+                        ),
+                    };
+                }
+                _ => return failed(format!("Cannot delete {}: file not found", op.shown)),
             };
             let before = String::from_utf8_lossy(&snapshot.bytes).into_owned();
             match workspace.remove_snapshot(&op.rel, &snapshot, MAX_FILE_BYTES, cancel)? {
@@ -862,6 +876,7 @@ pub(super) fn apply(
     let mut diffs = Vec::new();
     let mut errors = Vec::new();
     let mut notes: Vec<String> = Vec::new();
+    let mut lint = serde_json::Map::new();
     for op in &planned {
         let verb = match op.kind {
             Kind::Add => "add",
@@ -869,6 +884,9 @@ pub(super) fn apply(
             Kind::Move => "move",
             Kind::Update => "update",
         };
+        let pre = matches!(op.kind, Kind::Update)
+            .then(|| write_file::lint_pre_content(workspace, &op.rel))
+            .flatten();
         match apply_op(workspace, op, cancel) {
             Ok(outcome @ (Outcome::Applied(_) | Outcome::Noted(..))) => {
                 let diff = match outcome {
@@ -879,6 +897,18 @@ pub(super) fn apply(
                     }
                     Outcome::Failed(_) => unreachable!(),
                 };
+                if matches!(op.kind, Kind::Add)
+                    || (matches!(op.kind, Kind::Update) && !diff.is_empty())
+                {
+                    let resolved = workspace.resolved_path(&op.rel);
+                    let post = std::fs::read(&resolved)
+                        .ok()
+                        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+                    lint.insert(
+                        op.shown.clone(),
+                        write_file::lint_result(&resolved, pre.as_deref(), post.as_deref()),
+                    );
+                }
                 match op.kind {
                     Kind::Add => created.push(op.shown.clone()),
                     Kind::Delete => deleted.push(op.shown.clone()),
@@ -919,6 +949,9 @@ pub(super) fn apply(
     notes.dedup();
     if !notes.is_empty() {
         result["note"] = json!(notes.join("\n"));
+    }
+    if !lint.is_empty() {
+        result["lint"] = Value::Object(lint);
     }
     if !created.is_empty() {
         result["files_created"] = json!(created);
@@ -1166,6 +1199,59 @@ mod tests {
                 .contains("dir: file not found for deletion")
         );
         assert_eq!(text(&temporary, "dir/x.txt").unwrap(), "x\n");
+    }
+
+    #[test]
+    fn written_files_report_a_lint_entry_per_header_path() {
+        let (_temporary, workspace) = workspace(&[("c.json", "{\"a\": 1}\n"), ("n.txt", "x\n")]);
+        let result = run(
+            &workspace,
+            "*** Begin Patch\n*** Add File: m.py\n+x = 1\n*** Update File: c.json\n-{\"a\": 1}\n+{\"a\": 2}\n*** Update File: n.txt\n-x\n+y\n*** Delete File: n.txt\n*** End Patch",
+        );
+        assert_eq!(result["success"], true, "{result}");
+        let lint = result["lint"].as_object().unwrap();
+        assert_eq!(lint.len(), 3, "{lint:?}");
+        let by_suffix = |suffix: &str| {
+            lint.iter()
+                .find(|(key, _)| key.ends_with(suffix))
+                .unwrap()
+                .1
+                .clone()
+        };
+        assert_eq!(by_suffix("c.json"), json!({"status": "ok", "output": ""}));
+        // Whether the Python linter runs depends on the host toolchain.
+        assert!(by_suffix("m.py")["status"].is_string());
+        assert_eq!(
+            by_suffix("n.txt"),
+            json!({"status": "skipped", "message": "No linter for .txt files"})
+        );
+    }
+
+    #[test]
+    fn delete_and_move_only_patches_carry_no_lint() {
+        let (_temporary, workspace) = workspace(&[("a.txt", "x\n"), ("b.txt", "y\n")]);
+        let result = run(
+            &workspace,
+            "*** Begin Patch\n*** Delete File: a.txt\n*** Move File: b.txt -> c.txt\n*** End Patch",
+        );
+        assert_eq!(result["success"], true, "{result}");
+        assert!(result.get("lint").is_none());
+    }
+
+    #[test]
+    fn delete_succeeds_for_a_file_above_the_read_limit() {
+        let (temporary, workspace) = workspace(&[]);
+        let big = temporary.path().join("project").join("big.bin");
+        let file = std::fs::File::create(&big).unwrap();
+        file.set_len(MAX_FILE_BYTES + 1).unwrap();
+        let result = run(
+            &workspace,
+            "*** Begin Patch\n*** Delete File: big.bin\n*** End Patch",
+        );
+        assert_eq!(result["success"], true, "{result}");
+        assert!(!big.exists());
+        assert!(result["diff"].as_str().unwrap().starts_with("# Deleted: "));
+        assert_eq!(result["files_deleted"].as_array().unwrap().len(), 1);
     }
 
     #[test]

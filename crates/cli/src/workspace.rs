@@ -339,6 +339,36 @@ impl Workspace {
         })
     }
 
+    /// Remove a regular file without reading its content, for a file past the
+    /// read limit (upstream's V4A Delete needs no content). The entry must
+    /// still match the stamp taken at open.
+    pub fn remove_unread(
+        &self,
+        path: &Path,
+        cancel: &CancellationToken,
+    ) -> io::Result<WorkspaceWrite> {
+        check_cancelled(cancel)?;
+        let resolved = self.path.join(path);
+        let (parent, name) = self
+            .parent_and_name(path, None)?
+            .ok_or_else(|| scope_error("expected a workspace file path"))?;
+        let file = open_regular(&parent, name)?;
+        let opened = FileStamp::from_metadata(&file.metadata()?);
+        let current = parent
+            .symlink_metadata(name)
+            .ok()
+            .and_then(|metadata| FileStamp::from_metadata(&metadata));
+        if opened.is_none() || opened != current {
+            return Ok(WorkspaceWrite::Stale(resolved));
+        }
+        check_cancelled(cancel)?;
+        parent.remove_file(name)?;
+        Ok(WorkspaceWrite::Written {
+            path: resolved,
+            bytes_written: 0,
+        })
+    }
+
     /// Move a regular file that still matches the read snapshot to a free
     /// destination. The destination is claimed with an atomic hard link, so an
     /// existing entry is never replaced, then the source entry is removed.
