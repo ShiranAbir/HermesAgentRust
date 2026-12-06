@@ -6,4 +6,5 @@ pub mod memory;
 pub mod model;
 pub mod providers;
 pub mod toolsets;
+pub mod web;
 mod yaml;

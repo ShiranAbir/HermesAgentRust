@@ -892,14 +892,28 @@ Deliberate or open differences:
 - Lint: the result carries `lint`, a map from each written header path (Add, and Update
   that changed the file) to upstream's `LintResult.to_dict()`: `{"status": "ok",
   "output": ""}` for `.json`, `.yaml`, `.yml`, `.toml` (already parsed fail-closed before
-  the write), else `{"status": "skipped", "message": ...}` with upstream's texts: `No linter
-  for {ext} files`, `No linter available for .py (missing dependency)`, and `{node|npx|go|
-  rustfmt} not available` for `.js`, `.ts`, `.go`, `.rs`. Delete and Move add no entry.
+  the write). `.js`, `.ts`, `.go`, `.rs` run upstream's commands (`node --check`, `npx tsc
+  --noEmit`, `go vet`, `rustfmt --check`, 30 s timeout, stderr merged, exit 124 on timeout)
+  on the written file when the tool is on `PATH`; `.py` runs `ast.parse` through
+  `python3`/`python`. Upstream's skipped texts apply only when the tool is absent (`{tool}
+  not available`, `No linter available for .py (missing dependency)`, `No linter for {ext}
+  files`), when a tool says it cannot run (`{tool} not usable: ...`), or when a project
+  `tsconfig.json` is an ancestor of a `.ts` file. A failed Python lint with known pre-write
+  text reports only new lines (`New lint errors introduced by this edit ...`) or the
+  `Pre-existing lint errors` message. Delete and Move add no entry.
+- `write_file` and the single-file `patch` results carry `lint` (one dict, as upstream's
+  `WriteResult.lint` / `PatchResult.lint`). Upstream lints the path exactly as given
+  (raw); the Rust linters receive the resolved absolute path, which is the file's real
+  location. V4A keys its map by the shown header path, as upstream's `op.file_path`.
 - Delete of a file above the read limit (16 MiB native, 50 MiB upstream) is legal, as
   upstream: validation accepts it and apply removes it without reading, reporting
   `# Deleted: path`. Move of such a file is still refused.
-- Open: `lsp_diagnostics`; real Python/shell linter runs and the lint-delta text
-  (`New lint errors introduced by this edit ...`); the single-file `patch` `lint` field.
+- Open: `lsp_diagnostics` and the LSP-dependent lint tiers (LSP-redundancy skip,
+  untrusted-workspace skip, Hermes-managed Node); Python is checked by an external
+  interpreter rather than in process, so a host without Python reports the skip text.
+  Upstream's shell-linter delta re-lints the file on disk, so a failing `.js`/`.go`/`.rs`
+  check reports `Pre-existing ...` only when pre-write content was captured, which
+  upstream does for in-process extensions alone (so effectively never for them).
 - Deleting a file above the read limit is refused; upstream allows it without a diff.
 - A Move into a missing directory fails in the apply phase with native error text
   (upstream's `mv` text differs).
@@ -2335,10 +2349,29 @@ blocking without a backend call, redirect into private space, secret URLs,
 truncation, limit clamping, origin errors, binary and image pages, token
 masking, invalid items, the five-URL cap, toolset wiring, and SSRF unit cases.
 
-Open gaps: other backends (Tavily, Exa, Parallel, Perplexity, Keenable,
-SearXNG, Brave free, DDGS, xAI, the Nous Tool Gateway) and `web.backend`,
-`web.search_backend`, `web.extract_backend` selection and autodetect; config
-values for credentials (the selected profile `.env` and process environment are read); the
+Backends and selection: Tavily (`/search`, `/extract`, `TAVILY_BASE_URL`),
+Perplexity (`/search`, `/sdk/content/snippets` with the URL-path-word query,
+`PERPLEXITY_BASE_URL`), Exa (REST `/search`, `/contents`), Parallel (REST
+`/v1beta/search`, `/v1beta/extract`, `PARALLEL_SEARCH_MODE`), Keenable (keyed
+`/v1/search`, per-URL `/v1/fetch`, origin-error detection), SearXNG
+(`SEARXNG_URL`, score-sorted) and Brave free (`BRAVE_SEARCH_API_KEY`, count cap
+20), with upstream's result shapes, positional extract alignment ("Extract
+backend returned no result for this URL"), redirect-target re-gating, vendor
+error texts, and the search-only extract refusal. `web.search_backend` /
+`web.extract_backend` pin one capability, `web.backend` serves both (`nous`
+maps to Firecrawl), and with nothing stored the first credentialed backend wins
+(tavily, perplexity, exa, parallel, keenable, firecrawl, searxng, brave-free,
+else firecrawl). A stored name the port lacks fails with the strict-selection
+error. Credentials resolve through `credentials::secret`; the `web` config
+section is read from the profile's `config.yaml`
+(`hermes_config::web::WebConfig`). Tests drive each backend against loopback
+servers (`web/backend_tests.rs`).
+
+Open gaps: DDGS, xAI, OpenAI-native and the Nous Tool Gateway / managed
+Perplexity; the keyless tiers (Tavily/Exa/Parallel/Keenable without a key
+report the missing-key error) and `web.provider_tier`; Exa and Parallel are
+spoken to over REST rather than their SDKs, so SDK-specific error wording
+differs (`<Vendor> <kind> failed: HTTP <code>: <body>`); config values for credentials (the selected profile `.env` and process environment are read); the
 `security.website_blocklist` policy and `security.allow_private_urls` /
 `fake_ip_ranges` config; the keyless rescue ring and keyless Firecrawl cloud;
 search memo, bucketed limits, and the extract disk cache; storing the full text

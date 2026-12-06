@@ -205,7 +205,7 @@ impl Tools {
             tools.push(Tool::SkillManage(Arc::new(SkillManage::new(profile))));
         }
         if toolsets.contains(&Toolset::Web) {
-            let web = Arc::new(Web::new());
+            let web = Arc::new(Web::new(profile));
             tools.push(Tool::WebSearch(Arc::clone(&web)));
             tools.push(Tool::WebExtract(web));
         }

@@ -4,14 +4,19 @@
 //! `tools/web_tools_truncate.py`, `plugins/web/firecrawl/provider.py` and
 //! `utils/url_safety.py` at the pinned upstream commit.
 
+mod backends;
 mod safety;
 mod text;
 
+use std::path::PathBuf;
 use std::time::Duration;
+
+use hermes_config::web::WebConfig;
 
 use serde_json::{Value, json};
 
 use crate::redact;
+use backends::Backend;
 
 const CLOUD_API_URL: &str = "https://api.firecrawl.dev";
 const SCRAPE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -81,21 +86,57 @@ pub fn extract_definition() -> Value {
     })
 }
 
-/// Where Firecrawl requests go and how they authenticate.
+/// Backend selection and credentials for every web backend.
 #[derive(Clone, Debug, Default)]
 pub struct Settings {
     pub api_key: Option<String>,
     pub api_url: Option<String>,
+    /// The `web` section of the profile's config.yaml.
+    pub config: WebConfig,
+    pub tavily_key: Option<String>,
+    pub tavily_url: Option<String>,
+    pub perplexity_key: Option<String>,
+    pub perplexity_url: Option<String>,
+    pub exa_key: Option<String>,
+    pub parallel_key: Option<String>,
+    pub parallel_mode: Option<String>,
+    pub keenable_key: Option<String>,
+    pub searxng_url: Option<String>,
+    pub brave_key: Option<String>,
+    /// Endpoint overrides for backends whose hosts upstream hardcodes; set by tests only.
+    pub exa_url: Option<String>,
+    pub parallel_url: Option<String>,
+    pub keenable_url: Option<String>,
+    pub brave_url: Option<String>,
     /// `HERMES_ALLOW_PRIVATE_URLS`: lifts private-address blocking (never the metadata floor).
     pub allow_private: bool,
 }
 
 impl Settings {
-    pub fn from_env() -> Self {
+    pub fn from_env(profile: Option<&std::path::Path>) -> Self {
         let read = |name: &str| crate::credentials::secret(name);
+        let config = profile
+            .and_then(|root| crate::profiles::read_config(root).ok())
+            .and_then(|source| WebConfig::parse(&source).ok())
+            .unwrap_or_default();
         Self {
             api_key: read("FIRECRAWL_API_KEY"),
             api_url: read("FIRECRAWL_API_URL"),
+            config,
+            tavily_key: read("TAVILY_API_KEY"),
+            tavily_url: read("TAVILY_BASE_URL"),
+            perplexity_key: read("PERPLEXITY_API_KEY"),
+            perplexity_url: read("PERPLEXITY_BASE_URL"),
+            exa_key: read("EXA_API_KEY"),
+            parallel_key: read("PARALLEL_API_KEY"),
+            parallel_mode: read("PARALLEL_SEARCH_MODE"),
+            keenable_key: read("KEENABLE_API_KEY"),
+            searxng_url: read("SEARXNG_URL"),
+            brave_key: read("BRAVE_SEARCH_API_KEY"),
+            exa_url: None,
+            parallel_url: None,
+            keenable_url: None,
+            brave_url: None,
             allow_private: matches!(
                 read("HERMES_ALLOW_PRIVATE_URLS")
                     .map(|value| value.to_ascii_lowercase())
@@ -105,12 +146,12 @@ impl Settings {
         }
     }
 
-    fn configured(&self) -> bool {
+    fn firecrawl_configured(&self) -> bool {
         self.api_key.is_some() || self.api_url.is_some()
     }
 
     fn base(&self) -> Result<String, String> {
-        if !self.configured() {
+        if !self.firecrawl_configured() {
             return Err(NOT_CONFIGURED.to_owned());
         }
         Ok(self
@@ -122,31 +163,38 @@ impl Settings {
     }
 }
 
-/// Whether the environment names a Firecrawl backend (upstream's `check_fn` gate).
+/// Whether the environment names any web backend (upstream's `check_fn` gate).
 pub fn available() -> bool {
-    Settings::from_env().configured()
+    backends::autodetect(&Settings::from_env(None)).is_some()
 }
 
 /// The web tools. Settings come from the environment on every call unless fixed.
 #[derive(Default)]
 pub struct Web {
     fixed: Option<Settings>,
+    profile: Option<PathBuf>,
 }
 
 impl Web {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(profile: &std::path::Path) -> Self {
+        Self {
+            fixed: None,
+            profile: Some(profile.to_path_buf()),
+        }
     }
 
     #[cfg(test)]
     fn with_settings(settings: Settings) -> Self {
         Self {
             fixed: Some(settings),
+            profile: None,
         }
     }
 
     fn settings(&self) -> Settings {
-        self.fixed.clone().unwrap_or_else(Settings::from_env)
+        self.fixed
+            .clone()
+            .unwrap_or_else(|| Settings::from_env(self.profile.as_deref()))
     }
 
     pub async fn search(&self, arguments: &Value) -> String {
@@ -157,6 +205,19 @@ impl Web {
             return json!({"error": "web_search needs a non-empty 'query' string.", "success": false})
                 .to_string();
         };
+        let name = backends::search_backend_name(&settings);
+        let Some(backend) = Backend::from_name(&name) else {
+            return pretty(&backends::search_failure(
+                &backends::strict_selection_error("search", &name),
+            ));
+        };
+        if backend != Backend::Firecrawl {
+            let mut response = backends::search(&settings, backend, query, limit).await;
+            if let Some(Value::Array(rows)) = response.pointer_mut("/data/web") {
+                rows.truncate(limit);
+            }
+            return pretty(&response);
+        }
         let base = match settings.base() {
             Ok(base) => base,
             Err(error) => return tool_error(&format!("Error searching web: {error}")),
@@ -214,8 +275,32 @@ impl Web {
             }
             fetch.push((index, url));
         }
-        for (index, url) in fetch {
-            fixed[index] = Some(scrape(&settings, &url).await);
+        if !fetch.is_empty() {
+            let name = backends::extract_backend_name(&settings);
+            let Some(backend) = Backend::from_name(&name) else {
+                return json!({"success": false, "error": backends::strict_selection_error("extract", &name)})
+                    .to_string();
+            };
+            if !backend.supports_extract() {
+                return json!({"success": false, "error": format!(
+                    "{} is a search-only backend and cannot extract URL content. Set web.extract_backend to {}",
+                    backend.display(),
+                    backends::EXTRACT_HINT
+                )})
+                .to_string();
+            }
+            if backend == Backend::Firecrawl {
+                for (index, url) in fetch {
+                    fixed[index] = Some(scrape(&settings, &url).await);
+                }
+            } else {
+                let urls: Vec<String> = fetch.iter().map(|(_, url)| url.clone()).collect();
+                let found =
+                    backends::align(&urls, backends::extract(&settings, backend, &urls).await);
+                for ((index, _), entry) in fetch.iter().zip(found) {
+                    fixed[*index] = Some(gate_final_url(&settings, &urls, entry).await);
+                }
+            }
         }
         let mut entries: Vec<Entry> = fixed.into_iter().flatten().collect();
         for entry in &mut entries {
@@ -487,9 +572,27 @@ async fn scrape(settings: &Settings, requested: &str) -> Entry {
     }
 }
 
+/// Re-check a page a vendor reports under a URL other than the one requested (a redirect
+/// target), which the pre-flight gate never saw.
+async fn gate_final_url(settings: &Settings, requested: &[String], mut entry: Entry) -> Entry {
+    if entry.error.is_some()
+        || entry.url.is_empty()
+        || requested.contains(&entry.url)
+        || safety::is_safe_url(&entry.url, settings.allow_private).await
+    {
+        return entry;
+    }
+    entry.content.clear();
+    entry.raw.clear();
+    entry.error = Some(BLOCKED_PRIVATE.to_owned());
+    entry
+}
+
 fn raw_failure(url: &str, error: String) -> Entry {
     Entry::failure(url, error)
 }
 
+#[cfg(test)]
+mod backend_tests;
 #[cfg(test)]
 mod tests;

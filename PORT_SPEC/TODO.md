@@ -119,8 +119,10 @@ Track the port against Nous Research Hermes Agent at
       Firecrawl backend (`FIRECRAWL_API_KEY` / `FIRECRAWL_API_URL`): schemas, SSRF and
       secret-URL gates, char budget with head+tail truncation, base64 image placeholders,
       binary-page detection, redaction, `--toolset web` and gateway `platform_toolsets`.
-      Other backends (Tavily, Exa, Parallel, Perplexity, Keenable, SearXNG, Brave, DDGS,
-      Nous gateway), the website blocklist, result caches and the keyless rescue ring remain open.
+      Also Tavily, Perplexity, Exa, Parallel, Keenable, SearXNG and Brave (free) with
+      `web.backend` / `web.search_backend` / `web.extract_backend` selection and autodetect.
+      DDGS, xAI, OpenAI-native, the Nous gateway, keyless tiers, the website blocklist and
+      result caches remain open.
     - [x] Port the foreground `terminal` tool on the local backend: schema, workspace
       cwd scope, timeout with process-group kill, truncation and redaction, dangerous
       command detection (subset), approval flow, and unknown-effect recovery.
@@ -174,9 +176,10 @@ Track the port against Nous Research Hermes Agent at
       the last read or write, partial-read notice; never-read files stay silent).
     - [x] Port V4A deleting files above the read limit (no content needed, `# Deleted:` diff)
       and the per-file `lint` result field for added and updated files.
-    - [ ] V4A and single-file `patch` gaps: `lsp_diagnostics`, running the Python and shell
-      linters (`.py`, `.js`, `.ts`, `.go`, `.rs` report upstream's skipped shape), the
-      lint-delta text, and the `lint` field on single-file `patch`.
+    - [x] Run the real linters (`node`, `npx tsc`, `go vet`, `rustfmt`, Python parse) when
+      present, with the lint-delta text, and add `lint` to `write_file` and single-file `patch`.
+    - [ ] `lsp_diagnostics` and the LSP-dependent lint tiers (LSP skip, trusted-workspace
+      skip, managed Node).
     - [ ] Port document reads, redaction and read tracking, writes,
       search, and backend-specific file behavior.
 - [ ] **Profiles, configuration, and migration.** Port config precedence,
