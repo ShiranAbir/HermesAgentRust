@@ -964,6 +964,9 @@ struct Delta {
     content: Option<String>,
     tool_calls: Option<Vec<CallDelta>>,
     function_call: Option<serde_json::Value>,
+    /// Reasoning text carriers; only watched for runaway loops.
+    reasoning_content: Option<String>,
+    reasoning: Option<String>,
 }
 
 fn response_events(response: reqwest::Response) -> impl Stream<Item = Result<Event, AdapterError>> {
@@ -1000,6 +1003,7 @@ async fn read_stream(
     let mut calls = BTreeMap::<usize, PartialCall>::new();
     let mut usage = None;
     let mut watch = repetition::RunawayStreamWatch::new();
+    let mut reasoning_watch = repetition::RunawayStreamWatch::new();
     while let Some(event) = events.next().await {
         let event = event?;
         if event.event == "error" {
@@ -1045,6 +1049,11 @@ async fn read_stream(
                         call.arguments.push_str(&arguments);
                     }
                 }
+            }
+            if let Some(reasoning) = delta.reasoning_content.or(delta.reasoning)
+                && reasoning_watch.feed(&reasoning)
+            {
+                return Ok(Attempt::Runaway);
             }
             if let Some(content) = delta.content {
                 text.push_str(&content);
