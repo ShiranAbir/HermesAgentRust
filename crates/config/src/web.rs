@@ -1,4 +1,5 @@
 use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use saphyr::Scalar;
 
@@ -133,9 +134,181 @@ impl WebsiteBlocklist {
     }
 }
 
+/// A CIDR block from `security.fake_ip_ranges`; host bits are masked off as Python's
+/// `ip_network(..., strict=False)` does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cidr {
+    network: IpAddr,
+    prefix: u8,
+}
+
+fn masked(ip: IpAddr, prefix: u8) -> u128 {
+    let (bits, width) = match ip {
+        IpAddr::V4(v4) => (u128::from(u32::from(v4)), 32u8),
+        IpAddr::V6(v6) => (u128::from(v6), 128u8),
+    };
+    let host = u32::from(width - prefix);
+    if host >= 128 {
+        0
+    } else {
+        (bits >> host) << host
+    }
+}
+
+impl Cidr {
+    /// `a.b.c.d/len`, `x::/len` or a bare address (a single-host block).
+    pub fn parse(text: &str) -> Option<Self> {
+        let text = text.trim();
+        let (addr, prefix) = match text.split_once('/') {
+            Some((addr, prefix)) => (addr, Some(prefix.parse::<u8>().ok()?)),
+            None => (text, None),
+        };
+        let ip: IpAddr = addr.parse().ok()?;
+        let width = if ip.is_ipv4() { 32 } else { 128 };
+        let prefix = prefix.unwrap_or(width);
+        if prefix > width {
+            return None;
+        }
+        let bits = masked(ip, prefix);
+        let network = match ip {
+            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::from(u32::try_from(bits).ok()?)),
+            IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::from(bits)),
+        };
+        Some(Self { network, prefix })
+    }
+
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        ip.is_ipv4() == self.network.is_ipv4()
+            && masked(ip, self.prefix) == masked(self.network, self.prefix)
+    }
+
+    fn overlaps(&self, other: &Self) -> bool {
+        self.contains(other.network) || other.contains(self.network)
+    }
+}
+
+/// Address classes a `fake_ip_ranges` declaration can never excuse (upstream's
+/// `_FAKE_IP_UNDECLARABLE_NETWORKS`); overlapping entries are dropped.
+const UNDECLARABLE: &[&str] = &[
+    "0.0.0.0/32",
+    "127.0.0.0/8",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "169.254.0.0/16",
+    "100.64.0.0/10",
+    "::/128",
+    "::1/128",
+    "fc00::/7",
+    "fe80::/10",
+];
+
+/// The SSRF-gate keys of the config: `security.allow_private_urls` (or the legacy
+/// `browser.allow_private_urls`) and `security.fake_ip_ranges`. Both default to the
+/// restrictive value; an unreadable config yields the defaults.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PrivateUrlPolicy {
+    pub allow_private: bool,
+    pub fake_ip_ranges: Vec<Cidr>,
+}
+
+/// Python truthiness as `is_truthy_value(value, default=False)` reads it.
+fn truthy(node: &saphyr::Yaml<'_>) -> bool {
+    match scalar(node) {
+        Some(Scalar::Boolean(value)) => value,
+        Some(Scalar::String(text)) => {
+            matches!(
+                text.trim().to_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        }
+        Some(Scalar::Integer(value)) => value != 0,
+        Some(Scalar::FloatingPoint(value)) => f64::from(value) != 0.0,
+        Some(Scalar::Null) => false,
+        None => {
+            node.as_sequence().is_some_and(|items| !items.is_empty())
+                || node.as_mapping().is_some_and(|map| !map.is_empty())
+        }
+    }
+}
+
+/// Text of a scalar entry (Python stringifies list items); non-scalars give nothing.
+fn entry_text(node: &saphyr::Yaml<'_>) -> Option<String> {
+    match scalar(node)? {
+        Scalar::String(text) => Some(text.to_string()),
+        Scalar::Integer(value) => Some(value.to_string()),
+        _ => None,
+    }
+}
+
+impl PrivateUrlPolicy {
+    pub fn parse(document: &str) -> Self {
+        let Ok(Some(root)) = document_for(document) else {
+            return Self::default();
+        };
+        let section = |name: &str| field(&root, name).filter(|node| node.is_mapping());
+        let allow_private = ["security", "browser"].iter().any(|name| {
+            section(name)
+                .and_then(|block| field(block, "allow_private_urls"))
+                .is_some_and(truthy)
+        });
+        let entries: Vec<String> = section("security")
+            .and_then(|block| field(block, "fake_ip_ranges"))
+            .map(|node| match node.as_sequence() {
+                Some(items) => items.iter().filter_map(entry_text).collect(),
+                None => entry_text(node).into_iter().collect(),
+            })
+            .unwrap_or_default();
+        let undeclarable: Vec<Cidr> = UNDECLARABLE.iter().filter_map(|n| Cidr::parse(n)).collect();
+        let fake_ip_ranges = entries
+            .iter()
+            .filter_map(|entry| Cidr::parse(entry))
+            .filter(|net| {
+                undeclarable
+                    .iter()
+                    .all(|bad| net.network.is_ipv4() != bad.network.is_ipv4() || !net.overlaps(bad))
+            })
+            .collect();
+        Self {
+            allow_private,
+            fake_ip_ranges,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_url_policy_defaults_restrictive_and_validates_fake_ranges() {
+        assert_eq!(PrivateUrlPolicy::parse(""), PrivateUrlPolicy::default());
+        assert_eq!(
+            PrivateUrlPolicy::parse("- x\n"),
+            PrivateUrlPolicy::default()
+        );
+        assert!(!PrivateUrlPolicy::parse("security:\n  allow_private_urls: false\n").allow_private);
+        assert!(!PrivateUrlPolicy::parse("security:\n  allow_private_urls: 'no'\n").allow_private);
+        assert!(PrivateUrlPolicy::parse("security:\n  allow_private_urls: true\n").allow_private);
+        assert!(PrivateUrlPolicy::parse("security:\n  allow_private_urls: 'Yes'\n").allow_private);
+        assert!(PrivateUrlPolicy::parse("browser:\n  allow_private_urls: true\n").allow_private);
+        let policy = PrivateUrlPolicy::parse(
+            "security:\n  fake_ip_ranges: [198.18.0.0/15, 0.0.0.0/0, 10.1.0.0/16, ::/0, junk, 100.64.0.0/10, 203.0.113.9]\n",
+        );
+        let fake = |ip: &str| {
+            policy
+                .fake_ip_ranges
+                .iter()
+                .any(|net| net.contains(ip.parse().unwrap()))
+        };
+        assert!(fake("198.19.255.1") && fake("203.0.113.9"));
+        assert!(
+            !fake("198.20.0.1") && !fake("10.1.2.3") && !fake("127.0.0.1") && !fake("100.64.0.1")
+        );
+        assert_eq!(policy.fake_ip_ranges.len(), 2);
+        let single = PrivateUrlPolicy::parse("security:\n  fake_ip_ranges: 198.18.0.0/15\n");
+        assert_eq!(single.fake_ip_ranges.len(), 1);
+    }
 
     #[test]
     fn reads_the_website_blocklist() {

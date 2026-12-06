@@ -123,6 +123,21 @@ fn parse(output: &str) -> Value {
 }
 
 #[test]
+fn allow_private_resolution_matches_upstream() {
+    use super::resolve_allow_private as resolve;
+    assert!(!resolve(None, false));
+    assert!(!resolve(Some(""), false));
+    assert!(!resolve(Some("maybe"), false));
+    assert!(resolve(Some(" YES "), false));
+    assert!(resolve(Some("1"), false));
+    assert!(resolve(None, true));
+    assert!(resolve(Some("junk"), true));
+    // An explicit false env value does not fall through to the config.
+    assert!(!resolve(Some("false"), true));
+    assert!(!resolve(Some("0"), true));
+}
+
+#[test]
 fn schemas_match_upstream() {
     let search = search_definition();
     assert_eq!(search["name"], "web_search");

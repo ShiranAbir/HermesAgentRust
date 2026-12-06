@@ -4,6 +4,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use hermes_config::web::Cidr;
 use reqwest::Url;
 
 const BLOCKED_HOSTNAMES: &[&str] = &["metadata.google.internal", "metadata.goog"];
@@ -193,7 +194,7 @@ fn proxy_configured() -> bool {
 
 /// True when the URL target is not a private or internal address. Resolves the hostname and
 /// checks every answer; fails closed on DNS errors, unexpected input and ambiguous authorities.
-pub async fn is_safe_url(url: &str, allow_private: bool) -> bool {
+pub async fn is_safe_url(url: &str, allow_private: bool, fake_ip_ranges: &[Cidr]) -> bool {
     let url = url.trim_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']);
     let scheme = url
         .split_once(':')
@@ -226,10 +227,24 @@ pub async fn is_safe_url(url: &str, allow_private: bool) -> bool {
             Err(_) => return proxy_configured(),
         }
     };
-    addresses
-        .into_iter()
-        .all(|ip| !is_metadata(ip) && (allow_private || !ip_blocked(ip)))
+    // Exact HTTPS hostnames allowed to resolve to private space (upstream's trusted list).
+    let trusted = scheme == "https"
+        && host.parse::<IpAddr>().is_err()
+        && TRUSTED_PRIVATE_HOSTS
+            .contains(&host.trim_end_matches('.').to_ascii_lowercase().as_str());
+    let allow_private = allow_private || trusted;
+    addresses.into_iter().all(|ip| {
+        !is_metadata(ip) && (allow_private || !ip_blocked(ip) || declared_fake(ip, fake_ip_ranges))
+    })
 }
+
+/// True when the answer falls in a block declared in `security.fake_ip_ranges`.
+fn declared_fake(ip: IpAddr, ranges: &[Cidr]) -> bool {
+    let ip = embedded_v4(ip);
+    ranges.iter().any(|net| net.contains(ip))
+}
+
+const TRUSTED_PRIVATE_HOSTS: &[&str] = &["multimedia.nt.qq.com.cn"];
 
 #[cfg(test)]
 mod tests {
@@ -260,16 +275,46 @@ mod tests {
             "http://127.0.0.1:80\\@example.com/",
             "http:example.com",
         ] {
-            assert!(!is_safe_url(url, false).await, "{url}");
+            assert!(!is_safe_url(url, false, &[]).await, "{url}");
         }
     }
 
     #[tokio::test]
     async fn public_literals_are_allowed_and_the_toggle_keeps_the_metadata_floor() {
-        assert!(is_safe_url("https://93.184.216.34/page", false).await);
-        assert!(is_safe_url("http://[2606:2800:220:1::1]/", false).await);
-        assert!(is_safe_url("http://127.0.0.1:9/", true).await);
-        assert!(!is_safe_url("http://169.254.169.254/", true).await);
+        assert!(is_safe_url("https://93.184.216.34/page", false, &[]).await);
+        assert!(is_safe_url("http://[2606:2800:220:1::1]/", false, &[]).await);
+        assert!(is_safe_url("http://127.0.0.1:9/", true, &[]).await);
+        assert!(!is_safe_url("http://169.254.169.254/", true, &[]).await);
+    }
+
+    #[tokio::test]
+    async fn defaults_keep_every_internal_class_blocked() {
+        for url in [
+            "http://127.0.0.1:9/",
+            "http://[::1]:9/",
+            "http://localhost:9/",
+            "http://10.1.2.3/",
+            "http://169.254.1.1/",
+            "http://169.254.169.254/",
+            "http://[fd00:ec2::254]/",
+            "http://198.18.0.5/",
+            "http://100.100.100.200/",
+        ] {
+            assert!(!is_safe_url(url, false, &[]).await, "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn declared_fake_ranges_excuse_only_what_they_name() {
+        let ranges = vec![Cidr::parse("198.18.0.0/15").unwrap()];
+        assert!(is_safe_url("http://198.18.0.5/", false, &ranges).await);
+        assert!(is_safe_url("http://[::ffff:198.19.1.1]/", false, &ranges).await);
+        // Only the declared block is excused; the same sentinel space stays blocked undeclared.
+        assert!(!is_safe_url("http://198.18.0.5/", false, &[]).await);
+        assert!(!is_safe_url("http://100.64.0.5/", false, &ranges).await);
+        assert!(!is_safe_url("http://127.0.0.1/", false, &ranges).await);
+        assert!(!is_safe_url("http://10.0.0.1/", false, &ranges).await);
+        assert!(!is_safe_url("http://169.254.169.254/", false, &ranges).await);
     }
 
     #[test]

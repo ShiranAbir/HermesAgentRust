@@ -130,7 +130,11 @@ Track the port against Nous Research Hermes Agent at
     - [x] Port the `security.website_blocklist` policy for `web_extract` (config domains and
       shared files, `*.` globs, parent-domain match, fail-open on bad config, `blocked_by_policy`
       on refused entries and on blocklisted redirect targets). Open: the other URL-capable tools
-      (vision, browser, skills hub) and `security.allow_private_urls`.
+      (vision, browser, skills hub).
+    - [x] Port `security.allow_private_urls` (with legacy `browser.allow_private_urls`, env
+      `HERMES_ALLOW_PRIVATE_URLS` incl. explicit-false precedence) and `security.fake_ip_ranges`
+      (undeclarable-range validation) for the web SSRF gate; defaults stay restrictive and the
+      metadata floor is never lifted. Open: managed-scope pin, netmask-style CIDR entries.
     - [x] Port the foreground `terminal` tool on the local backend: schema, workspace
       cwd scope, timeout with process-group kill, truncation and redaction, dangerous
       command detection (subset), approval flow, and unknown-effect recovery.

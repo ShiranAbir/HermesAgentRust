@@ -12,7 +12,7 @@ mod text;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use hermes_config::web::WebConfig;
+use hermes_config::web::{PrivateUrlPolicy, WebConfig};
 
 use serde_json::{Value, json};
 
@@ -109,10 +109,26 @@ pub struct Settings {
     pub parallel_url: Option<String>,
     pub keenable_url: Option<String>,
     pub brave_url: Option<String>,
-    /// `HERMES_ALLOW_PRIVATE_URLS`: lifts private-address blocking (never the metadata floor).
+    /// `HERMES_ALLOW_PRIVATE_URLS` or `security.allow_private_urls`: lifts private-address
+    /// blocking (never the metadata floor).
     pub allow_private: bool,
+    /// `security.fake_ip_ranges`: a local proxy's DNS sentinel blocks, dialed instead of refused.
+    pub fake_ip_ranges: Vec<hermes_config::web::Cidr>,
     /// The enabled `security.website_blocklist` policy; `None` when off or unreadable.
     pub policy: Option<policy::Policy>,
+}
+
+/// Upstream's `_resolve_allow_private_urls`: a truthy env value opts in, an explicit false one
+/// opts out without consulting the config, anything else defers to the config keys.
+fn resolve_allow_private(env: Option<&str>, configured: bool) -> bool {
+    match env
+        .map(|value| value.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("true" | "1" | "yes") => true,
+        Some("false" | "0" | "no") => false,
+        _ => configured,
+    }
 }
 
 impl Settings {
@@ -121,6 +137,10 @@ impl Settings {
         let config = profile
             .and_then(|root| crate::profiles::read_config(root).ok())
             .and_then(|source| WebConfig::parse(&source).ok())
+            .unwrap_or_default();
+        let url_policy = profile
+            .and_then(|root| crate::profiles::read_config(root).ok())
+            .map(|source| PrivateUrlPolicy::parse(&source))
             .unwrap_or_default();
         Self {
             api_key: read("FIRECRAWL_API_KEY"),
@@ -141,12 +161,11 @@ impl Settings {
             keenable_url: None,
             brave_url: None,
             policy: profile.and_then(policy::Policy::load),
-            allow_private: matches!(
-                read("HERMES_ALLOW_PRIVATE_URLS")
-                    .map(|value| value.to_ascii_lowercase())
-                    .as_deref(),
-                Some("true" | "1" | "yes")
+            allow_private: resolve_allow_private(
+                read("HERMES_ALLOW_PRIVATE_URLS").as_deref(),
+                url_policy.allow_private,
             ),
+            fake_ip_ranges: url_policy.fake_ip_ranges,
         }
     }
 
@@ -273,7 +292,7 @@ impl Web {
             if contains_secret(&raw) || contains_secret(&url) {
                 return json!({"success": false, "error": SECRET_URL}).to_string();
             }
-            if !safety::is_safe_url(&url, settings.allow_private).await {
+            if !safety::is_safe_url(&url, settings.allow_private, &settings.fake_ip_ranges).await {
                 fixed[index] = Some(Entry::failure(&url, BLOCKED_PRIVATE.to_owned()));
                 continue;
             }
@@ -565,7 +584,7 @@ async fn scrape(settings: &Settings, requested: &str) -> Entry {
         .filter(|url| !url.is_empty())
         .unwrap_or(requested)
         .to_owned();
-    if !safety::is_safe_url(&final_url, settings.allow_private).await {
+    if !safety::is_safe_url(&final_url, settings.allow_private, &settings.fake_ip_ranges).await {
         let mut entry = Entry::failure(&final_url, BLOCKED_PRIVATE.to_owned());
         entry.title = title;
         return entry;
@@ -608,7 +627,7 @@ async fn gate_final_url(settings: &Settings, requested: &[String], mut entry: En
     if let Some(block) = settings.policy.as_ref().and_then(|p| p.check(&entry.url)) {
         return Entry::policy_refusal(&entry.url, &entry.title, &block);
     }
-    if safety::is_safe_url(&entry.url, settings.allow_private).await {
+    if safety::is_safe_url(&entry.url, settings.allow_private, &settings.fake_ip_ranges).await {
         return entry;
     }
     entry.content.clear();
