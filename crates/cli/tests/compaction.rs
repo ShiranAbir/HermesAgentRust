@@ -384,7 +384,8 @@ fn scripted_endpoint(
     extra_config: &str,
     responses: Vec<(u16, Value)>,
 ) -> (Vec<Value>, String, TempDir) {
-    let (requests, _, session, directory) = scripted_with_aux(extra_config, responses, Vec::new());
+    let (requests, _, session, directory) =
+        scripted_with_aux(extra_config, "", responses, Vec::new());
     (requests, session, directory)
 }
 
@@ -395,6 +396,7 @@ type AuxRequests = Vec<(Value, Option<String>)>;
 /// `{AUX}`, that answers `aux_responses` in order.
 fn scripted_with_aux(
     extra_config: &str,
+    dotenv: &str,
     responses: Vec<(u16, Value)>,
     aux_responses: Vec<(u16, Value)>,
 ) -> (Vec<Value>, AuxRequests, String, TempDir) {
@@ -421,6 +423,7 @@ fn scripted_with_aux(
     let aux_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let aux_base = format!("http://{}/v1", aux_listener.local_addr().unwrap());
     let extra_config = extra_config.replace("{AUX}", &aux_base);
+    std::fs::write(root.join("state/.env"), dotenv).unwrap();
     std::fs::write(
         root.join("state/config.yaml"),
         format!(
@@ -591,6 +594,7 @@ const AUX_SUMMARY: &str =
 fn the_summary_goes_to_the_auxiliary_endpoint_with_its_own_key_and_usage_is_billed_there() {
     let (requests, aux, session, directory) = scripted_with_aux(
         "auxiliary: {compression: {model: aux-model, base_url: '{AUX}', api_key: aux-secret}}\n",
+        "",
         vec![(200, completion("done", "stop"))],
         vec![(200, completion(AUX_SUMMARY, "stop"))],
     );
@@ -630,6 +634,7 @@ fn the_summary_goes_to_the_auxiliary_endpoint_with_its_own_key_and_usage_is_bill
 fn a_failed_auxiliary_endpoint_is_retried_on_the_main_model_with_the_main_key() {
     let (requests, aux, _, _directory) = scripted_with_aux(
         "auxiliary: {compression: {provider: custom, base_url: '{AUX}', api_key: aux-secret}}\n",
+        "",
         vec![
             (200, completion(AUX_SUMMARY, "stop")),
             (200, completion("done", "stop")),
@@ -652,6 +657,7 @@ fn a_failed_auxiliary_endpoint_is_retried_on_the_main_model_with_the_main_key() 
 fn an_unresolvable_auxiliary_provider_keeps_summaries_on_the_main_model() {
     let (requests, aux, _, _directory) = scripted_with_aux(
         "auxiliary: {compression: {provider: no-such-provider, model: cheap}}\n",
+        "",
         vec![
             (200, completion(AUX_SUMMARY, "stop")),
             (200, completion("done", "stop")),
@@ -660,4 +666,15 @@ fn an_unresolvable_auxiliary_provider_keeps_summaries_on_the_main_model() {
     );
     assert!(aux.is_empty());
     assert_eq!(requests[0]["model"], "main-model");
+}
+
+#[test]
+fn a_key_env_value_that_only_the_profile_dotenv_defines_authenticates_the_auxiliary_call() {
+    let (_, aux, _, _directory) = scripted_with_aux(
+        "auxiliary: {compression: {model: aux-model, base_url: '{AUX}', key_env: AUX_ONLY_KEY}}\n",
+        "AUX_ONLY_KEY=dotenv-secret\n",
+        vec![(200, completion("done", "stop"))],
+        vec![(200, completion(AUX_SUMMARY, "stop"))],
+    );
+    assert_eq!(aux[0].1.as_deref(), Some("Bearer dotenv-secret"));
 }

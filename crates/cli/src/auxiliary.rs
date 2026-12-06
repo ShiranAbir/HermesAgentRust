@@ -2,15 +2,14 @@
 //! task with its own provider, `base_url` or `api_key` talks to that endpoint instead of the main
 //! one. Only the `compression` task has a caller in the port.
 //!
-//! TODO: resolve keys through the profile credential store once `credentials.rs` lands; until
-//! then they come from the route's `api_key`, its `key_env` variable, the provider's standard
-//! variable, or the adapter's ambient `HERMES_*_API_KEY`.
-
-use std::env;
+//! Keys and `OPENAI_BASE_URL` resolve through the selected profile's `.env` (`credentials`), then the
+//! process environment. The key order is the route's `api_key`, its `key_env` variable, the
+//! provider's standard variable, then the adapter's ambient `HERMES_*_API_KEY`.
 
 use hermes_config::model::{AuxiliaryRoute, CompressionConfig};
 
 use crate::ApiMode;
+use crate::credentials;
 use crate::model::{ChatModel, Completions, Messages, Responses};
 
 /// Direct-API providers with a known endpoint: (name, base URL, key variable).
@@ -49,9 +48,8 @@ fn resolve(route: &AuxiliaryRoute, main_model: &str) -> Option<(ChatModel, Strin
     let base_url = match (&route.base_url, named) {
         (Some(url), _) => url.clone(),
         (None, Some((name, default, _))) => match *name {
-            "openai" => env::var("OPENAI_BASE_URL")
-                .ok()
-                .map(|url| url.trim().trim_end_matches('/').to_owned())
+            "openai" => credentials::secret("OPENAI_BASE_URL")
+                .map(|url| url.trim_end_matches('/').to_owned())
                 .filter(|url| !url.is_empty())
                 .unwrap_or_else(|| (*default).to_owned()),
             _ => (*default).to_owned(),
@@ -63,8 +61,8 @@ fn resolve(route: &AuxiliaryRoute, main_model: &str) -> Option<(ChatModel, Strin
     let key = route
         .api_key
         .clone()
-        .or_else(|| route.key_env.as_deref().and_then(env_key))
-        .or_else(|| named.and_then(|(_, _, variable)| env_key(variable)));
+        .or_else(|| route.key_env.as_deref().and_then(credentials::secret))
+        .or_else(|| named.and_then(|(_, _, variable)| credentials::secret(variable)));
     let chat = match mode {
         ApiMode::ChatCompletions => {
             let model =
@@ -93,11 +91,4 @@ fn resolve(route: &AuxiliaryRoute, main_model: &str) -> Option<(ChatModel, Strin
     };
     let label = provider.map_or_else(|| "custom".to_owned(), str::to_owned);
     Some((chat, label))
-}
-
-fn env_key(name: &str) -> Option<String> {
-    env::var(name)
-        .ok()
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
 }
