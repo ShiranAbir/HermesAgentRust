@@ -1039,8 +1039,10 @@ directory as their workspace, as upstream's file tools do. An explicit
 `platform_toolsets.api_server` list in the profile selects `todo`, `file` or a
 composite (`hermes-api-server`, `hermes`, `hermes-cli`); an empty list sends no
 tools. A working directory that overlaps the profile state cannot be a
-workspace, so only `todo` stays available. Other bundle tools (terminal, web,
-browser, skills, memory and the rest) are not ported.
+workspace, so only `todo` stays available. The `web` toolset is offered for an
+explicit `web` entry, and in the default bundle only when `FIRECRAWL_API_KEY` or
+`FIRECRAWL_API_URL` is set (upstream's `check_fn`). Other bundle tools (browser,
+skills and the rest) are not ported.
 
 The turn budget is `agent.max_turns` from the profile (legacy root key as for
 the CLI) and is unlimited when absent, as `_current_max_iterations` is
@@ -1983,3 +1985,53 @@ write), error-text length bounding, and following symlinked store files (Rust
 refuses them). Unit tests cover each action and error path; CLI tests cover the
 prompt order for all three adapters, disabled stores, and the frozen snapshot.
 
+## Web tools
+
+Upstream: `tools/web_tools.py`, `web_tools_extract.py`, `web_tools_truncate.py`,
+`plugins/web/firecrawl/provider.py`, `utils/url_safety.py` at the pinned commit.
+Rust: `crates/cli/src/web.rs` and `web/{safety,text,tests}.rs`; `--toolset web`
+and gateway `platform_toolsets` entry `web`.
+
+Ported: the `web_search` and `web_extract` schemas verbatim (toolset `web`);
+the Firecrawl backend over REST (`POST /v2/search`, `POST /v2/scrape` with
+`formats: ["markdown"]`, `timeout: 60000`), cloud `https://api.firecrawl.dev`
+with `FIRECRAWL_API_KEY` as a bearer token, or a self-hosted
+`FIRECRAWL_API_URL` (with or without a key). Search: limit default 5, clamped
+1 to 100, hits sliced to the limit, `{"success": true, "data": {"web": [...]}}`,
+empty-query error, `Firecrawl search failed: ...` and the
+`Error searching web: Web tools are not configured. ...` text. Extract: at
+most five URLs, string or `{url|href}` items with upstream's invalid-item error,
+whole-call refusal for a URL carrying a provider token (also percent-encoded),
+per-URL refusal of private, loopback, link-local, CGNAT, reserved, ULA and
+cloud-metadata targets (DNS-resolved, fail closed, ambiguous authorities such
+as userinfo or backslash refused, IPv4-mapped IPv6 seen through, redirect
+target re-checked), `HERMES_ALLOW_PRIVATE_URLS` lifting everything but the
+metadata floor, `HTTP <code> from origin[: reason]` for origin errors, the
+60 second scrape timeout text, char budget 15000 (clamped 2000 to 500000) with
+the 75/25 head and tail window, line snapping, `[TRUNCATED]` footer,
+`[IMAGE: alt]` placeholders, binary-payload errors, `{"results": [{url, title,
+content, error}]}` shape, and "Content was inaccessible or not found". Errors
+are bounded to 2048 characters and page text and errors pass the provider-token
+mask. Vendor response bodies are capped at 16 MiB. Both tools are read-only
+external calls with no approval prompt upstream; they are `ReplaySafe`, so
+recovery after an interruption re-issues the read.
+
+Tests (mock Firecrawl server on a loopback port, public literal IPs as page
+targets so nothing leaves the machine): search shape, limit, auth header,
+backend failure, missing credentials, extract content, private and metadata
+blocking without a backend call, redirect into private space, secret URLs,
+truncation, limit clamping, origin errors, binary and image pages, token
+masking, invalid items, the five-URL cap, toolset wiring, and SSRF unit cases.
+
+Open gaps: other backends (Tavily, Exa, Parallel, Perplexity, Keenable,
+SearXNG, Brave free, DDGS, xAI, the Nous Tool Gateway) and `web.backend`,
+`web.search_backend`, `web.extract_backend` selection and autodetect; config
+and `.env` credential lookup (only process environment is read); the
+`security.website_blocklist` policy and `security.allow_private_urls` /
+`fake_ip_ranges` config; the keyless rescue ring and keyless Firecrawl cloud;
+search memo, bucketed limits, and the extract disk cache; storing the full text
+of truncated pages (the footer uses upstream's "could not be stored" variant
+because `read_file` cannot reach `cache/web`); `web.extract_char_limit` and
+`web.extract_timeout` config; HTTP `Interrupted` cancellation; the `search`
+subset toolset; `WEB_TOOLS_DEBUG` logs; DNS pinning at connect time (the
+backend, not Rust, fetches pages, so rebinding applies to Firecrawl).

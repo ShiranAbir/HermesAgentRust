@@ -1,0 +1,523 @@
+use std::sync::{Arc, Mutex};
+
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::post;
+use axum::{Json, Router};
+use serde_json::{Value, json};
+
+use super::*;
+
+type Seen = Arc<Mutex<Vec<(String, Option<String>, Value)>>>;
+
+/// A local stand-in for the Firecrawl API. Scrape answers are keyed on the requested URL, which
+/// is always a public literal address, so nothing is ever fetched from the network.
+async fn mock() -> (String, Seen) {
+    let seen = Seen::default();
+    async fn record(seen: &Seen, path: &str, headers: &HeaderMap, body: &Value) {
+        let auth = headers
+            .get("authorization")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        seen.lock()
+            .unwrap()
+            .push((path.to_owned(), auth, body.clone()));
+    }
+    async fn search(
+        State(seen): State<Seen>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> (StatusCode, Json<Value>) {
+        record(&seen, "/v2/search", &headers, &body).await;
+        if body["query"] == "boom" {
+            return (
+                StatusCode::PAYMENT_REQUIRED,
+                Json(json!({"error": "out of credits"})),
+            );
+        }
+        let web: Vec<Value> = (1..=8)
+            .map(|n| json!({"url": format!("https://example.test/{n}"), "title": format!("T{n}"), "description": format!("D{n}")}))
+            .collect();
+        (
+            StatusCode::OK,
+            Json(json!({"success": true, "data": {"web": web}})),
+        )
+    }
+    async fn scrape(
+        State(seen): State<Seen>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> (StatusCode, Json<Value>) {
+        record(&seen, "/v2/scrape", &headers, &body).await;
+        let url = body["url"].as_str().unwrap_or_default().to_owned();
+        let payload = |markdown: String, meta: Value| {
+            (
+                StatusCode::OK,
+                Json(json!({"success": true, "data": {"markdown": markdown, "metadata": meta}})),
+            )
+        };
+        match url
+            .split('?')
+            .next()
+            .unwrap_or_default()
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+        {
+            "ok" => payload(
+                "# Hello\n\nbody text".to_owned(),
+                json!({"title": "Hello page", "url": url, "statusCode": 200}),
+            ),
+            "long" => {
+                let lines: Vec<String> = (0..2_000)
+                    .map(|n| format!("line {n:04} of the page"))
+                    .collect();
+                payload(lines.join("\n"), json!({"title": "Long", "url": url}))
+            }
+            "missing" => payload(
+                "not here".to_owned(),
+                json!({"title": "404", "url": url, "statusCode": 404, "error": "Not Found"}),
+            ),
+            "image" => payload(
+                "see ![logo](data:image/png;base64,AAAABBBB==) and ![real](https://e.test/a.png)"
+                    .to_owned(),
+                json!({"url": url}),
+            ),
+            "binary" => payload("PK\u{3}\u{4}garbage".to_owned(), json!({"url": url})),
+            "secret" => payload(
+                format!("token ghp_{} here", "Ab1c".repeat(5)),
+                json!({"url": url}),
+            ),
+            "redirect" => payload("moved".to_owned(), json!({"url": "http://127.0.0.1/admin"})),
+            _ => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": "scrape failed upstream"})),
+            ),
+        }
+    }
+    let app = Router::new()
+        .route("/v2/search", post(search))
+        .route("/v2/scrape", post(scrape))
+        .with_state(Arc::clone(&seen));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{address}/"), seen)
+}
+
+fn web(api_url: Option<String>, key: Option<&str>) -> Web {
+    Web::with_settings(Settings {
+        api_key: key.map(str::to_owned),
+        api_url,
+        allow_private: false,
+    })
+}
+
+fn parse(output: &str) -> Value {
+    serde_json::from_str(output).unwrap()
+}
+
+#[test]
+fn schemas_match_upstream() {
+    let search = search_definition();
+    assert_eq!(search["name"], "web_search");
+    assert_eq!(search["parameters"]["required"], json!(["query"]));
+    assert_eq!(search["parameters"]["properties"]["limit"]["maximum"], 100);
+    let extract = extract_definition();
+    assert_eq!(extract["name"], "web_extract");
+    assert_eq!(extract["parameters"]["properties"]["urls"]["maxItems"], 5);
+    assert_eq!(
+        extract["parameters"]["properties"]["char_limit"]["minimum"],
+        2000
+    );
+}
+
+#[tokio::test]
+async fn search_returns_the_result_shape_and_honors_the_limit() {
+    let (url, seen) = mock().await;
+    let tool = web(Some(url), Some("fc-test-key"));
+    let output = tool.search(&json!({"query": "rust", "limit": 3})).await;
+    let value = parse(&output);
+    assert_eq!(value["success"], true);
+    let hits = value["data"]["web"].as_array().unwrap();
+    assert_eq!(hits.len(), 3);
+    assert_eq!(
+        hits[0],
+        json!({"url": "https://example.test/1", "title": "T1", "description": "D1"})
+    );
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen[0].0, "/v2/search");
+    assert_eq!(seen[0].1.as_deref(), Some("Bearer fc-test-key"));
+    assert_eq!(seen[0].2, json!({"query": "rust", "limit": 3}));
+}
+
+#[tokio::test]
+async fn search_limit_defaults_to_five_and_is_clamped() {
+    let (url, seen) = mock().await;
+    let tool = web(Some(url), None);
+    assert_eq!(
+        parse(&tool.search(&json!({"query": "q"})).await)["data"]["web"]
+            .as_array()
+            .unwrap()
+            .len(),
+        5
+    );
+    tool.search(&json!({"query": "q", "limit": 500})).await;
+    tool.search(&json!({"query": "q", "limit": 0})).await;
+    let seen = seen.lock().unwrap();
+    assert_eq!(
+        seen[0].1, None,
+        "keyless self-hosted calls send no credential"
+    );
+    assert_eq!(seen[1].2["limit"], 100);
+    assert_eq!(seen[2].2["limit"], 1);
+}
+
+#[tokio::test]
+async fn search_rejects_empty_queries_and_missing_credentials() {
+    let tool = web(None, None);
+    let empty = parse(&tool.search(&json!({"query": "  "})).await);
+    assert_eq!(
+        empty["error"],
+        "web_search needs a non-empty 'query' string."
+    );
+    assert_eq!(empty["success"], false);
+    let missing = parse(&tool.search(&json!({"query": "rust"})).await);
+    let error = missing["error"].as_str().unwrap();
+    assert!(
+        error.starts_with(
+            "Error searching web: Web tools are not configured. Set FIRECRAWL_API_KEY"
+        )
+    );
+    assert!(error.contains("FIRECRAWL_API_URL"));
+}
+
+#[tokio::test]
+async fn search_reports_backend_failures() {
+    let (url, _) = mock().await;
+    let output = web(Some(url), Some("k"))
+        .search(&json!({"query": "boom"}))
+        .await;
+    let value = parse(&output);
+    assert_eq!(value["success"], false);
+    assert_eq!(
+        value["error"],
+        "Firecrawl search failed: HTTP 402: {\"error\":\"out of credits\"}"
+    );
+}
+
+#[tokio::test]
+async fn extract_returns_clean_content() {
+    let (url, seen) = mock().await;
+    let output = web(Some(url), Some("k"))
+        .extract(&json!({"urls": ["https://93.184.216.34/ok"]}))
+        .await;
+    let value = parse(&output);
+    assert_eq!(
+        value["results"][0],
+        json!({"url": "https://93.184.216.34/ok", "title": "Hello page", "content": "# Hello\n\nbody text", "error": null})
+    );
+    let seen = seen.lock().unwrap();
+    assert_eq!(
+        seen[0].2,
+        json!({"url": "https://93.184.216.34/ok", "formats": ["markdown"], "timeout": 60000})
+    );
+}
+
+#[tokio::test]
+async fn extract_blocks_private_addresses_without_fetching_them() {
+    let (url, seen) = mock().await;
+    let output = web(Some(url), Some("k"))
+        .extract(&json!({"urls": [
+            "http://127.0.0.1:8080/admin",
+            "http://169.254.169.254/latest/meta-data",
+            "http://localhost/",
+            "https://93.184.216.34/ok",
+        ]}))
+        .await;
+    let results = parse(&output)["results"].as_array().unwrap().clone();
+    assert_eq!(results.len(), 4);
+    for blocked in &results[..3] {
+        assert_eq!(
+            blocked["error"],
+            "Blocked: URL targets a private or internal network address"
+        );
+        assert_eq!(blocked["content"], "");
+    }
+    assert_eq!(results[3]["error"], Value::Null);
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        1,
+        "only the public URL reached the backend"
+    );
+}
+
+#[tokio::test]
+async fn extract_blocks_redirects_into_private_space() {
+    let (url, _) = mock().await;
+    let output = web(Some(url), Some("k"))
+        .extract(&json!({"urls": ["https://93.184.216.34/redirect"]}))
+        .await;
+    let entry = &parse(&output)["results"][0];
+    assert_eq!(entry["url"], "http://127.0.0.1/admin");
+    assert_eq!(
+        entry["error"],
+        "Blocked: URL targets a private or internal network address"
+    );
+    assert_eq!(entry["content"], "");
+}
+
+#[tokio::test]
+async fn extract_refuses_the_whole_call_when_a_url_carries_a_secret() {
+    let (url, seen) = mock().await;
+    let key = format!("ghp_{}", "Ab1c".repeat(5));
+    let output = web(Some(url), Some("k"))
+        .extract(&json!({"urls": ["https://93.184.216.34/ok", format!("https://93.184.216.34/?t={key}")]}))
+        .await;
+    assert_eq!(
+        parse(&output),
+        json!({"success": false, "error": "Blocked: URL contains what appears to be an API key or token. Secrets must not be sent in URLs."})
+    );
+    let encoded = format!("https://93.184.216.34/?t=%67hp_{}", "Ab1c".repeat(5));
+    let output = web(Some("http://unused.test/".to_owned()), None)
+        .extract(&json!({"urls": [encoded]}))
+        .await;
+    assert_eq!(parse(&output)["success"], false);
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn extract_truncates_long_pages_with_a_footer() {
+    let (url, _) = mock().await;
+    let output = web(Some(url), Some("k"))
+        .extract(&json!({"urls": ["https://93.184.216.34/long"], "char_limit": 3000}))
+        .await;
+    let content = parse(&output)["results"][0]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(content.starts_with("line 0000 of the page\n"));
+    assert!(content.contains("[... middle omitted — see footer ...]"));
+    assert!(content.contains("[TRUNCATED]"));
+    assert!(content.contains("total clean characters."));
+    assert!(content.ends_with(&"─".repeat(29)));
+    assert!(content.contains("line 1999 of the page"));
+    assert!(content.chars().count() < 3_600);
+}
+
+#[tokio::test]
+async fn extract_clamps_the_char_limit_and_keeps_whole_pages_whole() {
+    let (url, _) = mock().await;
+    let tool = web(Some(url), Some("k"));
+    // 2,000 lines of 22 chars is ~46k chars, so the default 15k budget truncates...
+    let defaulted = parse(
+        &tool
+            .extract(&json!({"urls": ["https://93.184.216.34/long"]}))
+            .await,
+    );
+    let default_len = defaulted["results"][0]["content"]
+        .as_str()
+        .unwrap()
+        .chars()
+        .count();
+    assert!((15_000..16_000).contains(&default_len), "{default_len}");
+    // ...a budget below the 2k floor is raised to it, and a huge one returns the page whole.
+    let floored = parse(
+        &tool
+            .extract(&json!({"urls": ["https://93.184.216.34/long"], "char_limit": 10}))
+            .await,
+    );
+    let floored_len = floored["results"][0]["content"]
+        .as_str()
+        .unwrap()
+        .chars()
+        .count();
+    assert!((2_000..2_700).contains(&floored_len), "{floored_len}");
+    let whole = parse(
+        &tool
+            .extract(&json!({"urls": ["https://93.184.216.34/long"], "char_limit": 400_000}))
+            .await,
+    );
+    assert!(
+        !whole["results"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("[TRUNCATED]")
+    );
+}
+
+#[tokio::test]
+async fn extract_reports_origin_errors_binary_pages_and_images() {
+    let (url, _) = mock().await;
+    let tool = web(Some(url), Some("k"));
+    let output = tool
+        .extract(&json!({"urls": [
+            "https://93.184.216.34/missing",
+            "https://93.184.216.34/binary",
+            "https://93.184.216.34/image",
+            "https://93.184.216.34/other",
+        ]}))
+        .await;
+    let results = parse(&output)["results"].as_array().unwrap().clone();
+    assert_eq!(results[0]["error"], "HTTP 404 from origin: Not Found");
+    assert_eq!(results[0]["content"], "not here");
+    assert!(
+        results[1]["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("URL returned binary content (ZIP archive), not a page.")
+    );
+    assert_eq!(results[1]["content"], "");
+    assert_eq!(
+        results[2]["content"],
+        "see [IMAGE: logo] and ![real](https://e.test/a.png)"
+    );
+    assert_eq!(
+        results[3]["error"],
+        "HTTP 500: {\"error\":\"scrape failed upstream\"}"
+    );
+}
+
+#[tokio::test]
+async fn extract_masks_credentials_in_page_text() {
+    let (url, _) = mock().await;
+    let output = web(Some(url), Some("k"))
+        .extract(&json!({"urls": ["https://93.184.216.34/secret"]}))
+        .await;
+    let content = parse(&output)["results"][0]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(!content.contains("Ab1cAb1c"));
+    assert!(content.contains("«redacted:ghp_…»"));
+}
+
+#[tokio::test]
+async fn extract_handles_invalid_items_and_missing_credentials() {
+    let tool = web(None, None);
+    let output = tool
+        .extract(&json!({"urls": [42, {"href": "https://93.184.216.34/ok"}, ""]}))
+        .await;
+    let results = parse(&output)["results"].as_array().unwrap().clone();
+    assert_eq!(
+        results[0]["error"],
+        "Invalid URL item at index 0: expected a URL string or an object with a string 'url' or 'href' field"
+    );
+    assert!(
+        results[1]["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("Web tools are not configured.")
+    );
+    assert_eq!(results[1]["url"], "https://93.184.216.34/ok");
+    assert!(
+        results[2]["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("Invalid URL item at index 2")
+    );
+
+    assert_eq!(
+        parse(&tool.extract(&json!({"urls": []})).await)["error"],
+        "Content was inaccessible or not found"
+    );
+    assert_eq!(
+        parse(
+            &tool
+                .extract(&json!({"urls": "https://93.184.216.34/ok"}))
+                .await
+        )["error"],
+        "Content was inaccessible or not found"
+    );
+}
+
+#[tokio::test]
+async fn extract_reads_at_most_five_urls() {
+    let (url, seen) = mock().await;
+    let urls: Vec<String> = (0..8)
+        .map(|n| format!("https://93.184.216.34/ok?n={n}"))
+        .collect();
+    let output = web(Some(url), Some("k"))
+        .extract(&json!({"urls": urls}))
+        .await;
+    assert_eq!(parse(&output)["results"].as_array().unwrap().len(), 5);
+    assert_eq!(seen.lock().unwrap().len(), 5);
+}
+
+#[test]
+fn truncation_snaps_to_lines_and_counts_characters() {
+    let page: String = (0..600).map(|n| format!("row {n}\n")).collect();
+    let (text, truncated) = text::truncate(&page, 2_000);
+    assert!(truncated);
+    assert!(text.contains("\n\n[... middle omitted — see footer ...]\n\n"));
+    assert!(text.contains("Showing "));
+    let (whole, truncated) = text::truncate("short", 2_000);
+    assert_eq!((whole.as_str(), truncated), ("short", false));
+    assert_eq!(text::char_limit(Some(&json!(10))), 2_000);
+    assert_eq!(text::char_limit(Some(&json!(9_999_999))), 500_000);
+    assert_eq!(text::char_limit(Some(&json!("x"))), 15_000);
+    assert_eq!(text::char_limit(None), 15_000);
+}
+
+#[test]
+fn base64_images_become_placeholders() {
+    assert_eq!(
+        text::strip_base64_images(
+            "a ![](data:image/png;base64,QUJD) b (data:image/gif;base64,QUJD) c data:image/jpeg;base64,QUJD"
+        ),
+        "a [IMAGE] b [IMAGE] c [IMAGE]"
+    );
+}
+
+#[test]
+fn long_errors_are_bounded() {
+    let long = "x".repeat(3_000);
+    let bounded = bounded(&long);
+    assert_eq!(
+        bounded.chars().count(),
+        2_048 + "… [truncated]".chars().count()
+    );
+}
+
+#[tokio::test]
+async fn the_web_toolset_offers_both_tools_as_replay_safe_reads() {
+    use hermes_contracts::ToolCall;
+    use hermes_runtime::{ToolDispatcher, ToolEffect, ToolPreparation};
+
+    let profile = tempfile::tempdir().unwrap();
+    let tools =
+        crate::tools::Tools::new(false, &[crate::tools::Toolset::Web], None, profile.path());
+    let names: Vec<String> = tools
+        .definitions()
+        .unwrap()
+        .iter()
+        .map(|definition| definition["function"]["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(names, ["web_search", "web_extract"]);
+    let call = ToolCall {
+        id: "c1".into(),
+        name: "web_search".into(),
+        arguments: json!({"query": "x"}),
+    };
+    assert!(matches!(
+        tools.prepare(&call).unwrap(),
+        ToolPreparation::Ready(ToolEffect::ReplaySafe)
+    ));
+}
+
+#[test]
+fn settings_come_from_the_environment_names_upstream_uses() {
+    let none = Settings::default();
+    assert!(!none.configured());
+    assert_eq!(none.base().unwrap_err(), NOT_CONFIGURED);
+    let cloud = Settings {
+        api_key: Some("k".to_owned()),
+        ..Settings::default()
+    };
+    assert_eq!(cloud.base().unwrap(), "https://api.firecrawl.dev");
+    let hosted = Settings {
+        api_url: Some("http://fc.internal:3002/".to_owned()),
+        ..Settings::default()
+    };
+    assert_eq!(hosted.base().unwrap(), "http://fc.internal:3002");
+}
