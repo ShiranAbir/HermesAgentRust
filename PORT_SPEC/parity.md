@@ -504,6 +504,9 @@ gateway-only notice match `process_command`. Ported, with upstream strings from
   outcomes. Fewer than 4 messages or no turn yet prints the upstream notices.
 - `/model` (no arguments) prints the configured model name; `/approvals` prints
   `Approval mode: <mode> (persistent profile setting).` and the usage line.
+- `/title [name]` prints the active session ID and title, or sanitizes and saves
+  a unique title in `session_metadata`; before the first message it queues the
+  title in memory and applies it after the session row is created.
 - `/quit` and `/exit`: `--delete` / `-d` removes the session's rows (messages,
   compactions, guard, started tool, metadata, per-route usage); any other
   argument prints the upstream notice and keeps the session open.
@@ -514,8 +517,8 @@ cargo test --locked -p hermes-cli --test slash_commands
 
 Gaps: every other registry command prints a notice and is not sent to the
 model, notably `/retry` and `/undo` (they need upstream's soft-delete rewind
-of stored rows, which the Rust store does not have), `/title` (no stored
-titles; the `/new` title argument is ignored), `/model <name>` switching and the
+of stored rows, which the Rust store does not have), `/new <name>` (its title
+argument is still ignored), `/model <name>` switching and the
 picker, `/approvals <mode>` persistence, `/yolo`, `/memory` (no pending-write
 review gate), `/status`, `/context`, `/save`, `/rewind`, `/branch`, `/resume`,
 `/version` and the rest. `/compress here [N]`, a focus topic and `--preview`
