@@ -88,6 +88,54 @@ fn platform_toolsets_can_turn_skills_off() {
 }
 
 #[test]
+fn staged_skill_write_is_reviewed_and_approved_in_chat() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let (dir, _) = run(
+        Some("skills:\n  write_approval: true\n"),
+        tool_replies(),
+        &[],
+    );
+    let state = dir.path().join("state");
+    let skill_file = state.join("skills/demo/SKILL.md");
+    assert!(!skill_file.exists());
+    let pending: Vec<_> = std::fs::read_dir(state.join("pending/skills"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    let id = pending[0].file_stem().unwrap().to_str().unwrap().to_owned();
+
+    let replies = dir.path().join("empty.json");
+    std::fs::write(&replies, "[]").unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .env("HOME", dir.path().join("home"))
+        .arg("--state-dir")
+        .arg(&state)
+        .args(["chat", "--fixture"])
+        .arg(&replies)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("/skills pending\n/skills approve {id}\n").as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let out = String::from_utf8_lossy(&output.stdout);
+    assert!(out.contains(&id), "{out}");
+    assert!(out.contains("Approved 1 skills write(s)."), "{out}");
+    assert!(skill_file.exists());
+    assert!(!pending[0].exists());
+}
+
+#[test]
 fn explicit_toolset_flag_replaces_the_default() {
     let (dir, _) = run(None, tool_replies(), &["--toolset", "todo"]);
     assert!(!dir.path().join("state/skills/demo/SKILL.md").exists());
