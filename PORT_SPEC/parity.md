@@ -457,8 +457,8 @@ _read_permanent_allowlist`) into the Rust per-profile grant store as
 silently ignores a malformed list; Rust rejects it and names the entry: a
 non-list, a non-string item, or a blank item. A list that old `config set`
 serialized as a string is recovered. Imported grants are stored and revocable
-with `approvals list` and `approvals revoke command_allowlist ENTRY`, but no
-Rust tool consults them yet because there is no command-executing tool.
+with `approvals list` and `approvals revoke command_allowlist ENTRY`. The
+`terminal` tool consults them at approval time (see below).
 
 ```sh
 cargo test --locked -p hermes-cli --test write_approval
@@ -469,6 +469,69 @@ cargo build --locked -p hermes-cli
 
 The fifteen differential cases compare approve versus refuse against the actual
 gate for each case.
+
+### Terminal tool (foreground, local backend)
+
+`--toolset terminal --workspace DIR` (and `platform_toolsets.api_server`
+listing `terminal` explicitly) expose upstream's `terminal` tool
+(`tools/terminal_tool.py::TERMINAL_SCHEMA`, toolset `terminal`, `toolsets.py`).
+Commands run through `bash -c` (or `sh`) with the workspace as cwd; `workdir`
+must be an absolute directory inside the workspace. Evidence: upstream
+`_plan_execution` argument rules (non-string command, non-positive timeout,
+default 180 s, foreground cap 600 s), `terminal_tool_result.py::
+finalize_foreground_result` (envelope `output`, `exit_code`, `error`,
+`approval`, `exit_code_meaning`), `tools/results.py::truncate_head_tail`
+(50,000 characters, 40 percent head, exact notice text), and
+`terminal_backends/environment.py` (`[Command timed out after Ns]`, exit 124).
+Output is ANSI-stripped and redacted line by line with the existing
+read-file credential masking.
+
+Approval follows `approval/gate.py::check_all_command_guards`: the hardline
+floor blocks unconditionally (even with `HERMES_YOLO_MODE` or `approvals.mode:
+off`); yolo/`off` approve; a `command_allowlist` entry (exact text or glob, not
+for compound commands, `approval/floors.py::_matching_permanent_allowlist_entry`)
+or a permanent grant naming the pattern key approves with upstream's
+`approval` note; otherwise a streamed gateway turn prompts through the existing
+approval gate and unattended contexts resolve from `single_query_mode`,
+`unattended_mode`, or `cron_mode` with upstream's BLOCKED wording. Clean
+commands run without a prompt, as upstream. A call is an external effect, so
+it uses the start-tool checkpoint: an interrupted command is recorded with an
+unknown-effect result and never replayed.
+
+Process handling: each command is its own process group; the group is killed
+(SIGKILL via the `rustix` safe API) on timeout, on cancellation, and when a
+pipe holder outlives the shell.
+
+```sh
+cargo test --locked -p hermes-cli --test terminal
+cargo test --locked -p hermes-cli --bin hermes terminal
+```
+
+Gaps against the pinned upstream:
+
+- Background processes (`background`, `notify`, `heartbeat`, `persist_on_release`,
+  `process_manage`), PTY, over-cap timeout promotion, `&` auto-backgrounding, and
+  non-local backends (docker, ssh, modal, ...) are refused or absent.
+- No persistent cwd or environment between calls, no sudo password plumbing, no
+  environment scrubbing of the child, no spill file for output beyond the capture
+  window (the window keeps head and tail; omitted counts are approximate for
+  multibyte text), no command-aware env-dump redaction, no failure hints or
+  verification evidence, no plugin output-transform hook.
+- Dangerous-command detection is a reviewed subset of `approval/detection/
+  patterns.py` adapted to the regex crate (no lookaround): the hardline floor and
+  the POSIX `DANGEROUS_PATTERNS`, shell `-c`/`eval` payload recursion, and
+  interpreter `-c`/`-e` flags. Not ported: the Windows tier, Hermes-store and
+  sqlite rules, osascript classification, NFKC and `$'..'` normalization, the
+  parser budget and scan-incomplete finding, deny rules (`approvals.deny`),
+  runtime self-delete and sudo-stdin floors, smart (guardian) approval, and
+  quote-aware command positions (matching over-approximates, so quoted prose can
+  be flagged). Session grants are keyed by pattern key; `always` answers are
+  stored as `terminal` grants.
+- The default `hermes-api-server` bundle does not imply `terminal` yet; list it
+  explicitly. `chat` has no interactive prompt, so `chat -q` resolves flagged
+  commands from `approvals.single_query_mode`.
+- The conditional file-tool hints upstream appends to the description are not
+  rewritten.
 
 ## Workspace file creation
 

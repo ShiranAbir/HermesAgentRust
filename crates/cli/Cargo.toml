@@ -42,6 +42,7 @@ uuid.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+rustix = { version = "1", default-features = false, features = ["process", "std"] }
 
 [dev-dependencies]
 rusqlite.workspace = true

@@ -15,6 +15,7 @@ mod read_file;
 mod redact;
 mod search_files;
 mod skills_list;
+mod terminal;
 mod todo;
 mod tools;
 mod workspace;
@@ -384,8 +385,9 @@ async fn main() -> Result<()> {
         } => {
             let root = profiles.select(cli.profile.as_deref())?;
             anyhow::ensure!(
-                toolsets.contains(&Toolset::File) == workspace.is_some(),
-                "--toolset file and --workspace must be specified together"
+                (toolsets.contains(&Toolset::File) || toolsets.contains(&Toolset::Terminal))
+                    == workspace.is_some(),
+                "--workspace must be specified together with --toolset file or terminal"
             );
             let workspace = workspace
                 .map(|path| Workspace::open(&path, profiles.state_root()))

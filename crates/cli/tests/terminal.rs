@@ -1,0 +1,280 @@
+#![forbid(unsafe_code)]
+#![cfg(unix)]
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+struct Fixture {
+    _dir: TempDir,
+    root: PathBuf,
+    home: PathBuf,
+}
+
+impl Fixture {
+    fn new(config: &str) -> Self {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().to_owned();
+        let home = root.join("home");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(root.join("state")).unwrap();
+        std::fs::write(root.join("state/config.yaml"), config).unwrap();
+        Self {
+            _dir: dir,
+            root,
+            home,
+        }
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_hermes"));
+        command
+            .env("HOME", &self.home)
+            .env_remove("HERMES_YOLO_MODE")
+            .arg("--state-dir")
+            .arg(self.root.join("state"));
+        command
+    }
+
+    fn replies(&self, name: &str, arguments: Value) -> PathBuf {
+        let path = self.root.join(name);
+        std::fs::write(
+            &path,
+            json!([
+                {"reply":{"type":"tool_calls","calls":[
+                    {"id":"t","name":"terminal","arguments":arguments}
+                ]}},
+                {"reply":{"type":"text","chunks":["done"]}}
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        path
+    }
+
+    fn chat_args(&self, command: &mut Command, fixture: &Path) {
+        command
+            .args(["chat", "-q", "go", "--fixture"])
+            .arg(fixture)
+            .args(["--toolset", "terminal", "--workspace"])
+            .arg(&self.home)
+            .arg("--json");
+    }
+
+    fn transcript(&self, session: &str) -> Vec<Value> {
+        let output = self
+            .command()
+            .args(["transcript", session])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    /// Run one terminal call and return its parsed tool result.
+    fn run(&self, arguments: Value) -> Value {
+        let fixture = self.replies("replies.json", arguments);
+        let mut command = self.command();
+        self.chat_args(&mut command, &fixture);
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let out = String::from_utf8(output.stdout).unwrap();
+        let committed: Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
+        let messages = self.transcript(committed["session_id"].as_str().unwrap());
+        let result = messages.into_iter().find(|m| m["role"] == "tool").unwrap();
+        serde_json::from_str(result["content"].as_str().unwrap()).unwrap()
+    }
+}
+
+#[test]
+fn allowed_command_runs_in_the_workspace_and_reports_its_exit() {
+    let fixture = Fixture::new("{}\n");
+    let result = fixture.run(json!({"command": "pwd; echo out; echo err >&2; exit 3"}));
+    let output = result["output"].as_str().unwrap();
+    let home = fixture.home.canonicalize().unwrap();
+    assert!(output.starts_with(home.to_str().unwrap()), "{output}");
+    assert!(output.contains("out") && output.contains("err"), "{output}");
+    assert_eq!(result["exit_code"], 3);
+    assert!(result["error"].is_null());
+    assert!(result.get("approval").is_none());
+}
+
+#[test]
+fn output_is_truncated_and_credentials_are_redacted() {
+    let fixture = Fixture::new("{}\n");
+    let result = fixture.run(json!({
+        "command": "printf 'Authorization: Bearer abcdef0123456789abcdef\\n'; head -c 120000 /dev/zero | tr '\\0' x"
+    }));
+    let output = result["output"].as_str().unwrap();
+    assert!(!output.contains("abcdef0123456789abcdef"), "{output}");
+    assert!(output.contains("OUTPUT TRUNCATED"), "{output}");
+}
+
+#[test]
+fn dangerous_command_is_refused_without_a_prompt_and_approved_by_setting() {
+    let refused = Fixture::new("{}\n");
+    std::fs::create_dir(refused.home.join("build")).unwrap();
+    let result = refused.run(json!({"command": "rm -rf build"}));
+    assert_eq!(result["status"], "blocked");
+    let message = result["error"].as_str().unwrap();
+    assert!(message.contains("recursive delete"), "{message}");
+    assert!(message.contains("single_query_mode: approve"), "{message}");
+    assert!(refused.home.join("build").exists());
+
+    let approved = Fixture::new("approvals: {single_query_mode: approve}\n");
+    std::fs::create_dir(approved.home.join("build")).unwrap();
+    let result = approved.run(json!({"command": "rm -rf build"}));
+    assert_eq!(result["exit_code"], 0, "{result}");
+    assert!(!approved.home.join("build").exists());
+}
+
+#[test]
+fn hardline_commands_are_never_run_even_with_approvals_off() {
+    let fixture = Fixture::new("approvals: {mode: off}\n");
+    let result = fixture.run(json!({"command": "rm -rf /"}));
+    assert_eq!(result["status"], "blocked");
+    assert!(
+        result["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("BLOCKED (hardline)"),
+        "{result}"
+    );
+}
+
+#[test]
+fn imported_allowlist_entries_approve_flagged_commands_at_approval_time() {
+    let fixture = Fixture::new("{}\n");
+    let source = fixture.root.join("upstream.yaml");
+    std::fs::write(
+        &source,
+        "command_allowlist:\n  - \"rm -rf build\"\n  - \"git push --force*\"\n  - recursive delete\n",
+    )
+    .unwrap();
+    assert!(
+        fixture
+            .command()
+            .args(["approvals", "import-allowlist", "--source"])
+            .arg(&source)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    std::fs::create_dir(fixture.home.join("build")).unwrap();
+    let result = fixture.run(json!({"command": "rm -rf build"}));
+    assert_eq!(result["exit_code"], 0, "{result}");
+    assert!(
+        result["approval"]
+            .as_str()
+            .unwrap()
+            .contains("command_allowlist entry `rm -rf build`"),
+        "{result}"
+    );
+    assert!(!fixture.home.join("build").exists());
+
+    // A pattern key entry covers the finding, but a compound command is not an allowlist match.
+    std::fs::create_dir(fixture.home.join("other")).unwrap();
+    let result = fixture.run(json!({"command": "rm -rf other"}));
+    assert_eq!(result["exit_code"], 0, "{result}");
+    assert!(
+        result["approval"]
+            .as_str()
+            .unwrap()
+            .contains("'always' approval"),
+        "{result}"
+    );
+    let result = fixture.run(json!({"command": "chmod 777 x; rm -rf /"}));
+    assert_eq!(result["status"], "blocked");
+}
+
+#[test]
+fn timeout_kills_the_command_and_its_children() {
+    let fixture = Fixture::new("approvals: {single_query_mode: approve}\n");
+    let marker = fixture.home.join("marker");
+    let started = Instant::now();
+    let result = fixture.run(json!({
+        "command": format!("sh -c 'sleep 4; touch {}'; echo after", marker.display()),
+        "timeout": 1
+    }));
+    assert_eq!(result["exit_code"], 124, "{result}");
+    assert!(
+        result["output"]
+            .as_str()
+            .unwrap()
+            .contains("[Command timed out after 1s]"),
+        "{result}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(8));
+    std::thread::sleep(Duration::from_secs(5));
+    assert!(!marker.exists(), "the child outlived the timeout");
+}
+
+#[test]
+fn interrupted_command_is_not_replayed_on_retry() {
+    let fixture = Fixture::new("approvals: {single_query_mode: approve}\n");
+    let log = fixture.home.join("log");
+    let fixture_file = fixture.replies(
+        "interrupt.json",
+        json!({"command": format!("echo ran >> {}; sleep 20", log.display()), "timeout": 30}),
+    );
+    let mut command = fixture.command();
+    fixture.chat_args(&mut command, &fixture_file);
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !log.exists() {
+        assert!(Instant::now() < deadline, "the command never started");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    child.kill().unwrap();
+    let _ = child.wait();
+
+    let recover = fixture.root.join("recover.json");
+    std::fs::write(
+        &recover,
+        json!([{"reply":{"type":"text","chunks":["recovered"]}}]).to_string(),
+    )
+    .unwrap();
+    // Find the interrupted session through the profile database.
+    let database = rusqlite::Connection::open(fixture.root.join("state/sessions.sqlite3")).unwrap();
+    let session: String = database
+        .query_row("SELECT session_id FROM started_tools", [], |row| row.get(0))
+        .unwrap();
+    drop(database);
+    let output = fixture
+        .command()
+        .args(["chat", "--retry", "--resume", &session, "--fixture"])
+        .arg(&recover)
+        .args(["--toolset", "terminal", "--workspace"])
+        .arg(&fixture.home)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "ran\n");
+    let messages = fixture.transcript(&session);
+    let tool = messages.iter().find(|m| m["role"] == "tool").unwrap();
+    assert!(
+        tool["content"]
+            .as_str()
+            .unwrap()
+            .contains("Orphan recovery"),
+        "{tool}"
+    );
+    assert_eq!(tool["effect_disposition"], "unknown");
+}

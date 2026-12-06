@@ -123,6 +123,11 @@ impl Workspace {
         })
     }
 
+    /// The canonical workspace directory.
+    pub fn root_path(&self) -> &Path {
+        &self.path
+    }
+
     pub fn relative_path(raw: &str) -> io::Result<PathBuf> {
         if raw.is_empty() {
             return Err(scope_error("expected a path inside the workspace"));
