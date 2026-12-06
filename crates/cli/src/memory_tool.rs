@@ -184,6 +184,8 @@ pub struct MemoryStore {
     snapshot: [String; 2],
     failures: u32,
     dry_run: bool,
+    /// Writes come from the unattended post-turn review fork (origin `background_review`).
+    background: bool,
 }
 
 fn dedupe(entries: Vec<String>) -> Vec<String> {
@@ -356,6 +358,21 @@ fn patch_entry(entry: &str, old: &str, new: &str) -> Result<String, (String, &'s
     Ok(patched)
 }
 
+/// Whether a call carries a replace, patch or remove, single or inside a batch
+/// (upstream `destructive_ops`).
+fn destructive(args: &Value) -> bool {
+    let is_destructive = |op: &Value| {
+        matches!(
+            op.get("action").and_then(Value::as_str),
+            Some("replace" | "patch" | "remove")
+        )
+    };
+    match args.get("operations").and_then(Value::as_array) {
+        Some(ops) => ops.iter().any(is_destructive),
+        None => is_destructive(args),
+    }
+}
+
 fn parsed_name(payload: &Value) -> &'static str {
     if payload.get("target").and_then(Value::as_str) == Some("user") {
         Target::User.filename()
@@ -383,9 +400,28 @@ impl MemoryStore {
             snapshot: [String::new(), String::new()],
             failures: 0,
             dry_run: false,
+            background: false,
         };
         store.reload();
         store
+    }
+
+    /// Mark this store as the one the unattended background review writes through: writes stage
+    /// with origin `background_review` when `memory.write_approval` is on, and a patch or remove
+    /// is always staged for approval (`_background_delete_gate`).
+    #[must_use]
+    pub fn for_background_review(mut self) -> Self {
+        self.background = true;
+        self
+    }
+
+    /// Re-read the entries from disk without touching the frozen prompt snapshot, so a write
+    /// made through another handle (the review fork) is never overwritten by stale state.
+    fn refresh_entries(&mut self) {
+        for target in [Target::Memory, Target::User] {
+            self.entries[target.index()] =
+                dedupe(parse_entries(&read_raw_checked(&self.path_for(target)).0));
+        }
     }
 
     /// Read both stores from disk again and capture a new prompt snapshot. Used when a
@@ -996,8 +1032,12 @@ impl MemoryStore {
             .filter(|source| !source.trim().is_empty())
             .and_then(|source| MemoryConfig::parse(&source).ok())
             .map_or(self.config.write_approval, |config| config.write_approval);
+        self.refresh_entries();
+        if self.background && destructive(args) {
+            return self.stage_checked(args, true);
+        }
         if live {
-            return self.stage_checked(args);
+            return self.stage_checked(args, false);
         }
         self.run(args)
     }
@@ -1045,7 +1085,7 @@ impl MemoryStore {
             "subsystem": "memory",
             "action": args.get("action").cloned().unwrap_or(Value::from("batch")),
             "summary": summary,
-            "origin": "foreground",
+            "origin": if self.background { "background_review" } else { "foreground" },
             "created_at": nanos.as_secs_f64(),
             "payload": args,
         });
@@ -1064,7 +1104,7 @@ impl MemoryStore {
 
     /// Validate the write exactly as a real call would (dry run, nothing persisted), then
     /// stage it with each patch/remove pinned to the full entry it matched.
-    fn stage_checked(&mut self, args: &Value) -> String {
+    fn stage_checked(&mut self, args: &Value, unattended_delete: bool) -> String {
         self.dry_run = true;
         let reply = self.run(args);
         self.dry_run = false;
@@ -1108,7 +1148,11 @@ impl MemoryStore {
                 format!("{action} {}: {}", parsed_name(&payload), cut_80(detail))
             }
         };
-        self.staged_doc(&payload, &summary)
+        if unattended_delete {
+            let summary = format!("background review consolidation ({summary})");
+            return self.staged_doc(&payload, &summary, true);
+        }
+        self.staged_doc(&payload, &summary, false)
     }
 
     /// An error when a pinned entry no longer exists, so a stale approval cannot hit
@@ -1203,19 +1247,20 @@ impl MemoryStore {
         to_json(&doc)
     }
 
-    fn staged_doc(&self, args: &Value, summary: &str) -> String {
+    fn staged_doc(&self, args: &Value, summary: &str, proposal: bool) -> String {
         let id = self.stage(args, summary);
-        to_json(&vec![
-            pair("success", J::B(true)),
-            pair("staged", J::B(true)),
-            pair("pending_id", s(id)),
-            pair(
-                "message",
-                s(
-                    "Staged for approval (memory.write_approval is on). Not yet saved \u{2014} review with /memory pending.",
-                ),
-            ),
-        ])
+        let message = if proposal {
+            "Background review may not delete memory entries unattended. The proposed change was staged for your approval \u{2014} review it with /memory pending (approve to apply, reject to drop)."
+        } else {
+            "Staged for approval (memory.write_approval is on). Not yet saved \u{2014} review with /memory pending."
+        };
+        let mut doc = vec![pair("success", J::B(true)), pair("staged", J::B(true))];
+        if proposal {
+            doc.push(pair("proposal_staged", J::B(true)));
+        }
+        doc.push(pair("pending_id", s(id)));
+        doc.push(pair("message", s(message)));
+        to_json(&doc)
     }
 
     fn check_target(&self, target: Option<&Value>, operations: &Value) -> Result<Target, Doc> {

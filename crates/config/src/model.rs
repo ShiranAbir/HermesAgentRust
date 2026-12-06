@@ -122,7 +122,12 @@ fn parse_summary_model(root: &Yaml<'_>) -> Option<String> {
 
 /// The own-endpoint route of `auxiliary.compression`, when it has one.
 fn parse_auxiliary_route(root: &Yaml<'_>) -> Option<AuxiliaryRoute> {
-    let route = field(field(root, "auxiliary")?, "compression")?;
+    parse_task_route(root, "compression")
+}
+
+/// The own-endpoint route of `auxiliary.<task>`, when it has one.
+pub(crate) fn parse_task_route(root: &Yaml<'_>, task: &str) -> Option<AuxiliaryRoute> {
+    let route = field(field(root, "auxiliary")?, task)?;
     let setting = |key: &str| {
         field(route, key)
             .and_then(text)

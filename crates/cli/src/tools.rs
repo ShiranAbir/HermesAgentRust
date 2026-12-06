@@ -509,6 +509,11 @@ impl Tools {
         self.tools.iter().map(|tool| tool.definition()).collect()
     }
 
+    /// Whether this tool set offers the tool `name`.
+    pub fn has_tool(&self, name: &str) -> bool {
+        self.selected(name).is_some()
+    }
+
     fn selected(&self, name: &str) -> Option<&Tool> {
         self.tools
             .iter()

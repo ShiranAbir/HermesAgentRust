@@ -571,8 +571,9 @@ gateway-only notice match `process_command`. Ported, with upstream strings from
   record. The gate is re-read from `config.yaml` on every call (so `/memory approval on`
   applies mid-session); writes are dry-run validated (limits, threat scan, matching)
   before staging, and patch/remove records pin `matched_entry`, which `approve` checks
-  is still present. Gaps: no background-review `[auto]` origin; batch pins are computed
-  against the pre-batch entries only.
+  is still present. Background-review writes carry origin `background_review` (`[auto]`); the memory store re-reads
+  its entries from disk before each write so a review write is never overwritten. Gaps: batch pins
+  are computed against the pre-batch entries only.
 - `/version` and `/v` display the Rust package version and build target.
   Python release channel, install type, and Git metadata remain open.
 - `/title [name]` prints the active session ID and title, or sanitizes and saves
@@ -1829,8 +1830,8 @@ and unchanged.
 
 Deviations: `remove_file SKILL.md` is refused (upstream would delete the manifest), a
 `<other>/SKILL.md` file path is refused instead of creating a nested skill, a `.`-component file
-path is normalized as Python does. Open: the curator and background-review guards (locks, pinned
-sidecar writes, read-before-write, archive-on-delete, `absorbed_into` consolidation rules), the
+path is normalized as Python does. Open: the curator guards (locks, pinned
+sidecar writes, ownership ledger, archive-on-delete, `absorbed_into` consolidation rules), the
 usage and audit ledgers and prompt-cache clearing, `skills.create_dir` and external roots, the
 advisory skill linter (`lint_warnings`), upstream's `skills_guard` scanner (pattern set and
 report text), cross-profile not-found hints, a cross-process lock (the lock is in-process), YAML
@@ -2472,3 +2473,30 @@ Compared with Python Hermes at `403e21026342e4fb5856fee10926213e10b9e678`.
 - A model switch recalculates model-dependent reasoning behavior. The Responses loopback fixture covers a custom provider's default model followed by an interactive model switch to a model with reasoning disabled.
 - Python import loads the active transcript and leaves soft-deleted turns in the source snapshot. The differential fixture compares that transcript with Python `SessionDB.get_messages`.
 - The V4A differential compares normalized ambiguity messages, including match counts and line excerpts.
+
+## Background review
+
+Source: `agent/background_review.py`, `agent/review_signals.py`, `agent/agent_init.py`, `agent/turn_context.py`
+(`_tick_memory_nudge`), `tools/memory_tool.py` (`_background_delete_gate`), `tools/skill_manager_guards.py`,
+`tools/skill_manager_scan.py`, `approval/write_approval.py`. Tests: `tests/background_review.rs`
+(loopback), `hermes_config::review` and `background_review` unit tests.
+
+- Cadence: user turns since the last memory review (`memory.nudge_interval`) and tool-calling iterations
+  since the last skill review (`skills.creation_nudge_interval`), default 10, `0` off; a `memory` or
+  `skill_manage` call in the turn resets its counter; a resumed session starts at prior user turns
+  modulo the interval. The review is on unless `auxiliary.background_review.enabled` is false
+  (upstream default on), and runs only after an interactive chat turn, detached; the session waits up to
+  60 s for one in flight when it closes. A due review while one runs is dropped (upstream queues it).
+- Model: the main route (non-streaming, own tool set), or `auxiliary.background_review` when it names a
+  provider and a model, through `auxiliary::resolve` (then the 24 most recent messages replay behind a
+  digest of older turns); an unresolvable route warns and falls back to the main model.
+- Prompts: upstream's memory, skill and combined prompts verbatim (memory-only trigger, skill-only, both).
+- Tool surface: `memory` (only on a memory-triggered review), `skill_manage`, `skills_list`, `skill_view`;
+  anything else is blocked with upstream's denial wording. 16 model calls, 300 s.
+- Writes: staged with origin `background_review` under `memory.write_approval` / `skills.write_approval`;
+  memory `patch`/`remove`/`replace` is staged even with the gate off (the proposal message is printed);
+  `skill_manage delete` is refused (no agent-ownership ledger to verify), and `edit`/`patch`/`write_file` over
+  an existing file/`remove_file` need a `skill_view` of that file in the same review. Skill writes are always
+  scanned (only introduced findings block) and the scan runs again when the staged record is approved.
+- Gaps: see the TODO item (gateway/cron, `max_input_tokens`, `extra_tools`, reasoning effort, usage
+  attribution, curator pin/lock/ownership guards, `/refine`, notification modes).

@@ -1,0 +1,1063 @@
+//! Post-turn background review (`agent/background_review.py`): after enough user turns
+//! (`memory.nudge_interval`) or tool-calling iterations (`skills.creation_nudge_interval`) a
+//! reviewer replays the conversation with a review prompt and may write memory and skills.
+//!
+//! The reviewer runs detached on the main route, or on `auxiliary.background_review` when that
+//! names a provider and model (then it replays a compact digest, as upstream does for a cold
+//! cache). Its tool surface is only `memory`, `skill_manage`, `skills_list` and `skill_view`;
+//! every write carries origin `background_review`: staged with `memory.write_approval` /
+//! `skills.write_approval`, memory patch and remove always staged (the unattended delete gate),
+//! skill deletes refused, a skill file changed only after it was loaded this review, and every
+//! skill write scanned (again when its approval replays it).
+//!
+//! The review is `auxiliary.background_review.enabled` (upstream default on). Only interactive
+//! chat spawns it: upstream skips one-shot runs because their exit takes the review thread
+//! with it, and the gateway and cron do not spawn it in this port.
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use hermes_config::memory::MemoryConfig;
+use hermes_config::model::{CacheTtl, CacheTtlCeilings, ReasoningConfig};
+use hermes_config::providers::CustomProviders;
+use hermes_config::review::ReviewConfig;
+use hermes_contracts::{Message, SessionId, ToolCall};
+use hermes_runtime::{
+    AdapterError, ApprovalDecision, Session, ToolDispatcher, ToolEffect, ToolPreparation,
+    TurnInput, TurnLimits, run_turn,
+};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::ApiMode;
+use crate::memory_tool::MemoryStore;
+use crate::model::ChatModel;
+use crate::skill_manage::{self, ReadMarks, SkillManage};
+use crate::skills_tool::{self, SkillsTool};
+use crate::{auxiliary, memory_tool, profiles, providers};
+
+/// `_REVIEW_MAX_ITERATIONS`.
+const MAX_MODEL_CALLS: usize = 16;
+const REVIEW_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long a finishing session waits for a review still in flight.
+const FINISH_WAIT: Duration = Duration::from_secs(60);
+const DIGEST_TAIL: usize = 24;
+
+const MEMORY_ROUTING_BLOCK: &str = concat!(
+    "TWO distinct stores \u{2014} pick the right one for each fact:\n",
+    "  \u{2022} USER.md (memory tool, target='user'): who the user is \u{2014} persona, preferences, ",
+    "communication and work style, personal details they revealed, and expectations about how you ",
+    "should behave.\n",
+    "  \u{2022} MEMORY.md (memory tool, target='memory'): facts about the ENVIRONMENT you operate in \u{2014} ",
+    "tool quirks, project conventions, config gotchas, paths and endpoints that matter.\n\n",
+    "One fact goes to ONE store, never both \u{2014} writing it to both bloats both files until they hit ",
+    "their size limits and crowds out the facts that matter; misrouting it puts it where the next ",
+    "session won't look. If the tool schema lists only one ",
+    "target, that store is the only one enabled \u{2014} use it and skip the other.\n\n",
+    "Save only facts GROUNDED in this conversation \u{2014} a user message or tool result you can point ",
+    "to. Never infer the user's traits, skill level, role, mood or preferences from topic, tone or ",
+    "tools used, and never turn a one-off request into a standing preference (in either store) ",
+    "unless the user marked it general ('always', 'from now on', 'remember') or stated a standing ",
+    "like/dislike ('I hate X', 'stop doing Y'). If unsure, leave it ",
+    "out \u{2014} a wrong fact misleads every future session.\n\n",
+);
+
+const LESSON_LAYER_BLOCK: &str = concat!(
+    "What a skill IS: the instructions for doing a class of task the most efficient and correct ",
+    "way, to THIS user's specifications \u{2014} the procedure, the tools and commands that work, the ",
+    "order, the user's preferences for how the result should look, and the pitfalls that cost time. ",
+    "A future session should be able to follow it and produce what the user wants on the first ",
+    "try. Everything below is about writing that well:\n",
+    "  \u{2022} Procedure first: the steps in the order they are done, with the concrete commands, tool ",
+    "calls, and decision points. Lessons and pitfalls attach to the step they affect.\n",
+    "  \u{2022} A pitfall is a generalizable rule + one clause of WHY (the mechanism), imperative. 'Grep the ",
+    "test tree for the SYMBOL before widening a helper signature \u{2014} hand-rolled mocks reimplement the ",
+    "old shape and fail on a shard you did not run.' Not a narrative of what happened this session.\n",
+    "  \u{2022} No PR/issue numbers, dates, ticket IDs, or quoted user text as content \u{2014} the rule must stand ",
+    "without the incident behind it. Keep a short quote ONLY when the quote itself is the clearest ",
+    "statement of the rule.\n",
+    "  \u{2022} The same lesson learned twice is ONE rule. Before adding, search the skill (and its ",
+    "references/) for the rule already stated; strengthen or clarify it rather than appending a ",
+    "second copy.\n",
+    "  \u{2022} Not a duplicate of what the environment already teaches: repo AGENTS.md files, tool schema ",
+    "descriptions, and other always-loaded context. A skill carries the WORKFLOW and the pitfalls; ",
+    "it does not restate the codebase map or a tool's parameter list.\n",
+    "  \u{2022} Always-on rules (standing user preferences, gates that apply to every instance of the ",
+    "task) live in SKILL.md itself, whole. references/ is for depth that is only needed sometimes: ",
+    "a decision table, a recipe, a domain note \u{2014} each file topical and reusable, never ",
+    "'<date>-<incident>.md'. Prefer extending an existing references/ file over creating one; ",
+    "a skill with dozens of one-off references is the failure shape, not the goal.\n",
+    "  \u{2022} Fix the skill in place when it is wrong: edit the sentence that misled, do not append ",
+    "'UPDATE: actually...' underneath it.\n\n",
+);
+
+const DO_NOT_CAPTURE_BLOCK: &str = concat!(
+    " (these become persistent self-imposed constraints that bite you later when the environment ",
+    "changes):\n",
+    "  \u{2022} Environment-dependent failures: missing binaries, fresh-install errors, post-migration ",
+    "path mismatches, 'command not found', unconfigured credentials, uninstalled packages. The ",
+    "user can fix these \u{2014} they are not durable rules.\n",
+    "  \u{2022} Negative claims about tools or features ('browser tools do not work', 'X tool is broken', ",
+    "'cannot use Y from execute_code'). These harden into refusals the agent cites against itself ",
+    "for months after the actual problem was fixed.\n",
+    "  \u{2022} Session-specific transient errors that resolved before the conversation ended. If ",
+    "retrying worked, the lesson is the retry pattern, not the original failure.\n",
+    "  \u{2022} One-off task narratives. A user asking 'summarize today's market' or 'analyze this PR' is ",
+    "not a class of work that warrants a skill.\n\n",
+    "  \u{2022} Unresolved failures: if the session ended WITHOUT actually finding a working method \u{2014} you ",
+    "tried several things, none worked, and told the user to check manually \u{2014} do NOT write those ",
+    "attempts up as a 'reliable workflow' or 'recommended approach'. That presents an untested ",
+    "sequence of failures as validated guidance a future session will trust and repeat. Either say ",
+    "'Nothing to save', or, only if you are independently confident of a real working alternative ",
+    "(not something you are merely guessing might work), capture ONLY that alternative \u{2014} never the ",
+    "dead ends, and never dressed up as best practice.\n\n",
+    "If a tool failed because of setup state, capture the FIX (install command, config step, env ",
+    "var to set) under an existing setup or troubleshooting skill \u{2014} never 'this tool does not ",
+    "work' as a standalone constraint.\n\n",
+);
+
+/// `_MEMORY_REVIEW_PROMPT`.
+fn memory_prompt() -> String {
+    [
+        "Review the conversation above and consider saving to memory if appropriate.\n\nMemory has ",
+        MEMORY_ROUTING_BLOCK,
+        "If something stands out, save it once, in the right store, using the memory tool with the matching target. If nothing is worth saving, just say 'Nothing to save.' and stop.",
+    ]
+    .concat()
+}
+
+/// `_SKILL_REVIEW_PROMPT`.
+fn skill_prompt() -> String {
+    [
+        concat!(
+            "Review the conversation above and update the skill library. Be ACTIVE \u{2014} most sessions produce ",
+            "at least one skill update, even if small. A pass that does nothing is a missed learning ",
+            "opportunity, not a neutral outcome.\n\n",
+            "Target shape of the library: CLASS-LEVEL skills, each with a SKILL.md of always-on rules and a ",
+            "small `references/` set of topical depth. Not a flat list of narrow one-session skills, and ",
+            "not an umbrella hoarding a references/ file per session. This shapes HOW you update, not ",
+            "WHETHER you update.\n\n",
+        ),
+        LESSON_LAYER_BLOCK,
+        concat!(
+            "Signals to look for (any one of these warrants action):\n",
+            "  \u{2022} User corrected your style, tone, format, legibility, or verbosity. Frustration signals ",
+            "like 'stop doing X', 'this is too verbose', 'don't format like this', 'why are you ",
+            "explaining', 'just give me the answer', 'you always do Y and I hate it', or an explicit ",
+            "'remember this' are FIRST-CLASS skill signals, not just memory signals. Update the relevant ",
+            "skill(s) to embed the preference so the next session starts already knowing.\n",
+            "  \u{2022} User corrected your workflow, approach, or sequence of steps. Encode the correction as a ",
+            "pitfall or explicit step in the skill that governs that class of task.\n",
+            "  \u{2022} Non-trivial technique, fix, workaround, debugging path, or tool-usage pattern emerged ",
+            "that a future session would benefit from. Capture it.\n",
+            "  \u{2022} A skill that got loaded or consulted this session turned out to be wrong, missing a step, ",
+            "or outdated. Patch it NOW.\n\n",
+            "Preference order \u{2014} prefer the earliest action that fits, but do pick one when a signal above ",
+            "fired:\n",
+            "  1. UPDATE A CURRENTLY-LOADED SKILL. Look back through the conversation for skills the user ",
+            "loaded via /skill-name or you read via skill_view. If any of them covers the territory of the ",
+            "new learning, PATCH that one first (re-load it with skill_view during this review \u{2014} see ",
+            "Read-before-write below). It is the skill that was in play, so it's the right one to extend \u{2014} ",
+            "whoever wrote it: hand-written, installed, bundled, and pinned skills are all yours to ",
+            "improve. The one exception is a skill the user LOCKED (`hermes curator lock`): skill_manage ",
+            "refuses it \u{2014} do not retry and do not recreate it under another name; put the suggested ",
+            "change in your summary instead.\n",
+            "  2. UPDATE AN EXISTING UMBRELLA (via skills_list + skill_view). If no loaded skill fits but ",
+            "an existing class-level skill does, patch it. Add a subsection, a pitfall, or broaden a ",
+            "trigger.\n",
+            "  3. ADD A SUPPORT FILE under an existing umbrella. Skills can be packaged with three kinds ",
+            "of support files \u{2014} use the right directory per kind:\n",
+            "     \u{2022} `references/<topic>.md` \u{2014} topical depth needed only sometimes: a decision table, a ",
+            "reproduction recipe, provider quirks, condensed domain notes or API excerpts. Name it by ",
+            "TOPIC and extend an existing file when one covers the topic; do not create a per-session or ",
+            "per-incident file, and do not paste error transcripts \u{2014} distill them to the rule.\n",
+            "     \u{2022} `templates/<name>.<ext>` \u{2014} starter files meant to be copied and modified (boilerplate ",
+            "configs, scaffolding, a known-good example the agent can `reproduce with modifications`).\n",
+            "     \u{2022} `scripts/<name>.<ext>` \u{2014} statically re-runnable actions the skill can invoke directly ",
+            "(verification scripts, fixture generators, deterministic probes, anything the agent should ",
+            "run rather than hand-type each time).\n",
+            "     Add support files via skill_manage action=write_file with file_path starting ",
+            "'references/', 'templates/', or 'scripts/'. The umbrella's SKILL.md should gain a one-line ",
+            "pointer to any new support file so future agents know it exists.\n",
+            "  4. CREATE A NEW CLASS-LEVEL UMBRELLA SKILL when no existing skill covers the class. The ",
+            "name MUST be at the class level. The name MUST NOT be a specific PR number, error string, ",
+            "feature codename, library-alone name, or 'fix-X / debug-Y / audit-Z-today' session artifact. ",
+            "If the proposed name only makes sense for today's task, it's wrong \u{2014} fall back to (1), (2), ",
+            "or (3).\n\n",
+            "Read-before-write (ENFORCED \u{2014} skill_manage refuses otherwise): before you patch or edit an ",
+            "existing skill's SKILL.md, call skill_view(name) for that skill during this review. Before ",
+            "you overwrite or remove an EXISTING supporting file, call skill_view(name, file_path=...) for ",
+            "that exact file. Content quoted earlier in the conversation transcript does NOT count \u{2014} the ",
+            "guard requires a fresh load within this review, and your write must be based on what ",
+            "skill_view just returned. Creating a brand-new skill or adding a NEW supporting file needs no ",
+            "prior read. If a write is refused with a read-before-write error, call skill_view for the ",
+            "named target once and retry the write once; do not loop.\n\n",
+            "User-preference embedding (important): when the user expressed a style/format/workflow ",
+            "preference, the update belongs in the SKILL.md body, not just in memory. Memory captures 'who ",
+            "the user is and what the current situation and state of your operations are'; skills capture ",
+            "'how to do this class of task for this user'. When they complain about how you handled a ",
+            "task, the skill that governs that task needs to carry the lesson.\n\n",
+            "If you notice two existing skills that overlap, note it in your reply \u{2014} the background ",
+            "curator handles consolidation at scale. Never delete a skill here.\n\n",
+            "Do NOT capture",
+        ),
+        DO_NOT_CAPTURE_BLOCK,
+        concat!(
+            "'Nothing to save.' is a real option but should NOT be the default. If the session ran ",
+            "smoothly with no corrections and produced no new technique, just say 'Nothing to save.' and ",
+            "stop. Otherwise, act.",
+        ),
+    ]
+    .concat()
+}
+
+/// `_COMBINED_REVIEW_PROMPT`.
+fn combined_prompt() -> String {
+    [
+        "Review the conversation above and update two things:\n\n**Memory**: ",
+        MEMORY_ROUTING_BLOCK,
+        concat!(
+            "**Skills**: how to do this class of task. Be ACTIVE \u{2014} most sessions produce at least one ",
+            "skill update. A pass that does nothing is a missed learning opportunity, not a neutral ",
+            "outcome.\n\n",
+            "Target shape of the skill library: CLASS-LEVEL skills with a SKILL.md of always-on rules and a ",
+            "small `references/` set of topical depth \u{2014} not narrow one-session skills, and not an umbrella ",
+            "hoarding a references/ file per session.\n\n",
+        ),
+        LESSON_LAYER_BLOCK,
+        concat!(
+            "Signals that warrant a skill update (any one is enough):\n",
+            "  \u{2022} User corrected your style, tone, format, legibility, verbosity, or approach. Frustration ",
+            "is a FIRST-CLASS skill signal, not just a memory signal. 'stop doing X', 'don't format like ",
+            "this', 'I hate when you Y' \u{2014} embed the lesson in the skill that governs that task so the next ",
+            "session starts fixed.\n",
+            "  \u{2022} Non-trivial technique, fix, workaround, or debugging path emerged.\n",
+            "  \u{2022} A skill that was loaded or consulted turned out wrong, missing, or outdated \u{2014} patch it ",
+            "now.\n\n",
+            "Preference order for skills \u{2014} pick the earliest that fits:\n",
+            "  1. UPDATE A CURRENTLY-LOADED SKILL. Check what skills were loaded via /skill-name or ",
+            "skill_view in the conversation. If one of them covers the learning, PATCH it first (re-load ",
+            "it with skill_view during this review \u{2014} see Read-before-write below). It was in play; it's ",
+            "the right place, whoever wrote it.\n",
+            "  2. UPDATE AN EXISTING UMBRELLA (skills_list + skill_view to find the right one). Patch it.\n",
+            "  3. ADD A SUPPORT FILE under an existing umbrella via skill_manage action=write_file. Three ",
+            "kinds: `references/<topic>.md` for topical depth (decision tables, recipes, quirks, condensed ",
+            "domain notes) \u{2014} extend an existing topical file before creating one, never a per-session file; ",
+            "`templates/<name>.<ext>` for starter files meant to be copied and modified; ",
+            "`scripts/<name>.<ext>` for statically re-runnable actions (verification, fixture generators, ",
+            "probes). Add a one-line pointer in SKILL.md so future agents find them.\n",
+            "  4. CREATE A NEW CLASS-LEVEL UMBRELLA when nothing exists. Name at the class level \u{2014} NOT a ",
+            "PR number, error string, codename, library-alone name, or 'fix-X / debug-Y' session artifact. ",
+            "If the name only fits today's task, fall back to (1), (2), or (3).\n\n",
+            "Read-before-write (ENFORCED \u{2014} skill_manage refuses otherwise): before patching or editing an ",
+            "existing skill's SKILL.md, call skill_view(name) during this review; before overwriting or ",
+            "removing an EXISTING supporting file, call skill_view(name, file_path=...) for that exact ",
+            "file. Content quoted earlier in the transcript does NOT count \u{2014} base the write on what ",
+            "skill_view just returned. New skills and NEW supporting files need no prior read. On a ",
+            "read-before-write refusal: view the named target once, retry the write once, do not loop.\n\n",
+            "User-preference embedding: when the user complains about how you handled a task, update the ",
+            "skill that governs that task rather than memory. Memory says 'who the user is and ",
+            "what the current situation and state of your operations are'; skills say 'how to do this ",
+            "class of task for this user'. A user-preference lesson lives in exactly ONE place: the skill ",
+            "that governs the task when one exists, USER.md only for cross-cutting preferences no skill ",
+            "owns \u{2014} never both. Duplicating it is how a memory file ends up restating SKILL.md until both ",
+            "hit their size limits.\n\n",
+            "If you notice overlapping existing skills, mention it \u{2014} the background curator handles ",
+            "consolidation. Never delete a skill here.\n\n",
+            "Do NOT capture as skills",
+        ),
+        DO_NOT_CAPTURE_BLOCK,
+        concat!(
+            "Act on whichever of the two dimensions has real signal. If genuinely nothing stands out on ",
+            "either, say 'Nothing to save.' and stop \u{2014} but don't reach for that conclusion as a default.",
+        ),
+    ]
+    .concat()
+}
+
+/// The prompt for `(review_memory, review_skills)` (`_PROMPT_NAME_BY_SCOPE`); skills-only is
+/// also the default.
+fn prompt_for(review_memory: bool, review_skills: bool) -> String {
+    match (review_memory, review_skills) {
+        (true, true) => combined_prompt(),
+        (true, false) => memory_prompt(),
+        _ => skill_prompt(),
+    }
+}
+
+/// The main route a review that has no route of its own uses: the parent's endpoint, model and
+/// credentials.
+#[derive(Clone)]
+pub struct MainRoute {
+    pub base_url: String,
+    pub model: String,
+    pub mode: ApiMode,
+    pub cache_ttl: CacheTtl,
+    pub route_ttl_ceilings: CacheTtlCeilings,
+    pub reasoning: Option<ReasoningConfig>,
+    pub custom: Option<Arc<providers::Route>>,
+}
+
+/// Everything a review needs from the session that spawns it.
+pub struct ReviewSetup {
+    pub root: PathBuf,
+    pub main: MainRoute,
+    pub custom_providers: CustomProviders,
+    /// The parent session offers the `memory` tool.
+    pub memory_available: bool,
+    /// The parent session offers `skill_manage`.
+    pub skills_available: bool,
+}
+
+/// The tools of the review fork (`_review_tool_whitelist`, dispatch side): `memory` only when
+/// the trigger was a memory review, `skill_manage` with the background guards, and read-only
+/// skill browsing. Anything else is denied.
+struct ReviewTools {
+    memory: Option<Arc<Mutex<MemoryStore>>>,
+    skills: Arc<SkillsTool>,
+    manage: Option<Arc<SkillManage>>,
+    reads: ReadMarks,
+}
+
+impl ReviewTools {
+    fn new(setup: &ReviewSetup, review_memory: bool) -> Self {
+        let reads: ReadMarks = Arc::new(Mutex::new(HashSet::new()));
+        let config = profiles::read_config(&setup.root)
+            .ok()
+            .and_then(|source| MemoryConfig::parse(&source).ok())
+            .unwrap_or_default();
+        let memory = (review_memory && setup.memory_available && config.any_enabled()).then(|| {
+            Arc::new(Mutex::new(
+                MemoryStore::load(setup.root.join("memories"), config).for_background_review(),
+            ))
+        });
+        let manage = setup.skills_available.then(|| {
+            Arc::new(SkillManage::new(&setup.root).for_background_review(Arc::clone(&reads)))
+        });
+        Self {
+            memory,
+            skills: Arc::new(SkillsTool::new(&setup.root)),
+            manage,
+            reads,
+        }
+    }
+
+    fn definitions(&self) -> Vec<Value> {
+        let mut definitions = Vec::new();
+        if let Some(memory) = &self.memory {
+            let config = memory
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .config();
+            definitions.push(memory_tool::schema(&config));
+        }
+        if let Some(manage) = &self.manage {
+            definitions.push(manage.definition());
+        }
+        definitions.push(skills_tool::list_definition());
+        definitions.push(skills_tool::view_definition());
+        definitions
+            .into_iter()
+            .map(|function| json!({"type": "function", "function": function}))
+            .collect()
+    }
+
+    fn allowed(&self, name: &str) -> bool {
+        match name {
+            "memory" => self.memory.is_some(),
+            skill_manage::TOOL => self.manage.is_some(),
+            skills_tool::LIST_TOOL | skills_tool::VIEW_TOOL => true,
+            _ => false,
+        }
+    }
+}
+
+#[async_trait]
+impl ToolDispatcher for ReviewTools {
+    fn prepare(&self, call: &ToolCall) -> Result<ToolPreparation, AdapterError> {
+        if !self.allowed(&call.name) {
+            return Ok(ToolPreparation::Blocked(format!(
+                "Background review denied non-whitelisted tool: {name}. Allowed here: skill_view/skills_list to read, skill_manage(action='patch'|...) to change skills and memory for notes. Do not retry {name}.",
+                name = call.name
+            )));
+        }
+        Ok(ToolPreparation::Ready(match call.name.as_str() {
+            "memory" | skill_manage::TOOL => ToolEffect::External,
+            _ => ToolEffect::ReplaySafe,
+        }))
+    }
+
+    async fn approve_external(&self, _session: &SessionId, _call: &ToolCall) -> ApprovalDecision {
+        // Writes are gated inside the tools (staged or refused), never by a prompt.
+        ApprovalDecision::Approved
+    }
+
+    async fn invoke(&self, call: &ToolCall, _history: &[Message]) -> Result<String, AdapterError> {
+        let arguments = &call.arguments;
+        Ok(match call.name.as_str() {
+            "memory" => match &self.memory {
+                Some(memory) => memory
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .call(arguments),
+                None => return Err(std::io::Error::other("memory is not available").into()),
+            },
+            skill_manage::TOOL => match &self.manage {
+                Some(manage) => manage.invoke(arguments, true),
+                None => return Err(std::io::Error::other("skill_manage is not available").into()),
+            },
+            skills_tool::LIST_TOOL => self.skills.list(arguments),
+            skills_tool::VIEW_TOOL => {
+                let reply = self.skills.view(arguments);
+                let loaded = serde_json::from_str::<Value>(&reply)
+                    .ok()
+                    .is_some_and(|value| {
+                        value.get("success").and_then(Value::as_bool) == Some(true)
+                    });
+                if loaded && let Some(name) = arguments.get("name").and_then(Value::as_str) {
+                    let file = arguments.get("file_path").and_then(Value::as_str);
+                    self.reads
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(skill_manage::read_key(name, file));
+                }
+                reply
+            }
+            _ => return Err(std::io::Error::other("cannot dispatch an unavailable tool").into()),
+        })
+    }
+}
+
+/// The fork's in-memory conversation: the parent's history, then the review prompt and replies.
+struct ReviewSession {
+    id: SessionId,
+    messages: Vec<Message>,
+}
+
+#[async_trait]
+impl Session for ReviewSession {
+    fn id(&self) -> &SessionId {
+        &self.id
+    }
+
+    async fn load(&self) -> Result<Vec<Message>, AdapterError> {
+        Ok(self.messages.clone())
+    }
+
+    async fn append(&mut self, messages: &[Message]) -> Result<(), AdapterError> {
+        self.messages.extend_from_slice(messages);
+        Ok(())
+    }
+
+    async fn started_tool(&self) -> Result<Option<String>, AdapterError> {
+        Ok(None)
+    }
+
+    async fn start_tool(&mut self, _call_id: &str) -> Result<(), AdapterError> {
+        Ok(())
+    }
+
+    async fn finish_tool(&mut self, result: &Message) -> Result<(), AdapterError> {
+        self.messages.push(result.clone());
+        Ok(())
+    }
+}
+
+fn is_steer(content: &str) -> bool {
+    content.starts_with(hermes_runtime::STEER_MARKER_OPEN)
+}
+
+/// `_digest_history`: the recent `DIGEST_TAIL` messages verbatim (never starting on a tool
+/// result) behind one user-role digest of the older turns.
+fn digest_history(messages: &[Message]) -> Vec<Message> {
+    let mut tail = DIGEST_TAIL;
+    while messages.len() > tail && matches!(messages[messages.len() - tail], Message::Tool { .. }) {
+        tail += 1;
+    }
+    if messages.len() <= tail {
+        return messages.to_vec();
+    }
+    let split = messages.len() - tail;
+    let mut lines = Vec::new();
+    for message in &messages[..split] {
+        match message {
+            Message::User { content } if !content.trim().is_empty() => {
+                lines.push(format!("USER: {}", clip(content, 300)));
+            }
+            Message::Assistant { content, .. } if !content.trim().is_empty() => {
+                lines.push(format!("ASSISTANT: {}", clip(content, 200)));
+            }
+            Message::AssistantToolCalls { calls, content, .. } => {
+                let names: Vec<&str> = calls.iter().map(|call| call.name.as_str()).collect();
+                lines.push(format!("ASSISTANT[tools: {}]", names.join(", ")));
+                if let Some(content) = content.as_deref().filter(|c| !c.trim().is_empty()) {
+                    lines.push(format!("ASSISTANT: {}", clip(content, 200)));
+                }
+            }
+            _ => {}
+        }
+    }
+    let digest = format!(
+        "[Earlier conversation digest \u{2014} older turns summarised to bound the review's cold-write cost on the routed aux model. Recent turns follow verbatim below.]\n{}",
+        lines.join("\n")
+    );
+    let mut out = vec![Message::User { content: digest }];
+    out.extend_from_slice(&messages[split..]);
+    out
+}
+
+fn clip(text: &str, limit: usize) -> String {
+    text.replace('\n', " ").chars().take(limit).collect()
+}
+
+/// Human-facing lines for the successful writes among `messages[start..]`
+/// (`summarize_background_review_actions`, notification mode `on`).
+fn summarize(messages: &[Message], start: usize) -> Vec<String> {
+    let mut calls: Vec<(&str, &str, &Value)> = Vec::new();
+    for message in &messages[start.min(messages.len())..] {
+        if let Message::AssistantToolCalls { calls: batch, .. } = message {
+            calls.extend(
+                batch
+                    .iter()
+                    .map(|call| (call.id.as_str(), call.name.as_str(), &call.arguments)),
+            );
+        }
+    }
+    let mut lines: Vec<String> = Vec::new();
+    for message in &messages[start.min(messages.len())..] {
+        let Message::Tool {
+            tool_call_id,
+            content,
+            ..
+        } = message
+        else {
+            continue;
+        };
+        let Some((_, tool, arguments)) = calls.iter().find(|(id, ..)| id == tool_call_id) else {
+            continue;
+        };
+        let Ok(data) = serde_json::from_str::<Value>(content) else {
+            continue;
+        };
+        if data.get("success").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        if data.get("staged").and_then(Value::as_bool) == Some(true) {
+            // A consolidation proposal must surface here: the fork's own summary is never shown.
+            if data.get("proposal_staged").and_then(Value::as_bool) == Some(true)
+                && let Some(message) = data.get("message").and_then(Value::as_str)
+            {
+                lines.push(message.to_owned());
+            }
+            continue;
+        }
+        let message = data.get("message").and_then(Value::as_str).unwrap_or("");
+        match *tool {
+            "memory" => {
+                let label = match data
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .or_else(|| arguments.get("target").and_then(Value::as_str))
+                {
+                    Some("user") => "User profile",
+                    _ => "Memory",
+                };
+                lines.push(format!("{label} updated"));
+            }
+            skill_manage::TOOL => {
+                if let Some(results) = data.get("results").and_then(Value::as_array) {
+                    if data
+                        .get("operations_applied")
+                        .is_none_or(|v| v.is_null() || v == &json!(false))
+                    {
+                        continue;
+                    }
+                    for result in results {
+                        let verb = match result.get("action").and_then(Value::as_str) {
+                            Some("create") => "created",
+                            Some("patch") => "patched",
+                            Some("edit") => "rewritten",
+                            Some("write_file") => "written",
+                            Some("remove_file") => "removed",
+                            Some("delete") => "deleted",
+                            _ => continue,
+                        };
+                        if result.get("success").and_then(Value::as_bool) != Some(true) {
+                            continue;
+                        }
+                        if let Some(name) = result.get("name").and_then(Value::as_str) {
+                            let path = result
+                                .get("file_path")
+                                .and_then(Value::as_str)
+                                .map_or_else(String::new, |path| format!(" ({path})"));
+                            lines.push(format!("Skill '{name}' {verb}{path}"));
+                        }
+                    }
+                } else {
+                    let lower = message.to_lowercase();
+                    if [
+                        "created", "updated", "patched", "deleted", "written", "removed",
+                    ]
+                    .iter()
+                    .any(|word| lower.contains(word))
+                    {
+                        lines.push(message.to_owned());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut seen = HashSet::new();
+    lines.retain(|line| seen.insert(line.clone()));
+    lines
+}
+
+/// Counts the cadence advances from the rows a turn added.
+#[derive(Default, Debug, PartialEq, Eq)]
+struct TurnCounts {
+    user_turns: u64,
+    iterations: u64,
+    used_memory: bool,
+    used_skill_manage: bool,
+}
+
+fn count_turn(messages: &[Message]) -> TurnCounts {
+    let mut counts = TurnCounts::default();
+    for message in messages {
+        match message {
+            Message::User { content } if !is_steer(content) => counts.user_turns += 1,
+            Message::AssistantToolCalls { calls, .. } => {
+                counts.iterations += 1;
+                counts.used_memory |= calls.iter().any(|call| call.name == "memory");
+                counts.used_skill_manage |=
+                    calls.iter().any(|call| call.name == skill_manage::TOOL);
+            }
+            _ => {}
+        }
+    }
+    counts
+}
+
+/// What one finished turn makes due.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Due {
+    pub memory: bool,
+    pub skills: bool,
+}
+
+/// The review cadence counters: user turns since the last memory review and tool-calling
+/// iterations since the last skill review (`_turns_since_memory`, `_iters_since_skill`).
+#[derive(Default, Debug)]
+struct Cadence {
+    turns_since_memory: u64,
+    iters_since_skill: u64,
+}
+
+impl Cadence {
+    fn advance(
+        &mut self,
+        counts: &TurnCounts,
+        config: &ReviewConfig,
+        memory_available: bool,
+        skills_available: bool,
+    ) -> Due {
+        let mut due = Due::default();
+        let interval = config.memory_nudge_interval;
+        if interval > 0 && memory_available {
+            self.turns_since_memory += counts.user_turns;
+            if self.turns_since_memory >= interval {
+                self.turns_since_memory = 0;
+                due.memory = true;
+            }
+        }
+        if counts.used_memory {
+            self.turns_since_memory = 0;
+        }
+        self.iters_since_skill += counts.iterations;
+        if counts.used_skill_manage {
+            self.iters_since_skill = 0;
+        }
+        let interval = config.skill_nudge_interval;
+        if interval > 0 && skills_available && self.iters_since_skill >= interval {
+            self.iters_since_skill = 0;
+            due.skills = true;
+        }
+        due
+    }
+}
+
+/// Spawns the post-turn review of an interactive session.
+pub struct Reviewer {
+    setup: Arc<ReviewSetup>,
+    cadence: Cadence,
+    /// Session rows already counted; `None` before the first turn.
+    seen: Option<usize>,
+    running: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Reviewer {
+    pub fn new(setup: ReviewSetup) -> Self {
+        Self {
+            setup: Arc::new(setup),
+            cadence: Cadence::default(),
+            seen: None,
+            running: None,
+        }
+    }
+
+    fn config(&self) -> ReviewConfig {
+        profiles::read_config(&self.setup.root)
+            .ok()
+            .and_then(|source| ReviewConfig::parse(&source).ok())
+            .unwrap_or_default()
+    }
+
+    /// Count the turn that just committed in `messages` and start a review when one is due.
+    /// `system_prompt` is the session's own, which the review shares.
+    pub fn after_turn(&mut self, messages: &[Message], system_prompt: Option<String>) {
+        let config = self.config();
+        let start = match self.seen {
+            Some(seen) if seen <= messages.len() => seen,
+            // History shrank (rewind, compaction rewrite): count nothing already seen.
+            Some(_) => messages.len(),
+            None => {
+                // Hydrate like upstream: prior user turns modulo the interval, then this turn.
+                let last_user = messages
+                    .iter()
+                    .rposition(|m| matches!(m, Message::User { content } if !is_steer(content)))
+                    .unwrap_or(0);
+                let prior = count_turn(&messages[..last_user]).user_turns;
+                if config.memory_nudge_interval > 0 {
+                    self.cadence.turns_since_memory = prior % config.memory_nudge_interval;
+                }
+                last_user
+            }
+        };
+        self.seen = Some(messages.len());
+        let counts = count_turn(&messages[start..]);
+        let due = self.cadence.advance(
+            &counts,
+            &config,
+            self.setup.memory_available,
+            self.setup.skills_available,
+        );
+        if !config.enabled || (!due.memory && !due.skills) {
+            return;
+        }
+        if self
+            .running
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+        {
+            // One review at a time; the next due turn tries again.
+            return;
+        }
+        let setup = Arc::clone(&self.setup);
+        let history = messages.to_vec();
+        self.running = Some(tokio::spawn(async move {
+            match run_review(&setup, &config, history, system_prompt, due).await {
+                Ok(lines) if !lines.is_empty() => {
+                    eprintln!(
+                        "  \u{1F4BE} Self-improvement review: {}",
+                        lines.join(" \u{b7} ")
+                    );
+                }
+                Ok(_) => {}
+                Err(error) => eprintln!("\u{26A0} background review failed: {error}"),
+            }
+        }));
+    }
+
+    /// Wait (bounded) for a review still in flight, so a closing session does not lose it.
+    pub async fn finish(&mut self) {
+        if let Some(task) = self.running.take() {
+            let _ = tokio::time::timeout(FINISH_WAIT, task).await;
+        }
+    }
+}
+
+/// Run one review fork over `history` and return the summary lines of its writes.
+async fn run_review(
+    setup: &ReviewSetup,
+    config: &ReviewConfig,
+    history: Vec<Message>,
+    system_prompt: Option<String>,
+    due: Due,
+) -> anyhow::Result<Vec<String>> {
+    let tools = ReviewTools::new(setup, due.memory);
+    let definitions = tools.definitions();
+    let (mut model, routed) = build_model(setup, config, definitions, system_prompt)?;
+    let mut session = ReviewSession {
+        id: "background_review".parse()?,
+        messages: if routed {
+            digest_history(&history)
+        } else {
+            history
+        },
+    };
+    // `summarize` reads rows past the replayed history, so count from where the prompt lands.
+    let replayed = session.messages.len();
+    let (sender, mut receiver) = mpsc::channel(32);
+    let drain = tokio::spawn(async move { while receiver.recv().await.is_some() {} });
+    let prompt = [
+        prompt_for(due.memory, due.skills),
+        format!(
+            "\n\nYou can only call {}management tools. Other tools will be denied at runtime \u{2014} do not attempt them.",
+            if tools.memory.is_some() { "memory and skill " } else { "skill " }
+        ),
+    ]
+    .concat();
+    let result = run_turn(
+        &mut session,
+        &mut model,
+        &tools,
+        TurnInput::New(prompt),
+        sender,
+        CancellationToken::new(),
+        TurnLimits {
+            max_model_calls: MAX_MODEL_CALLS,
+            timeout: REVIEW_TIMEOUT,
+            compaction: None,
+        },
+    )
+    .await;
+    let _ = drain.await;
+    result?;
+    Ok(summarize(&session.messages, replayed))
+}
+
+/// The review fork's model: its own route when `auxiliary.background_review` resolves, else a
+/// client on the main route (never streaming).
+fn build_model(
+    setup: &ReviewSetup,
+    config: &ReviewConfig,
+    definitions: Vec<Value>,
+    system_prompt: Option<String>,
+) -> anyhow::Result<(ChatModel, bool)> {
+    if let Some(route) = &config.route {
+        match auxiliary::resolve(
+            route,
+            &setup.main.model,
+            &setup.custom_providers,
+            definitions.clone(),
+            system_prompt.clone(),
+        ) {
+            Some((model, _label)) => return Ok((model, true)),
+            None => eprintln!(
+                "\u{26A0} auxiliary.background_review.provider='{}' (model '{}') could not be routed; falling back to the main model",
+                route.provider.as_deref().unwrap_or(""),
+                route.model.as_deref().unwrap_or("")
+            ),
+        }
+    }
+    let main = &setup.main;
+    let built = providers::build(providers::Build {
+        base_url: &main.base_url,
+        model: main.model.clone(),
+        mode: main.mode,
+        stream: false,
+        definitions,
+        system_prompt,
+        cache_ttl: main.cache_ttl,
+        route_ttl_ceilings: &main.route_ttl_ceilings,
+        reasoning: main.reasoning.clone(),
+    })?;
+    let built = match &main.custom {
+        Some(route) => providers::finish(built, route)?,
+        None => built,
+    };
+    Ok((built, false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn user(text: &str) -> Message {
+        Message::User {
+            content: text.to_owned(),
+        }
+    }
+
+    fn calls(name: &str, id: &str) -> Message {
+        Message::AssistantToolCalls {
+            calls: vec![ToolCall {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                arguments: json!({}),
+            }],
+            content: None,
+            reasoning: Vec::new(),
+        }
+    }
+
+    fn config(memory: u64, skills: u64) -> ReviewConfig {
+        ReviewConfig {
+            memory_nudge_interval: memory,
+            skill_nudge_interval: skills,
+            ..ReviewConfig::default()
+        }
+    }
+
+    #[test]
+    fn memory_review_fires_every_interval_user_turns() {
+        let mut cadence = Cadence::default();
+        let turn = TurnCounts {
+            user_turns: 1,
+            ..TurnCounts::default()
+        };
+        let config = config(3, 0);
+        let fired: Vec<bool> = (0..6)
+            .map(|_| cadence.advance(&turn, &config, true, true).memory)
+            .collect();
+        assert_eq!(fired, [false, false, true, false, false, true]);
+    }
+
+    #[test]
+    fn skill_review_counts_tool_iterations_and_resets_on_skill_manage() {
+        let mut cadence = Cadence::default();
+        let config = config(0, 4);
+        let busy = TurnCounts {
+            iterations: 3,
+            ..TurnCounts::default()
+        };
+        assert!(!cadence.advance(&busy, &config, true, true).skills);
+        assert!(cadence.advance(&busy, &config, true, true).skills);
+        let wrote = TurnCounts {
+            iterations: 3,
+            used_skill_manage: true,
+            ..TurnCounts::default()
+        };
+        assert!(!cadence.advance(&wrote, &config, true, true).skills);
+        assert_eq!(cadence.iters_since_skill, 0);
+    }
+
+    #[test]
+    fn nothing_is_due_without_the_tool_or_with_a_zero_interval() {
+        let mut cadence = Cadence::default();
+        let busy = TurnCounts {
+            user_turns: 9,
+            iterations: 9,
+            ..TurnCounts::default()
+        };
+        assert_eq!(
+            cadence.advance(&busy, &config(1, 1), false, false),
+            Due::default()
+        );
+        assert_eq!(
+            Cadence::default().advance(&busy, &config(0, 0), true, true),
+            Due::default()
+        );
+    }
+
+    #[test]
+    fn a_memory_tool_call_restarts_the_memory_counter() {
+        let mut cadence = Cadence::default();
+        let counts = TurnCounts {
+            user_turns: 1,
+            used_memory: true,
+            ..TurnCounts::default()
+        };
+        cadence.advance(&counts, &config(5, 0), true, true);
+        assert_eq!(cadence.turns_since_memory, 0);
+    }
+
+    #[test]
+    fn turn_counts_skip_steer_rows() {
+        let steer = hermes_runtime::steer_message("go left");
+        let rows = [
+            user("hi"),
+            calls("skill_manage", "1"),
+            calls("memory", "2"),
+            user(&steer),
+        ];
+        assert_eq!(
+            count_turn(&rows),
+            TurnCounts {
+                user_turns: 1,
+                iterations: 2,
+                used_memory: true,
+                used_skill_manage: true,
+            }
+        );
+    }
+
+    #[test]
+    fn digest_keeps_the_tail_and_never_starts_on_a_tool_result() {
+        let mut rows = Vec::new();
+        for index in 0..30 {
+            rows.push(user(&format!("question {index}")));
+        }
+        let digest = digest_history(&rows);
+        assert_eq!(digest.len(), 1 + DIGEST_TAIL);
+        assert!(
+            matches!(&digest[0], Message::User { content } if content.contains("USER: question 0"))
+        );
+        assert_eq!(digest[1], rows[30 - DIGEST_TAIL]);
+
+        let mut rows = vec![user("old")];
+        rows.push(calls("memory", "a"));
+        rows.push(Message::Tool {
+            tool_call_id: "a".to_owned(),
+            content: "{}".to_owned(),
+            effect_disposition: None,
+        });
+        rows.extend((0..DIGEST_TAIL - 1).map(|i| user(&format!("later {i}"))));
+        let digest = digest_history(&rows);
+        assert!(!matches!(digest.get(1), Some(Message::Tool { .. })));
+    }
+
+    #[test]
+    fn summary_lists_applied_writes_and_staged_proposals() {
+        let rows = [
+            calls("memory", "m1"),
+            Message::Tool {
+                tool_call_id: "m1".to_owned(),
+                content: json!({"success": true, "target": "user", "message": "Entry added."})
+                    .to_string(),
+                effect_disposition: None,
+            },
+            calls("skill_manage", "s1"),
+            Message::Tool {
+                tool_call_id: "s1".to_owned(),
+                content: json!({"success": true, "message": "Skill 'x' created."}).to_string(),
+                effect_disposition: None,
+            },
+            calls("memory", "m2"),
+            Message::Tool {
+                tool_call_id: "m2".to_owned(),
+                content: json!({"success": true, "staged": true, "proposal_staged": true, "message": "staged for approval"})
+                    .to_string(),
+                effect_disposition: None,
+            },
+        ];
+        assert_eq!(
+            summarize(&rows, 0),
+            [
+                "User profile updated",
+                "Skill 'x' created.",
+                "staged for approval"
+            ]
+        );
+        assert!(summarize(&rows, rows.len()).is_empty());
+    }
+
+    #[test]
+    fn prompts_follow_the_trigger() {
+        assert!(
+            prompt_for(true, false)
+                .starts_with("Review the conversation above and consider saving to memory")
+        );
+        assert!(prompt_for(false, true).contains("update the skill library"));
+        assert!(
+            prompt_for(true, true)
+                .starts_with("Review the conversation above and update two things")
+        );
+        assert!(prompt_for(false, false).contains("update the skill library"));
+    }
+}

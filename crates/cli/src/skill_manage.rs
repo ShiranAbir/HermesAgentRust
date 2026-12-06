@@ -829,6 +829,24 @@ pub struct SkillManage {
     skills: SkillsTool,
     /// Set while replaying an approved staged write so the gate does not stage it again.
     bypass: bool,
+    /// Writes come from the unattended background review fork: they stage with origin
+    /// `background_review`, always run the security scan, may not delete a skill, and may only
+    /// change a file the fork has loaded this review. `Some` holds the loaded-file marks.
+    background: Option<ReadMarks>,
+    /// Replaying an approved write the background review staged: the scan still applies.
+    replaying_background: bool,
+}
+
+/// Skill files the review fork has loaded with `skill_view` (`mark_background_review_skill_read`).
+pub type ReadMarks = std::sync::Arc<Mutex<std::collections::HashSet<String>>>;
+
+/// The read-before-write key for a skill file: `file_path` empty or `SKILL.md` names SKILL.md.
+pub fn read_key(name: &str, file_path: Option<&str>) -> String {
+    let file = file_path
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .unwrap_or("SKILL.md");
+    format!("{}\u{0}{file}", base_name(name))
 }
 
 impl SkillManage {
@@ -837,15 +855,73 @@ impl SkillManage {
             profile: profile.to_owned(),
             skills: SkillsTool::new(profile),
             bypass: false,
+            background: None,
+            replaying_background: false,
         }
+    }
+
+    /// The `skill_manage` the background review fork writes through.
+    #[must_use]
+    pub fn for_background_review(mut self, reads: ReadMarks) -> Self {
+        self.background = Some(reads);
+        self
     }
 
     /// Replay a staged payload through the normal validated write path with the gate bypassed
     /// (upstream `apply_skill_pending`). Returns the tool's JSON result.
+    #[cfg(test)]
     pub fn apply_pending(profile: &Path, payload: &Value) -> String {
+        Self::apply_pending_from(profile, payload, false)
+    }
+
+    /// `apply_pending` for a record of the given origin: a background-review write is scanned
+    /// again on approval (upstream `_replaying_background_write`).
+    pub fn apply_pending_from(profile: &Path, payload: &Value, background: bool) -> String {
         let mut manage = Self::new(profile);
         manage.bypass = true;
+        manage.replaying_background = background;
         manage.invoke(payload, false)
+    }
+
+    /// Guards of a background-review write that run before the action's own handler
+    /// (`_background_review_delete_guard`, `_background_review_read_before_write_guard`).
+    fn background_guard(&self, op: &Op) -> Option<Pairs> {
+        let reads = self.background.as_ref()?;
+        let name = op.name.as_str();
+        if op.action == "delete" {
+            return Some(refusal(format!(
+                "Refusing background curator delete for skill '{name}': this port keeps no agent-ownership ledger, so the skill cannot be verified as curator-managed. Mention it in your summary instead; the user can delete it."
+            )));
+        }
+        let file_path = match op.action.as_str() {
+            "edit" => None,
+            "patch" => op.file_path.as_deref(),
+            "write_file" | "remove_file" => Some(op.file_path.as_deref().unwrap_or("")),
+            _ => return None,
+        };
+        let rel = self.skills.find(name)?;
+        if op.action == "write_file" {
+            // A brand-new supporting file needs no prior read.
+            let skill = self.open_skill(&rel).ok()?;
+            let parts = Self::supporting_parts(file_path.unwrap_or(""), &rel, name).ok()?;
+            let (file, parents) = parts.split_last()?;
+            let parent = walk(&skill, parents, false).ok()?;
+            read_text(&parent, file).ok().flatten()?;
+        }
+        let marked = reads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&read_key(name, file_path));
+        if marked {
+            return None;
+        }
+        let label = file_path
+            .filter(|path| !path.trim().is_empty())
+            .unwrap_or("SKILL.md");
+        Some(refusal(format!(
+            "Refusing background curator {} for skill '{name}': the current {label} content has not been loaded in this review turn. Call skill_view(name) for SKILL.md, or skill_view(name, file_path=...) for a supporting file, then retry the write using the content just returned.",
+            op.action
+        )))
     }
 
     /// Upstream `skill_pending_diff`: the full content of a create, or a unified diff against
@@ -1164,7 +1240,7 @@ impl SkillManage {
             "subsystem": "skills",
             "action": payload.get("action").cloned().unwrap_or(json!("")),
             "summary": summary.trim(),
-            "origin": "foreground",
+            "origin": if self.background.is_some() { "background_review" } else { "foreground" },
             "created_at": nanos.as_secs_f64(),
             "payload": payload,
         });
@@ -1191,6 +1267,9 @@ impl SkillManage {
         };
         if let Some(error) = validate_name(&checked) {
             return Err(refusal(error));
+        }
+        if let Some(refused) = self.background_guard(op) {
+            return Err(refused);
         }
         match op.action.as_str() {
             "create" => self.create(op),
@@ -1228,10 +1307,15 @@ impl SkillManage {
     /// Opt-in `skills.guard_agent_created` scan of the text about to be written. Only findings
     /// the write introduces count.
     fn scan_error(&self, content: &str, before: Option<&str>) -> Option<String> {
-        if !config_truthy(
-            self.setting("guard_agent_created").as_ref(),
-            &["1", "true", "yes", "on"],
-        ) {
+        // A background-origin write is always scanned (`_guard_agent_created_enabled() or
+        // _background_origin()`), whether the fork makes it or its approval replays it.
+        let background = self.background.is_some() || self.replaying_background;
+        if !background
+            && !config_truthy(
+                self.setting("guard_agent_created").as_ref(),
+                &["1", "true", "yes", "on"],
+            )
+        {
             return None;
         }
         let known = before.map(scan_for_threats).unwrap_or_default();
