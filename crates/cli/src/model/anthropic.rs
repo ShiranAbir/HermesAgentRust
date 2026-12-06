@@ -280,7 +280,7 @@ impl Messages {
             let attempt = self
                 .attempt(&recovery.history(history), output, recovery.max_tokens())
                 .await?;
-            match recovery.handle(attempt, output).await? {
+            match recovery.handle(attempt, history, output).await? {
                 Step::Retry => {}
                 Step::Done(reply) => return Ok(reply),
             }
@@ -622,6 +622,14 @@ impl Reply {
                     calls,
                     content,
                 }))
+            }
+            "end_turn" | "stop_sequence"
+                if calls.is_empty() && text.trim().is_empty() && !reasoning.is_empty() =>
+            {
+                Ok(Attempt::Blank {
+                    thinking: true,
+                    inline: false,
+                })
             }
             "end_turn" | "stop_sequence" if calls.is_empty() && !chunks.is_empty() => {
                 Ok(Attempt::Reply(ModelReply::Text {
