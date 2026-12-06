@@ -754,19 +754,25 @@ async fn prepare_gateway_turn(
     let config = ModelConfig::parse(&profiles::read_config(profile_root)?)
         .context("read selected profile model settings")?;
     let compaction = crate::compaction::policy(&config);
-    let base_url = config
-        .base_url
-        .clone()
+    let custom = crate::providers::main_route(&config, None, None);
+    let base_url = custom
+        .as_ref()
+        .map(|route| route.base_url.clone())
+        .or_else(|| config.base_url.clone())
         .context("model.base_url is required for the gateway")?;
     let model_name = config
         .model
         .clone()
+        .or_else(|| custom.as_ref().and_then(|route| route.model.clone()))
         .context("model.default is required for the gateway")?;
     let served_model = model_name.clone();
     let tools = gateway_tools(profile_root, &profiles::read_config(profile_root)?)?;
     let definitions = tools.definitions()?;
     let max_model_calls = config.max_turns.unwrap_or(usize::MAX);
-    let mode = ApiMode::resolve(None, config.api_mode.as_deref(), &base_url)?;
+    let mode = match &custom {
+        Some(route) => route.mode,
+        None => ApiMode::resolve(None, config.api_mode.as_deref(), &base_url)?,
+    };
     let (session, is_resume, stored_rows) = match requested_session {
         RequestedSession::Explicit(id) => {
             match SqliteSession::open(profile_root.to_path_buf(), id, true).await {
@@ -870,7 +876,16 @@ async fn prepare_gateway_turn(
             .with_reasoning(reasoning),
         ),
     };
-    let model = crate::auxiliary::apply(model, &main_model_name, &config.compression);
+    let model = match &custom {
+        Some(route) => crate::providers::finish(model, route)?,
+        None => model,
+    };
+    let model = crate::auxiliary::apply(
+        model,
+        &main_model_name,
+        &config.compression,
+        &config.custom_providers,
+    );
     if let Some(stream) = stream {
         let grants = hermes_sqlite::SqliteApprovalGrants::open(profile_root.to_path_buf())
             .await

@@ -88,6 +88,10 @@ pub struct ModelConfig {
     pub context_length: Option<u64>,
     /// `model.max_tokens`: the output reservation subtracted from the window.
     pub max_tokens: Option<u64>,
+    /// `model.provider`, trimmed; `None` when unset.
+    pub provider: Option<String>,
+    /// `providers:` / `custom_providers:` entries a provider name may select.
+    pub custom_providers: crate::providers::CustomProviders,
 }
 
 fn positive(node: &Yaml<'_>) -> Option<u64> {
@@ -245,6 +249,8 @@ impl ModelConfig {
             max_tokens: model
                 .and_then(|model| field(model, "max_tokens"))
                 .and_then(positive),
+            provider: model_setting("provider"),
+            custom_providers: crate::providers::parse(&root),
         })
     }
 

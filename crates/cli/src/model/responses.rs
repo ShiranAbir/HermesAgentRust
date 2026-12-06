@@ -102,6 +102,12 @@ impl Responses {
         self
     }
 
+    /// Send a custom provider's `extra_headers` on every request.
+    pub fn with_extra_headers(mut self, headers: &[(String, String)]) -> Result<Self> {
+        self.client = super::build_client(&self.endpoint, headers)?;
+        Ok(self)
+    }
+
     /// Route summary calls to `auxiliary.compression.model`; a model equal to the main one is
     /// not distinct.
     #[must_use]

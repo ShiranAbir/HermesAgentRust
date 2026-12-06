@@ -153,6 +153,12 @@ impl Completions {
         self
     }
 
+    /// Send a custom provider's `extra_headers` on every request.
+    pub fn with_extra_headers(mut self, headers: &[(String, String)]) -> Result<Self> {
+        self.client = build_client(&self.endpoint, headers)?;
+        Ok(self)
+    }
+
     /// Route summary calls to `auxiliary.compression.model`; a model equal to the main one is
     /// not distinct.
     #[must_use]
@@ -337,13 +343,33 @@ impl Completions {
 
 fn model_endpoint(base_url: &str) -> Result<(Client, Url)> {
     let endpoint = Url::parse(base_url).context("invalid model base URL")?;
-    let loopback = endpoint.host_str().is_some_and(|host| {
+    let client = build_client(&endpoint, &[])?;
+    Ok((client, endpoint))
+}
+
+fn is_loopback(endpoint: &Url) -> bool {
+    endpoint.host_str().is_some_and(|host| {
         host == "localhost"
             || host
                 .trim_matches(['[', ']'])
                 .parse::<IpAddr>()
                 .is_ok_and(|ip| ip.is_loopback())
-    });
+    })
+}
+
+/// The HTTP client for `endpoint` with a custom provider's `extra_headers` on every request.
+/// Header values may carry credentials, so they are marked sensitive and never shown in errors.
+pub(super) fn build_client(endpoint: &Url, extra_headers: &[(String, String)]) -> Result<Client> {
+    let loopback = is_loopback(endpoint);
+    let mut headers = reqwest::header::HeaderMap::new();
+    for (name, value) in extra_headers {
+        let name = reqwest::header::HeaderName::from_bytes(name.trim().as_bytes())
+            .map_err(|_| anyhow::anyhow!("invalid extra_headers name"))?;
+        let mut value = reqwest::header::HeaderValue::from_str(value)
+            .map_err(|_| anyhow::anyhow!("invalid extra_headers value"))?;
+        value.set_sensitive(true);
+        headers.insert(name, value);
+    }
     ensure!(
         endpoint.host().is_some()
             && (endpoint.scheme() == "https" || (endpoint.scheme() == "http" && loopback))
@@ -353,14 +379,15 @@ fn model_endpoint(base_url: &str) -> Result<(Client, Url)> {
             && endpoint.fragment().is_none(),
         "use an HTTPS base URL or loopback HTTP, without embedded credentials, query, or fragment"
     );
-    let builder = Client::builder().redirect(reqwest::redirect::Policy::none());
-    let client = if loopback {
+    let builder = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .default_headers(headers);
+    Ok(if loopback {
         builder.no_proxy()
     } else {
         builder
     }
-    .build()?;
-    Ok((client, endpoint))
+    .build()?)
 }
 
 /// A transport error typed the way upstream's classifier reads it: timeouts, TLS certificate

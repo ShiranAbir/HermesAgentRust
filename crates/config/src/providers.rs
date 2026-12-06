@@ -1,0 +1,334 @@
+//! `providers:` / `custom_providers:` entries (`hermes_cli/config_providers.py`
+//! `get_compatible_custom_providers`, `runtime_provider_custom._get_named_custom_provider`).
+//!
+//! Only the endpoint fields a model route needs are read: address, credential declaration
+//! (`api_key`, `key_env`), wire `api_mode`, default model and `extra_headers`. Resolution of the
+//! credential values themselves belongs to the caller, so this module never touches the
+//! environment.
+
+use saphyr::{Scalar, Yaml};
+
+use crate::yaml::{field, scalar};
+
+/// A normalized custom provider entry, in the legacy `custom_providers` shape.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CustomProvider {
+    /// Display name (`name:`, else the `providers:` key).
+    pub name: String,
+    /// The `providers:` mapping key; `None` for a legacy list entry.
+    pub provider_key: Option<String>,
+    pub base_url: String,
+    pub api_key: Option<String>,
+    /// Environment variable that holds the key (`key_env` / `api_key_env`).
+    pub key_env: Option<String>,
+    /// `api_mode` / `transport`, as written.
+    pub api_mode: Option<String>,
+    /// `model` / `default_model`.
+    pub model: Option<String>,
+    /// `extra_headers`; values may carry credentials and must never be logged.
+    pub extra_headers: Vec<(String, String)>,
+    /// A `key_cmd` is declared (the port never runs it, but it counts as a declared credential).
+    pub key_cmd: bool,
+}
+
+/// What `custom_providers:` / `providers:` contributed to a profile.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CustomProviders {
+    /// `providers:` entries first, then the legacy list, deduplicated as upstream does.
+    pub entries: Vec<CustomProvider>,
+    /// `custom_providers` is a mapping: upstream warns and resolves no legacy entry.
+    pub legacy_is_mapping: bool,
+}
+
+const CAMEL: [(&str, &str); 6] = [
+    ("apiKey", "api_key"),
+    ("baseUrl", "base_url"),
+    ("apiMode", "api_mode"),
+    ("keyEnv", "key_env"),
+    ("apiKeyEnv", "key_env"),
+    ("defaultModel", "default_model"),
+];
+
+/// A string-valued field by canonical name, falling back to its camelCase spelling.
+fn setting(entry: &Yaml<'_>, name: &str) -> Option<String> {
+    let text = |key: &str| match field(entry, key).and_then(scalar)? {
+        Scalar::String(value) => Some(value.trim().to_owned()),
+        _ => None,
+    };
+    let canonical = text(name).filter(|value| !value.is_empty());
+    if canonical.is_some() {
+        return canonical;
+    }
+    CAMEL
+        .iter()
+        .filter(|(_, snake)| *snake == name)
+        .find_map(|(camel, _)| text(camel).filter(|value| !value.is_empty()))
+}
+
+fn plausible_url(candidate: &str) -> bool {
+    if candidate.contains('{') && candidate.contains('}') {
+        return true;
+    }
+    candidate.split_once("://").is_some_and(|(scheme, rest)| {
+        !scheme.is_empty() && !rest.is_empty() && !rest.starts_with('/')
+    })
+}
+
+/// First usable URL among `base_url` / `url` / `api`.
+fn pick_base_url(entry: &Yaml<'_>) -> Option<String> {
+    ["base_url", "url", "api"]
+        .iter()
+        .filter_map(|key| setting(entry, key))
+        .find(|candidate| plausible_url(candidate))
+}
+
+fn headers(entry: &Yaml<'_>) -> Vec<(String, String)> {
+    let Some(mapping) = field(entry, "extra_headers").and_then(Yaml::as_mapping) else {
+        return Vec::new();
+    };
+    mapping
+        .iter()
+        .filter_map(|(key, value)| {
+            let Some(Scalar::String(key)) = scalar(key) else {
+                return None;
+            };
+            let value = match scalar(value)? {
+                Scalar::String(value) => value.into_owned(),
+                Scalar::Integer(value) => value.to_string(),
+                Scalar::FloatingPoint(value) => value.into_inner().to_string(),
+                Scalar::Boolean(true) => "True".to_owned(),
+                Scalar::Boolean(false) => "False".to_owned(),
+                Scalar::Null => return None,
+            };
+            Some((key.into_owned(), value))
+        })
+        .collect()
+}
+
+fn normalize(entry: &Yaml<'_>, provider_key: Option<&str>) -> Option<CustomProvider> {
+    entry.as_mapping()?;
+    let base_url = pick_base_url(entry)?;
+    let name = setting(entry, "name")
+        .or_else(|| provider_key.map(str::to_owned))
+        .filter(|name| !name.is_empty())?;
+    Some(CustomProvider {
+        name,
+        provider_key: provider_key.map(str::to_owned),
+        base_url,
+        api_key: setting(entry, "api_key"),
+        key_env: setting(entry, "key_env").or_else(|| setting(entry, "api_key_env")),
+        api_mode: setting(entry, "api_mode").or_else(|| setting(entry, "transport")),
+        model: setting(entry, "model").or_else(|| setting(entry, "default_model")),
+        extra_headers: headers(entry),
+        key_cmd: setting(entry, "key_cmd").is_some(),
+    })
+}
+
+/// `providers.<name>.enabled: false` hides an entry.
+fn enabled(entry: &Yaml<'_>) -> bool {
+    match field(entry, "enabled").and_then(scalar) {
+        Some(Scalar::Boolean(value)) => value,
+        Some(Scalar::String(value)) => !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "false" | "no" | "off" | "0"
+        ),
+        _ => true,
+    }
+}
+
+fn lower(text: &str) -> String {
+    text.trim().to_lowercase()
+}
+
+fn url_identity(url: &str) -> String {
+    lower(url.trim().trim_end_matches('/'))
+}
+
+pub(crate) fn parse(root: &Yaml<'_>) -> CustomProviders {
+    let mut candidates = Vec::new();
+    let mut legacy_is_mapping = false;
+    // Runtime lookup scans `providers:` ahead of the legacy list.
+    if let Some(mapping) = field(root, "providers").and_then(Yaml::as_mapping) {
+        for (key, value) in mapping {
+            let key = match scalar(key) {
+                Some(Scalar::String(key)) => key.trim().to_owned(),
+                Some(Scalar::Integer(key)) => key.to_string(),
+                _ => continue,
+            };
+            if key.is_empty() || !enabled(value) {
+                continue;
+            }
+            candidates.extend(normalize(value, Some(&key)));
+        }
+    }
+    match field(root, "custom_providers") {
+        Some(node) if node.as_mapping().is_some() => legacy_is_mapping = true,
+        Some(node) => {
+            if let Some(sequence) = node.as_sequence() {
+                candidates.extend(sequence.iter().filter_map(|entry| normalize(entry, None)));
+            }
+        }
+        None => {}
+    }
+    let mut entries: Vec<CustomProvider> = Vec::new();
+    for entry in candidates {
+        let key = entry.provider_key.as_deref().map(lower).unwrap_or_default();
+        let url = url_identity(&entry.base_url);
+        let name = lower(&entry.name);
+        let model = entry.model.as_deref().map(lower).unwrap_or_default();
+        let duplicate = entries.iter().any(|seen| {
+            let seen_key = seen.provider_key.as_deref().map(lower).unwrap_or_default();
+            (!key.is_empty() && seen_key == key)
+                || (!name.is_empty()
+                    && !url.is_empty()
+                    && lower(&seen.name) == name
+                    && url_identity(&seen.base_url) == url
+                    && seen.model.as_deref().map(lower).unwrap_or_default() == model)
+        });
+        if !duplicate {
+            entries.push(entry);
+        }
+    }
+    CustomProviders {
+        entries,
+        legacy_is_mapping,
+    }
+}
+
+/// Every spelling accepted for one endpoint (`custom_provider_aliases`).
+fn aliases(display_name: &str, provider_key: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for value in [display_name, provider_key] {
+        let raw = lower(value);
+        if raw.is_empty() {
+            continue;
+        }
+        let normalized = raw.replace(' ', "-");
+        out.push(raw);
+        out.push(normalized.clone());
+        out.push(slug(&normalized));
+        if let Some(suffix) = normalized.strip_prefix("custom:")
+            && !suffix.is_empty()
+        {
+            out.push(suffix.to_owned());
+            out.push(format!("custom:{normalized}"));
+        }
+    }
+    out
+}
+
+fn slug(normalized: &str) -> String {
+    if normalized.starts_with("custom:") {
+        normalized.to_owned()
+    } else {
+        format!("custom:{normalized}")
+    }
+}
+
+/// A provider name as the runtime compares it.
+pub fn normalize_name(value: &str) -> String {
+    lower(value).replace(' ', "-")
+}
+
+impl CustomProviders {
+    /// The entry a named provider routes through, or `None`.
+    ///
+    /// `builtin` is true when `requested` is a canonical built-in provider name: only a
+    /// `providers:` entry under that exact key may claim it, and legacy entries never do. A bare
+    /// `custom` or `custom:<name>` is never shadowed.
+    pub fn find(&self, requested: &str, builtin: bool) -> Option<&CustomProvider> {
+        let wanted = normalize_name(requested);
+        if wanted.is_empty() || wanted == "auto" {
+            return None;
+        }
+        let shadowed = builtin && wanted != "custom" && !wanted.starts_with("custom:");
+        let matches = |entry: &&CustomProvider| {
+            let key = entry.provider_key.as_deref().unwrap_or("");
+            if shadowed {
+                return normalize_name(key) == wanted;
+            }
+            aliases(&entry.name, key).contains(&wanted)
+        };
+        if let Some(found) = self
+            .entries
+            .iter()
+            .filter(|entry| entry.provider_key.is_some())
+            .find(matches)
+        {
+            return Some(found);
+        }
+        if shadowed {
+            return None;
+        }
+        self.entries
+            .iter()
+            .filter(|entry| entry.provider_key.is_none())
+            .find(matches)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::model::ModelConfig;
+
+    fn parse(yaml: &str) -> super::CustomProviders {
+        ModelConfig::parse(yaml).unwrap().custom_providers
+    }
+
+    #[test]
+    fn reads_legacy_list_and_providers_dict_in_lookup_order() {
+        let found = parse(
+            "custom_providers:\n  - name: My Box\n    base_url: http://127.0.0.1:1/v1\n    api_key_env: BOX_KEY\n    transport: responses\n    model: m1\n    extra_headers: {X-A: b, X-N: 3}\nproviders:\n  fast:\n    api: http://127.0.0.1:2/v1\n    default_model: m2\n    key_cmd: echo hi\n  off:\n    api: http://127.0.0.1:3/v1\n    enabled: false\n",
+        );
+        let names: Vec<_> = found.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["fast", "My Box"]);
+        let legacy = &found.entries[1];
+        assert_eq!(legacy.key_env.as_deref(), Some("BOX_KEY"));
+        assert_eq!(legacy.api_mode.as_deref(), Some("responses"));
+        assert_eq!(
+            legacy.extra_headers,
+            [("X-A".into(), "b".into()), ("X-N".into(), "3".into())]
+        );
+        assert!(found.entries[0].key_cmd);
+        assert_eq!(found.entries[0].model.as_deref(), Some("m2"));
+    }
+
+    #[test]
+    fn drops_entries_without_a_usable_name_or_url_and_flags_a_mapping() {
+        let found = parse(
+            "custom_providers:\n  - name: a\n  - base_url: http://x/v1\n  - name: b\n    base_url: nonsense\n  - name: c\n    baseUrl: https://c.test/v1\n    apiKey: k\n",
+        );
+        assert_eq!(found.entries.len(), 1);
+        assert_eq!(found.entries[0].api_key.as_deref(), Some("k"));
+        assert!(parse("custom_providers: {a: 1}").legacy_is_mapping);
+        assert!(parse("custom_providers: {a: 1}").entries.is_empty());
+    }
+
+    #[test]
+    fn deduplicates_by_key_and_by_name_url_model() {
+        let found = parse(
+            "custom_providers:\n  - {name: A, base_url: 'http://h/v1/', model: m}\n  - {name: a, base_url: 'http://H/v1', model: M}\n  - {name: a, base_url: 'http://h/v1', model: other}\nproviders:\n  k: {base_url: 'http://k/v1'}\n  K: {base_url: 'http://k2/v1'}\n",
+        );
+        assert_eq!(found.entries.len(), 3);
+    }
+
+    #[test]
+    fn finds_by_alias_and_lets_only_keyed_entries_claim_builtins() {
+        let found = parse(
+            "custom_providers:\n  - {name: My Box, base_url: 'http://l/v1'}\n  - {name: openai, base_url: 'http://legacy/v1'}\nproviders:\n  Work: {base_url: 'http://w/v1'}\n",
+        );
+        for name in ["my box", "my-box", "custom:my-box", "CUSTOM:My Box"] {
+            assert_eq!(found.find(name, false).unwrap().name, "My Box", "{name}");
+        }
+        assert_eq!(found.find("custom:work", false).unwrap().name, "Work");
+        assert!(found.find("auto", false).is_none());
+        assert!(found.find("", false).is_none());
+        // A legacy entry never claims a canonical built-in; a keyed one does.
+        assert!(found.find("openai", true).is_none());
+        assert_eq!(
+            found.find("openai", false).unwrap().base_url,
+            "http://legacy/v1"
+        );
+        assert_eq!(found.find("work", true).unwrap().name, "Work");
+    }
+}

@@ -1,0 +1,193 @@
+//! Named custom providers (`providers:` / `custom_providers:` config entries) as a model route.
+//!
+//! Mirrors upstream `runtime_provider_custom._get_named_custom_provider` and
+//! `auxiliary_client._resolve_named_custom_branch`: an explicit base URL or key composes over the
+//! entry's, the entry's own `api_key` / `key_env` supplies the credential (a placeholder inline
+//! key never hides `key_env`), and a route with no resolvable credential carries upstream's
+//! `no-key-required` placeholder with a warning. Credentials resolve through
+//! `credentials::secret` (the selected profile's `.env`, then the process environment).
+//! A configured `key_cmd` is never run: the port has no command token source.
+
+use anyhow::Result;
+use hermes_config::model::ModelConfig;
+use hermes_config::providers::{CustomProvider, CustomProviders};
+
+use crate::ApiMode;
+use crate::credentials;
+use crate::model::ChatModel;
+
+/// Names of the built-in direct providers; only a keyed `providers:` entry may take one over.
+const BUILTIN_NAMES: [&str; 3] = ["openai", "anthropic", "openrouter"];
+
+/// The credential upstream sends when a named custom provider declares none.
+const PLACEHOLDER_KEY: &str = "no-key-required";
+
+const PLACEHOLDER_SECRETS: [&str; 11] = [
+    "*",
+    "**",
+    "***",
+    "changeme",
+    "your_api_key",
+    "your_api_key_here",
+    "your-api-key",
+    "placeholder",
+    "example",
+    "dummy",
+    "null",
+];
+
+/// A resolved custom-provider route.
+#[derive(Debug)]
+pub struct Route {
+    pub provider: String,
+    pub base_url: String,
+    pub model: Option<String>,
+    pub mode: ApiMode,
+    pub key: String,
+    pub headers: Vec<(String, String)>,
+}
+
+/// `has_usable_secret`: not blank, at least four characters, and not a shipped placeholder.
+fn usable_secret(value: &str) -> bool {
+    let cleaned = value.trim();
+    let lowered = cleaned.to_ascii_lowercase();
+    let squeezed: String = lowered
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '-' | '_'))
+        .collect();
+    let placeholder_prefix = ["sk-", "ghp_", "hf_"].iter().any(|prefix| {
+        lowered
+            .strip_prefix(prefix)
+            .is_some_and(|tail| !tail.is_empty() && tail.chars().all(|c| c == 'x'))
+    });
+    cleaned.len() >= 4
+        && lowered != "none"
+        && !PLACEHOLDER_SECRETS.contains(&lowered.as_str())
+        && !(lowered.starts_with("your_") && lowered.ends_with("_here"))
+        && !placeholder_prefix
+        && !(squeezed.chars().all(|c| c == 'x'))
+}
+
+/// The entry `name` selects, if any. Built-in names defer to the built-in unless a keyed
+/// `providers:` entry spells the name.
+pub fn find<'a>(providers: &'a CustomProviders, name: &str) -> Option<&'a CustomProvider> {
+    let builtin = BUILTIN_NAMES.contains(&hermes_config::providers::normalize_name(name).as_str());
+    if providers.legacy_is_mapping {
+        eprintln!(
+            "Warning: custom_providers in config.yaml is a dict, not a list. Each entry must be prefixed with '-' in YAML. Run 'hermes doctor' for details."
+        );
+    }
+    providers.find(name, builtin)
+}
+
+/// The entry's own credential: inline `api_key`, then `key_env` (which wins over an unusable
+/// inline value), else the placeholder.
+fn entry_key(entry: &CustomProvider) -> String {
+    let mut key = entry.api_key.clone().unwrap_or_default();
+    if let Some(variable) = &entry.key_env
+        && !usable_secret(&key)
+    {
+        match credentials::secret(variable) {
+            Some(value) => key = value,
+            None => eprintln!(
+                "Warning: custom provider '{}': key_env {variable} is set but the variable is empty/unset - unless another credential is configured for it, the request carries the placeholder {PLACEHOLDER_KEY} and the endpoint will reject it",
+                entry.name
+            ),
+        }
+    }
+    if key.is_empty() {
+        eprintln!(
+            "Warning: resolve_provider_client: named custom provider '{}' has no resolvable api_key; request will be sent with placeholder {PLACEHOLDER_KEY} and will 401 on auth-required endpoints",
+            entry.name
+        );
+        return PLACEHOLDER_KEY.to_owned();
+    }
+    key
+}
+
+/// Resolve `entry` into a route. `explicit_*` values come from the caller (a CLI flag or an
+/// `auxiliary.<task>` setting) and win over the entry's own.
+pub fn route(
+    entry: &CustomProvider,
+    explicit_base_url: Option<&str>,
+    explicit_key: Option<String>,
+    explicit_mode: Option<ApiMode>,
+    explicit_mode_text: Option<&str>,
+) -> Route {
+    let base_url = explicit_base_url
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .unwrap_or(&entry.base_url)
+        .trim_end_matches('/')
+        .to_owned();
+    let key = explicit_key
+        .filter(|key| !key.trim().is_empty())
+        .unwrap_or_else(|| entry_key(entry));
+    // An unrecognised `api_mode` is ignored, like upstream's `_parse_api_mode`, so the URL decides.
+    let configured =
+        |text: Option<&str>| text.and_then(|text| ApiMode::configured(Some(text)).ok());
+    let mode = explicit_mode
+        .or_else(|| configured(explicit_mode_text))
+        .or_else(|| configured(entry.api_mode.as_deref()))
+        .unwrap_or_else(|| ApiMode::infer_from_url(&base_url));
+    Route {
+        provider: entry.name.clone(),
+        base_url,
+        model: entry.model.clone(),
+        mode,
+        key,
+        headers: entry.extra_headers.clone(),
+    }
+}
+
+/// The route `model.provider` names when it selects a custom entry, with the caller's explicit
+/// `--base-url` and `--api-mode` composed over it. Anything else (unset, `auto`, a built-in or
+/// an unknown name) leaves the plain `model.base_url` route in charge.
+pub fn main_route(
+    config: &ModelConfig,
+    explicit_base_url: Option<&str>,
+    explicit_mode: Option<ApiMode>,
+) -> Option<Route> {
+    let entry = find(&config.custom_providers, config.provider.as_deref()?)?;
+    Some(route(entry, explicit_base_url, None, explicit_mode, None))
+}
+
+/// Give `model` the route's credential and `extra_headers`.
+pub fn finish(model: ChatModel, route: &Route) -> Result<ChatModel> {
+    let key = route.key.clone();
+    Ok(match model {
+        ChatModel::Completions(inner) => {
+            ChatModel::Completions(inner.with_api_key(key).with_extra_headers(&route.headers)?)
+        }
+        ChatModel::Messages(inner) => ChatModel::Messages(
+            inner
+                .with_api_key(&key)?
+                .with_extra_headers(&route.headers)?,
+        ),
+        ChatModel::Responses(inner) => {
+            ChatModel::Responses(inner.with_api_key(key).with_extra_headers(&route.headers)?)
+        }
+        other => other,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::usable_secret;
+
+    #[test]
+    fn rejects_blank_short_and_placeholder_secrets() {
+        for bad in [
+            "",
+            "abc",
+            "changeme",
+            "None",
+            "sk-xxxx",
+            "your_key_here",
+            "xxxx-xxxx",
+        ] {
+            assert!(!usable_secret(bad), "{bad}");
+        }
+        assert!(usable_secret("sk-live-abc123"));
+    }
+}

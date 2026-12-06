@@ -7,6 +7,7 @@
 //! provider's standard variable, then the adapter's ambient `HERMES_*_API_KEY`.
 
 use hermes_config::model::{AuxiliaryRoute, CompressionConfig};
+use hermes_config::providers::{CustomProvider, CustomProviders};
 
 use crate::ApiMode;
 use crate::credentials;
@@ -29,11 +30,16 @@ const NAMED_PROVIDERS: [(&str, &str, &str); 3] = [
 
 /// Apply the profile's `auxiliary.compression` to `model`: the main-route summary model, or the
 /// task's own endpoint.
-pub fn apply(model: ChatModel, main_model: &str, config: &CompressionConfig) -> ChatModel {
+pub fn apply(
+    model: ChatModel,
+    main_model: &str,
+    config: &CompressionConfig,
+    providers: &CustomProviders,
+) -> ChatModel {
     let route = config
         .auxiliary
         .as_ref()
-        .and_then(|route| resolve(route, main_model));
+        .and_then(|route| resolve(route, main_model, providers));
     model
         .with_summary_model(config.summary_model.clone())
         .with_auxiliary(route)
@@ -42,8 +48,15 @@ pub fn apply(model: ChatModel, main_model: &str, config: &CompressionConfig) -> 
 /// The model for `route` and the provider label its usage is billed under. A route that does not
 /// resolve (an unknown provider name, an unusable URL) is ignored, so summaries stay on the main
 /// model as upstream's unresolved-provider fallback does.
-fn resolve(route: &AuxiliaryRoute, main_model: &str) -> Option<(ChatModel, String)> {
+fn resolve(
+    route: &AuxiliaryRoute,
+    main_model: &str,
+    providers: &CustomProviders,
+) -> Option<(ChatModel, String)> {
     let provider = route.provider.as_deref();
+    if let Some(entry) = provider.and_then(|name| crate::providers::find(providers, name)) {
+        return resolve_custom(route, main_model, entry);
+    }
     let named = provider.and_then(|name| NAMED_PROVIDERS.iter().find(|entry| entry.0 == name));
     let base_url = match (&route.base_url, named) {
         (Some(url), _) => url.clone(),
@@ -91,4 +104,44 @@ fn resolve(route: &AuxiliaryRoute, main_model: &str) -> Option<(ChatModel, Strin
     };
     let label = provider.map_or_else(|| "custom".to_owned(), str::to_owned);
     Some((chat, label))
+}
+
+/// A route naming a `providers:` / `custom_providers:` entry: the route's own `base_url`, key and
+/// `api_mode` compose over the entry's, which supplies whatever the route leaves blank
+/// (`_resolve_named_custom_branch`). The route's `key_env` outranks the entry's own credential.
+fn resolve_custom(
+    route: &AuxiliaryRoute,
+    main_model: &str,
+    entry: &CustomProvider,
+) -> Option<(ChatModel, String)> {
+    let key = route
+        .api_key
+        .clone()
+        .or_else(|| route.key_env.as_deref().and_then(credentials::secret));
+    let resolved = crate::providers::route(
+        entry,
+        route.base_url.as_deref(),
+        key,
+        None,
+        route.api_mode.as_deref(),
+    );
+    let model = route
+        .model
+        .clone()
+        .or_else(|| resolved.model.clone())
+        .unwrap_or_else(|| main_model.to_owned());
+    let base_url = &resolved.base_url;
+    let chat = match resolved.mode {
+        ApiMode::ChatCompletions => ChatModel::Completions(
+            Completions::with_system_prompt(base_url, model, false, Vec::new(), None).ok()?,
+        ),
+        ApiMode::AnthropicMessages => ChatModel::Messages(
+            Messages::with_system_prompt(base_url, model, false, Vec::new(), None).ok()?,
+        ),
+        ApiMode::CodexResponses => ChatModel::Responses(
+            Responses::with_system_prompt(base_url, model, false, Vec::new(), None).ok()?,
+        ),
+    };
+    let chat = crate::providers::finish(chat, &resolved).ok()?;
+    Some((chat, resolved.provider))
 }
