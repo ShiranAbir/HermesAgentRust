@@ -840,6 +840,7 @@ async fn prepare_gateway_turn(
         approval: None,
     };
     let reasoning = config.reasoning_for_model(&model_name);
+    let main_model_name = model_name.clone();
     let model = match mode {
         ApiMode::ChatCompletions => ChatModel::Completions(Completions::with_system_prompt(
             &base_url,
@@ -868,8 +869,8 @@ async fn prepare_gateway_turn(
             )?
             .with_reasoning(reasoning),
         ),
-    }
-    .with_summary_model(config.compression.summary_model.clone());
+    };
+    let model = crate::auxiliary::apply(model, &main_model_name, &config.compression);
     if let Some(stream) = stream {
         let grants = hermes_sqlite::SqliteApprovalGrants::open(profile_root.to_path_buf())
             .await

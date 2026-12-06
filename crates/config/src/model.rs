@@ -25,8 +25,25 @@ pub struct CompressionConfig {
     pub protect_last_n: Option<usize>,
     pub abort_on_summary_failure: Option<bool>,
     /// `auxiliary.compression.model` on the main route (provider `auto`, no `base_url` or
-    /// `api_key`): the distinct summary model. Other routes are not ported and leave it unset.
+    /// `api_key`): the distinct summary model.
     pub summary_model: Option<String>,
+    /// `auxiliary.compression` when it names its own endpoint (a non-`auto` provider, a
+    /// `base_url` or an `api_key`).
+    pub auxiliary: Option<AuxiliaryRoute>,
+}
+
+/// A task's own endpoint from `auxiliary.<task>.{provider,model,base_url,api_key,key_env,
+/// api_mode}` (`_resolve_task_provider_model`). Every field is trimmed; empty is unset.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AuxiliaryRoute {
+    /// Lower-cased provider name; never `auto`.
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub base_url: Option<String>,
+    pub api_key: Option<String>,
+    /// Name of the environment variable that holds the key (`key_env` / `api_key_env`).
+    pub key_env: Option<String>,
+    pub api_mode: Option<String>,
 }
 
 /// `prompt_caching.cache_ttl` (`agent_init._init_prompt_cache_config`).
@@ -97,11 +114,41 @@ fn parse_summary_model(root: &Yaml<'_>) -> Option<String> {
     setting("model").map(|model| model.trim().to_owned())
 }
 
+/// The own-endpoint route of `auxiliary.compression`, when it has one.
+fn parse_auxiliary_route(root: &Yaml<'_>) -> Option<AuxiliaryRoute> {
+    let route = field(field(root, "auxiliary")?, "compression")?;
+    let setting = |key: &str| {
+        field(route, key)
+            .and_then(text)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    };
+    let provider = setting("provider")
+        .map(|provider| provider.to_ascii_lowercase())
+        .filter(|provider| provider != "auto");
+    let base_url = setting("base_url");
+    let api_key = setting("api_key");
+    if provider.is_none() && base_url.is_none() && api_key.is_none() {
+        return None;
+    }
+    let model = setting("model").filter(|model| !model.eq_ignore_ascii_case("auto"));
+    Some(AuxiliaryRoute {
+        provider,
+        model,
+        base_url,
+        api_key,
+        key_env: setting("key_env").or_else(|| setting("api_key_env")),
+        api_mode: setting("api_mode"),
+    })
+}
+
 fn parse_compression(root: &Yaml<'_>) -> CompressionConfig {
     let summary_model = parse_summary_model(root);
+    let auxiliary = parse_auxiliary_route(root);
     let Some(section) = field(root, "compression") else {
         return CompressionConfig {
             summary_model,
+            auxiliary,
             ..CompressionConfig::default()
         };
     };
@@ -129,6 +176,7 @@ fn parse_compression(root: &Yaml<'_>) -> CompressionConfig {
             _ => None,
         },
         summary_model,
+        auxiliary,
     }
 }
 
@@ -613,6 +661,29 @@ mod tests {
             None
         );
         assert_eq!(parse("model: m"), None);
+    }
+
+    #[test]
+    fn reads_the_auxiliary_compression_route() {
+        let parse = |yaml: &str| ModelConfig::parse(yaml).unwrap().compression.auxiliary;
+        assert_eq!(parse("auxiliary: {compression: {model: cheap}}"), None);
+        assert_eq!(parse("auxiliary: {compression: {provider: auto}}"), None);
+        let route = parse(
+            "auxiliary:\n  compression:\n    provider: OpenRouter\n    model: cheap\n    base_url: ' http://x/v1 '\n    key_env: K\n    api_mode: responses\n",
+        )
+        .unwrap();
+        assert_eq!(route.provider.as_deref(), Some("openrouter"));
+        assert_eq!(route.model.as_deref(), Some("cheap"));
+        assert_eq!(route.base_url.as_deref(), Some("http://x/v1"));
+        assert_eq!(route.key_env.as_deref(), Some("K"));
+        assert_eq!(route.api_mode.as_deref(), Some("responses"));
+        assert_eq!(
+            parse("auxiliary: {compression: {api_key: sk}}")
+                .unwrap()
+                .api_key
+                .as_deref(),
+            Some("sk")
+        );
     }
 
     #[test]

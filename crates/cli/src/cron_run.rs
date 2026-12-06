@@ -304,7 +304,8 @@ pub(crate) fn build_model(
     let mode = ApiMode::resolve(None, config.api_mode.as_deref(), base_url)?;
     let definitions = tools.definitions()?;
     let system = tools.system_prompt(profiles::read_soul(root)?);
-    Ok(match mode {
+    let main_model_name = model.clone();
+    let built = match mode {
         ApiMode::ChatCompletions => ChatModel::Completions(Completions::with_system_prompt(
             base_url,
             model,
@@ -320,8 +321,12 @@ pub(crate) fn build_model(
             Responses::with_system_prompt(base_url, model, false, definitions, system)?
                 .with_reasoning(reasoning),
         ),
-    }
-    .with_summary_model(config.compression.summary_model.clone()))
+    };
+    Ok(crate::auxiliary::apply(
+        built,
+        &main_model_name,
+        &config.compression,
+    ))
 }
 
 /// Run one prompt turn under an already-held claim. The outer error means the turn never

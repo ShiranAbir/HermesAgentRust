@@ -41,6 +41,50 @@ impl ChatModel {
     }
 }
 
+/// A resolved `auxiliary.<task>` endpoint: the model that answers that task's calls, with the
+/// provider label its usage is billed under.
+pub(super) struct Auxiliary {
+    pub(super) model: ChatModel,
+    pub(super) provider: String,
+}
+
+impl ChatModel {
+    /// Send compaction summaries to their own endpoint (`auxiliary.compression` with a provider,
+    /// `base_url` or `api_key`), with one retry on the main model when it fails.
+    #[must_use]
+    pub fn with_auxiliary(mut self, route: Option<(ChatModel, String)>) -> Self {
+        let Some((model, provider)) = route else {
+            return self;
+        };
+        let slot = match &mut self {
+            Self::Fixture(_) => return self,
+            Self::Completions(inner) => &mut inner.auxiliary,
+            Self::Messages(inner) => &mut inner.auxiliary,
+            Self::Responses(inner) => &mut inner.auxiliary,
+        };
+        *slot = Some(Box::new(Auxiliary { model, provider }));
+        self
+    }
+
+    fn auxiliary(&self) -> Option<&Auxiliary> {
+        match self {
+            Self::Fixture(_) => None,
+            Self::Completions(model) => model.auxiliary.as_deref(),
+            Self::Messages(model) => model.auxiliary.as_deref(),
+            Self::Responses(model) => model.auxiliary.as_deref(),
+        }
+    }
+
+    fn auxiliary_mut(&mut self) -> Option<&mut Auxiliary> {
+        match self {
+            Self::Fixture(_) => None,
+            Self::Completions(model) => model.auxiliary.as_deref_mut(),
+            Self::Messages(model) => model.auxiliary.as_deref_mut(),
+            Self::Responses(model) => model.auxiliary.as_deref_mut(),
+        }
+    }
+}
+
 pub enum ChatModel {
     Fixture(FixtureModel),
     Completions(Completions),
@@ -58,6 +102,7 @@ pub struct Completions {
     system_prompt: Option<String>,
     reasoning_route: reasoning_replay::ChatRoute,
     summary_model: Option<String>,
+    pub(super) auxiliary: Option<Box<Auxiliary>>,
 }
 
 impl Completions {
@@ -97,7 +142,15 @@ impl Completions {
             system_prompt,
             reasoning_route,
             summary_model: None,
+            auxiliary: None,
         })
+    }
+
+    /// Send requests with an explicit API key instead of the ambient one.
+    #[must_use]
+    pub fn with_api_key(mut self, key: String) -> Self {
+        self.key = Some(key);
+        self
     }
 
     /// Route summary calls to `auxiliary.compression.model`; a model equal to the main one is
@@ -629,6 +682,9 @@ impl Model for ChatModel {
     }
 
     fn has_distinct_summary_model(&self) -> bool {
+        if self.auxiliary().is_some() {
+            return true;
+        }
         match self {
             Self::Fixture(_) => false,
             Self::Completions(model) => model.summary_model.is_some(),
@@ -642,6 +698,14 @@ impl Model for ChatModel {
         route: SummaryRoute,
         messages: &[Value],
     ) -> Result<(String, Option<TokenUsage>), AdapterError> {
+        if route == SummaryRoute::Configured
+            && let Some(auxiliary) = self.auxiliary_mut()
+        {
+            return auxiliary
+                .model
+                .summarize_counted_on(SummaryRoute::Configured, messages)
+                .await;
+        }
         match self {
             Self::Fixture(model) => Ok((model.summarize(messages).await?, None)),
             Self::Completions(model) => model.summarize(route, messages).await,
@@ -654,6 +718,13 @@ impl Model for ChatModel {
         &self,
         route: SummaryRoute,
     ) -> Option<hermes_runtime::pricing::BillingRoute> {
+        if route == SummaryRoute::Configured
+            && let Some(auxiliary) = self.auxiliary()
+        {
+            let mut billing = auxiliary.model.billing_route()?;
+            billing.provider.clone_from(&auxiliary.provider);
+            return Some(billing);
+        }
         match self {
             Self::Fixture(_) => None,
             Self::Completions(model) => Some(model.summary_billing_route(route)),
