@@ -1,6 +1,6 @@
 //! `auxiliary.<task>` routing (`agent/auxiliary_client.py::_resolve_task_provider_model`): a
 //! task with its own provider, `base_url` or `api_key` talks to that endpoint instead of the main
-//! one. Only the `compression` task has a caller in the port.
+//! one. The `compression` and `background_review` tasks have callers in the port.
 //!
 //! Keys and `OPENAI_BASE_URL` resolve through the selected profile's `.env` (`credentials`), then the
 //! process environment. The key order is the route's `api_key`, its `key_env` variable, the
@@ -39,7 +39,7 @@ pub fn apply(
     let route = config
         .auxiliary
         .as_ref()
-        .and_then(|route| resolve(route, main_model, providers));
+        .and_then(|route| resolve(route, main_model, providers, Vec::new(), None));
     model
         .with_summary_model(config.summary_model.clone())
         .with_auxiliary(route)
@@ -48,14 +48,19 @@ pub fn apply(
 /// The model for `route` and the provider label its usage is billed under. A route that does not
 /// resolve (an unknown provider name, an unusable URL) is ignored, so summaries stay on the main
 /// model as upstream's unresolved-provider fallback does.
-fn resolve(
+///
+/// `definitions` and `system_prompt` become the client's tool schemas and system prompt; the
+/// compression summary route sends none.
+pub fn resolve(
     route: &AuxiliaryRoute,
     main_model: &str,
     providers: &CustomProviders,
+    definitions: Vec<serde_json::Value>,
+    system_prompt: Option<String>,
 ) -> Option<(ChatModel, String)> {
     let provider = route.provider.as_deref();
     if let Some(entry) = provider.and_then(|name| crate::providers::find(providers, name)) {
-        return resolve_custom(route, main_model, entry);
+        return resolve_custom(route, main_model, entry, definitions, system_prompt);
     }
     let named = provider.and_then(|name| NAMED_PROVIDERS.iter().find(|entry| entry.0 == name));
     let base_url = match (&route.base_url, named) {
@@ -78,8 +83,14 @@ fn resolve(
         .or_else(|| named.and_then(|(_, _, variable)| credentials::secret(variable)));
     let chat = match mode {
         ApiMode::ChatCompletions => {
-            let model =
-                Completions::with_system_prompt(&base_url, model, false, Vec::new(), None).ok()?;
+            let model = Completions::with_system_prompt(
+                &base_url,
+                model,
+                false,
+                definitions,
+                system_prompt,
+            )
+            .ok()?;
             ChatModel::Completions(match key {
                 Some(key) => model.with_api_key(key),
                 None => model,
@@ -87,7 +98,8 @@ fn resolve(
         }
         ApiMode::AnthropicMessages => {
             let model =
-                Messages::with_system_prompt(&base_url, model, false, Vec::new(), None).ok()?;
+                Messages::with_system_prompt(&base_url, model, false, definitions, system_prompt)
+                    .ok()?;
             ChatModel::Messages(match key {
                 Some(key) => model.with_api_key(&key).ok()?,
                 None => model,
@@ -95,7 +107,8 @@ fn resolve(
         }
         ApiMode::CodexResponses => {
             let model =
-                Responses::with_system_prompt(&base_url, model, false, Vec::new(), None).ok()?;
+                Responses::with_system_prompt(&base_url, model, false, definitions, system_prompt)
+                    .ok()?;
             ChatModel::Responses(match key {
                 Some(key) => model.with_api_key(key),
                 None => model,
@@ -113,6 +126,8 @@ fn resolve_custom(
     route: &AuxiliaryRoute,
     main_model: &str,
     entry: &CustomProvider,
+    definitions: Vec<serde_json::Value>,
+    system_prompt: Option<String>,
 ) -> Option<(ChatModel, String)> {
     let key = route
         .api_key
@@ -133,13 +148,16 @@ fn resolve_custom(
     let base_url = &resolved.base_url;
     let chat = match resolved.mode {
         ApiMode::ChatCompletions => ChatModel::Completions(
-            Completions::with_system_prompt(base_url, model, false, Vec::new(), None).ok()?,
+            Completions::with_system_prompt(base_url, model, false, definitions, system_prompt)
+                .ok()?,
         ),
         ApiMode::AnthropicMessages => ChatModel::Messages(
-            Messages::with_system_prompt(base_url, model, false, Vec::new(), None).ok()?,
+            Messages::with_system_prompt(base_url, model, false, definitions, system_prompt)
+                .ok()?,
         ),
         ApiMode::CodexResponses => ChatModel::Responses(
-            Responses::with_system_prompt(base_url, model, false, Vec::new(), None).ok()?,
+            Responses::with_system_prompt(base_url, model, false, definitions, system_prompt)
+                .ok()?,
         ),
     };
     let chat = crate::providers::finish(chat, &resolved).ok()?;

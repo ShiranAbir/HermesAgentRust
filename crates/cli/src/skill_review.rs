@@ -171,7 +171,11 @@ fn approve(profile: &Path, rest: &[&str]) -> String {
     for record in &targets {
         let id = text(record, "id");
         let payload = record.get("payload").cloned().unwrap_or(Value::Null);
-        let reply = SkillManage::apply_pending(profile, &payload);
+        let reply = SkillManage::apply_pending_from(
+            profile,
+            &payload,
+            text(record, "origin") == "background_review",
+        );
         let result: Value = serde_json::from_str(&reply).unwrap_or(Value::Null);
         if result.get("success") == Some(&Value::Bool(true)) {
             discard(profile, id);

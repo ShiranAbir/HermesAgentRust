@@ -262,9 +262,24 @@ Track the port against Nous Research Hermes Agent at
   - [x] Port the built-in `memory` tool (add, patch, remove, batch `operations`) over the
     profile's `memories/MEMORY.md` and `USER.md`, with char limits, duplicate and
     threat scanning, and the frozen prompt snapshot after SOUL.md on all three adapters.
-  - [ ] Finish built-in memory: write-approval gating and staged writes, the
-    background-review delete gate, NFKC folding in the threat scan, external memory
-    providers, `/memory` commands, memory nudges.
+  - [ ] Finish built-in memory: NFKC folding in the threat scan and external memory
+    providers. (Write-approval staging, `/memory` commands, the background-review delete gate
+    and memory nudges are ported; see the background review item below.)
+  - [x] Port the post-turn background review (`agent/background_review.py`) for interactive chat:
+    `memory.nudge_interval` user turns / `skills.creation_nudge_interval` tool iterations
+    (default 10 each, 0 disables), `auxiliary.background_review.{enabled,provider,model,base_url,
+    api_key,key_env,api_mode}` (upstream default on; a route needs provider and model, then the
+    reviewer replays a 24-message digest), upstream's memory, skill and combined review prompts,
+    a detached reviewer restricted to `memory`/`skill_manage`/`skills_list`/`skill_view`, origin
+    `background_review` on staged records (`[auto]` in `/memory` and `/skills pending`), the
+    unattended memory patch/remove gate (always staged), skill delete refusal and
+    read-before-write, background skill writes always scanned and re-scanned on approve, and the
+    `Self-improvement review:` summary. Open: gateway, cron and one-shot runs do not review
+    (upstream skips one-shot; gateway/cron hooks pending), `read_file`/`search_files` for the
+    reviewer, `auxiliary.background_review.{max_input_tokens,extra_tools,reasoning_effort}`,
+    usage attribution to the parent session, queueing a due review while one runs (it is dropped),
+    the curator ownership/pin/lock delete guards (deletes are refused outright), `/refine`,
+    `display.memory_notifications`, and a `/model` switch does not move the reviewer's main route.
   - [x] Persist each session's assembled system prompt, reuse it on resume across the
     CLI, gateway (chat completions, runs) and cron, and import it from Python snapshots.
   - [ ] Port upstream's system-prompt rebuild conditions beyond a missing prompt (runtime
@@ -341,15 +356,14 @@ Track the port against Nous Research Hermes Agent at
   - [x] Offer `skill_manage` (create, targeted and full-rewrite patch, write_file, remove_file,
     delete; atomic batches with rollback; no-follow path and symlink protection; size and
     frontmatter validation; `skills.write_approval` staging; opt-in scan; `SKILLS_GUIDANCE`).
-    Open: curator/background-review guards, usage and audit ledgers, `skills.create_dir` and
+    Open: curator ownership/pin/lock guards, usage and audit ledgers, `skills.create_dir` and
     external roots, the skill linter and `skills_guard` scanner.
   - [x] Review staged skill writes in the interactive CLI: `/skills pending|approve|reject|diff|approval`
     (aliases apply, deny, drop, mode; `all` targets). Approval replays through the validated,
     symlink-safe `skill_manage` path. The gateway answers the same review for a buffered chat message
     `/skills ...` (gate-off notice, unknown-subcommand reply, 3000-char diff truncation).
     `/skills approval on|off` (CLI and gateway) persists `skills.write_approval` (verified after
-    write) and gates the running session live. The gateway answers `/memory ...` the same way (shared memory review; `approval on|off` persisted and read back; upstream has no gate-off notice or diff there). Open: `[auto]` background
-    origin (tag renders; no background reviewer yet), `hermes skills` hub subcommands (upstream has no pending CLI subcommands).
+    write) and gates the running session live. The gateway answers `/memory ...` the same way (shared memory review; `approval on|off` persisted and read back; upstream has no gate-off notice or diff there). Open: `hermes skills` hub subcommands (upstream has no pending CLI subcommands).
   - [x] Offer the profile's `platform_toolsets.cli` (default todo, memory, skills) in interactive `chat`
     when no `--toolset` flag is given. Open: file, terminal and web stay behind explicit flags.
   - [x] Filter the local catalog by source and profile skill enablement.

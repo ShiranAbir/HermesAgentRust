@@ -230,6 +230,8 @@ pub struct Setup {
     pub provider: Option<String>,
     /// `--stream`, kept so a `/model` switch builds the same kind of client.
     pub stream: bool,
+    /// The post-turn background review (`auxiliary.background_review`).
+    pub reviewer: Option<crate::background_review::Reviewer>,
 }
 
 /// Slash command output goes to stdout like upstream's `print`, or to stderr under
@@ -1874,7 +1876,9 @@ pub async fn run(setup: Setup) -> Result<()> {
         json,
         provider,
         stream,
+        reviewer,
     } = setup;
+    let mut reviewer = reviewer;
     let timeout = crate::write_file::prompt_timeout(root.clone()).await;
     let grants = Arc::new(
         SqliteApprovalGrants::open(root.clone())
@@ -1983,6 +1987,10 @@ pub async fn run(setup: Setup) -> Result<()> {
         .await;
         if let Err(error) = result {
             eprintln!("Error: {error:#}");
+        } else if let Some(reviewer) = reviewer.as_mut()
+            && let Ok(messages) = repl.session.load().await
+        {
+            reviewer.after_turn(&messages, repl.model.system_prompt().map(str::to_owned));
         }
         repl.model.set_api_note(None);
         repl.restore_once();
@@ -2008,6 +2016,9 @@ pub async fn run(setup: Setup) -> Result<()> {
                 Err(error) => eprintln!("Could not apply queued session title: {error}"),
             }
         }
+    }
+    if let Some(reviewer) = reviewer.as_mut() {
+        reviewer.finish().await;
     }
     if delete {
         repl.session
