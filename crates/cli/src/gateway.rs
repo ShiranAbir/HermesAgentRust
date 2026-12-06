@@ -277,6 +277,9 @@ async fn chat_completions(
         Err(error) => return chat_request_error(error),
     };
     let streaming = coerce_request_bool(body.get("stream"));
+    if !streaming && let Some(response) = skills_review_reply(&state, &turn, &body) {
+        return response;
+    }
     let session_key = match session_key_header(&headers) {
         Ok(key) => key,
         Err(message) => {
@@ -386,6 +389,39 @@ async fn chat_completions(
         }
         Err(error) => gateway_turn_error(&error),
     }
+}
+
+/// A buffered turn whose message is a `/skills` review command is answered here, as the
+/// upstream gateway answers it before any model turn. The API key is the only identity, so
+/// no per-sender slash gate applies (upstream's is off without `allow_admin_from`).
+fn skills_review_reply(
+    state: &GatewayState,
+    turn: &messages::ChatTurn,
+    body: &Value,
+) -> Option<Response> {
+    let args = turn.user_message.trim().strip_prefix("/skills")?;
+    if !args.is_empty() && !args.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let words: Vec<&str> = args.split_whitespace().collect();
+    let out = crate::skill_review::handle_gateway(&state.profile_root, &words);
+    let model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .unwrap_or(state.model_name.as_ref());
+    Some(
+        Json(json!({
+            "id": format!("chatcmpl-{}", hermes_contracts::SessionId::new_interactive()),
+            "object": "chat.completion",
+            "created": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
+            "model": model,
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": out}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+        }))
+        .into_response(),
+    )
 }
 
 /// The `Idempotency-Key` header as upstream reads it: the first value, unstripped, with
