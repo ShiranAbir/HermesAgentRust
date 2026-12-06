@@ -180,6 +180,23 @@ fn empty_stdin_exits_cleanly_without_a_session() {
 }
 
 #[test]
+fn context_command_shows_read_only_estimate_without_calling_model() {
+    let fixture = Fixture::new("model: {context_length: 4000}\n");
+    let replies = fixture.replies(&[text("unused")]);
+    let output = fixture.run(&replies, false, "/ctx\n/quit\n");
+    let out = stdout(&output);
+    assert!(
+        out.contains("Context window estimate"),
+        "{out}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(out.contains("Estimated usage by category"), "{out}");
+    assert!(out.contains("Conversation"), "{out}");
+    assert!(out.contains("4,000"), "{out}");
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("Session "));
+}
+
+#[test]
 fn once_approves_a_single_write() {
     let fixture = Fixture::new("{}\n");
     let replies = fixture.replies(&[write_call("w", "notes.txt"), text("done")]);
