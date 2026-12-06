@@ -198,6 +198,20 @@ impl Tools {
         }
     }
 
+    /// Run background processes in `registry` (a view scoped to the calling session) instead of
+    /// registries owned by this tool set, so they outlive it.
+    pub fn with_process_registry(mut self, registry: Registry) -> Self {
+        let registry = Arc::new(registry);
+        for tool in &mut self.tools {
+            match tool {
+                Tool::Terminal(terminal) => terminal.use_registry(Arc::clone(&registry)),
+                Tool::Process(process) => *process = Arc::clone(&registry),
+                _ => {}
+            }
+        }
+        self
+    }
+
     /// Resolve unanswerable approvals from `approvals.unattended_mode`, as upstream
     /// does on the API server, instead of `approvals.single_query_mode`.
     pub fn on_unattended_platform(mut self) -> Self {

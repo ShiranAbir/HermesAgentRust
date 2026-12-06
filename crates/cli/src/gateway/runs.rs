@@ -1322,14 +1322,21 @@ async fn execute(
         run_id: run_id.clone(),
         events: prompts,
     };
-    let mut prepared =
-        match prepare_gateway_turn(&state.profile_root, session, Some(setup), &turn).await {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                prepare_failed(&runs, &run_id, &error);
-                return;
-            }
-        };
+    let mut prepared = match prepare_gateway_turn(
+        &state.profile_root,
+        &state.processes,
+        session,
+        Some(setup),
+        &turn,
+    )
+    .await
+    {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            prepare_failed(&runs, &run_id, &error);
+            return;
+        }
+    };
     let calls = Arc::clone(&prepared.tools.calls);
     let results = Arc::clone(&prepared.tools.results);
     let served_model = prepared.model_name.clone();

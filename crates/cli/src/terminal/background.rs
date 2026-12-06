@@ -3,8 +3,9 @@
 //! Ports the behavior of upstream `terminal_backends/process_registry.py` that the
 //! `process_manage` tool exposes: a rolling output buffer, status snapshots, wait, kill, and
 //! pruning. Every process is its own process group, killed through the safe `rustix` API when
-//! the process is killed and when the registry (the session's tool set) is dropped. Crash
-//! recovery checkpoints, retained completed results, notifications and PTYs are gaps recorded
+//! the process is killed and when the root registry is dropped (a CLI session's tool set, or
+//! the gateway at shutdown). The gateway shares one root across requests and hands each
+//! request a view scoped to its session, so ids are per-session. Crash recovery checkpoints, retained completed results, notifications and PTYs are gaps recorded
 //! in the parity ledger.
 
 use std::io;
@@ -102,6 +103,8 @@ struct State {
 
 pub struct Process {
     id: String,
+    /// The conversation that started it (`owner_task_id`); empty when unowned.
+    owner: String,
     command: String,
     cwd: String,
     pid: u32,
@@ -214,19 +217,49 @@ struct Inner {
     processes: Vec<Arc<Process>>,
 }
 
-/// The processes one tool set started. Dropping it kills every process group still alive.
-#[derive(Default)]
+/// A process registry plus the caller identity it acts for.
+///
+/// The root registry owns the processes: dropping it kills every group still alive. A
+/// [`Registry::scoped`] view shares them but only sees, polls, waits on and kills processes its
+/// owner started, as upstream's `session_action_allowed` (a caller with no identity, or a
+/// process with none, is trusted). Dropping a view kills nothing.
 pub struct Registry {
-    inner: Mutex<Inner>,
+    inner: Arc<Mutex<Inner>>,
+    owner: String,
+    kill_on_drop: bool,
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self {
+            inner: Arc::default(),
+            owner: String::new(),
+            kill_on_drop: true,
+        }
+    }
 }
 
 impl Registry {
+    /// A view of the same processes acting for `owner` (a gateway session id).
+    pub fn scoped(&self, owner: &str) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            owner: owner.to_owned(),
+            kill_on_drop: false,
+        }
+    }
+
+    fn allows(&self, process: &Process) -> bool {
+        self.owner.is_empty() || process.owner.is_empty() || self.owner == process.owner
+    }
+
     /// Spawn `command` in its own process group and track it.
     pub fn spawn(&self, command: &str, cwd: &Path) -> io::Result<Arc<Process>> {
         let child = spawn_child(command, cwd)?;
         let (exit, _) = watch::channel(false);
         let pid = child.id().unwrap_or(0);
         let process = Arc::new(Process {
+            owner: self.owner.clone(),
             id: format!("proc_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
             command: command.to_owned(),
             cwd: cwd.display().to_string(),
@@ -260,7 +293,13 @@ impl Registry {
             return None;
         }
         let inner = lock(&self.inner);
-        if let Some(found) = inner.processes.iter().find(|p| p.id == session_id) {
+        let visible = |p: &&Arc<Process>| self.allows(p);
+        if let Some(found) = inner
+            .processes
+            .iter()
+            .filter(visible)
+            .find(|p| p.id == session_id)
+        {
             return Some(Arc::clone(found));
         }
         let query = session_id.trim();
@@ -272,7 +311,11 @@ impl Registry {
         if query.chars().count() - "proc_".len() < MIN_PREFIX_CHARS {
             return None;
         }
-        let mut matches = inner.processes.iter().filter(|p| p.id.starts_with(&query));
+        let mut matches = inner
+            .processes
+            .iter()
+            .filter(visible)
+            .filter(|p| p.id.starts_with(&query));
         let first = matches.next()?;
         matches.next().is_none().then(|| Arc::clone(first))
     }
@@ -280,11 +323,10 @@ impl Registry {
     pub fn list(&self) -> Value {
         let inner = lock(&self.inner);
         // Finished entries first, then running ones, as upstream merges its two stores.
-        let ordered = inner
-            .processes
-            .iter()
+        let mine = || inner.processes.iter().filter(|p| self.allows(p));
+        let ordered = mine()
             .filter(|p| p.exited())
-            .chain(inner.processes.iter().filter(|p| !p.exited()));
+            .chain(mine().filter(|p| !p.exited()));
         let entries: Vec<Value> = ordered
             .map(|process| {
                 let state = lock(&process.state);
@@ -301,7 +343,7 @@ impl Registry {
                     "command": last_chars_front(&process.command, 200),
                     "cwd": process.cwd,
                     "pid": process.pid,
-                    "owner_task_id": "",
+                    "owner_task_id": process.owner,
                     "started_at": started,
                     "uptime_seconds": process.uptime(),
                     "status": if state.exited { "exited" } else { "running" },
@@ -442,7 +484,9 @@ impl Registry {
 
 impl Drop for Registry {
     fn drop(&mut self) {
-        self.kill_all();
+        if self.kill_on_drop {
+            self.kill_all();
+        }
     }
 }
 
@@ -790,6 +834,26 @@ mod tests {
         assert_eq!(waited["output"].as_str().unwrap().chars().count(), 2000);
         assert_eq!(waited["output_cut"], MAX_OUTPUT_CHARS - 2000);
         assert!(waited["output"].as_str().unwrap().ends_with("aaaEND\n"));
+    }
+
+    #[tokio::test]
+    async fn scoped_views_share_processes_but_only_see_their_own() {
+        let root = Registry::default();
+        let alice = root.scoped("alice");
+        let bob = root.scoped("bob");
+        let process = alice.spawn("sleep 30", &cwd()).unwrap();
+        assert_eq!(alice.poll(process.id())["status"], "running");
+        assert_eq!(bob.poll(process.id())["status"], "not_found");
+        assert_eq!(bob.kill(process.id()).await["status"], "not_found");
+        assert_eq!(bob.list()["processes"], json!([]));
+        assert_eq!(alice.list()["processes"][0]["owner_task_id"], "alice");
+        // An identity-free caller is trusted, as upstream's internal plumbing is.
+        assert_eq!(root.poll(process.id())["status"], "running");
+        // Dropping a view kills nothing; the root does.
+        drop(alice);
+        assert!(!process.exited());
+        drop(root);
+        until_exited(&process).await;
     }
 
     #[tokio::test]

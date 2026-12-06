@@ -45,11 +45,21 @@ fn sse(frames: &[Value]) -> String {
 async fn provider(
     replies: Vec<Reply>,
 ) -> (std::net::SocketAddr, tokio::task::JoinHandle<Vec<Value>>) {
+    let count = replies.len();
+    let mut replies = replies.into_iter();
+    provider_with(count, move |_, _| replies.next().expect("scripted reply")).await
+}
+
+/// Serve `count` replies computed from the request index and body.
+async fn provider_with(
+    count: usize,
+    mut reply_for: impl FnMut(usize, &Value) -> Reply + Send + 'static,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<Vec<Value>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let task = tokio::spawn(async move {
-        let mut requests = Vec::new();
-        for reply in replies {
+        let mut requests: Vec<Value> = Vec::new();
+        for _ in 0..count {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut bytes = Vec::new();
             let mut chunk = [0_u8; 4096];
@@ -74,7 +84,9 @@ async fn provider(
                 assert!(read > 0);
                 bytes.extend_from_slice(&chunk[..read]);
             }
-            requests.push(serde_json::from_slice(&bytes[header_end..]).unwrap());
+            let request: Value = serde_json::from_slice(&bytes[header_end..]).unwrap();
+            let reply = reply_for(requests.len(), &request);
+            requests.push(request);
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 reply.content_type,
@@ -848,4 +860,194 @@ async fn streamed_writes_skip_the_prompt_when_the_profile_turns_approvals_off() 
     assert!(approval_events(&seen).is_empty(), "{seen}");
     assert!(gateway.workspace.path().join("out.txt").exists());
     gateway.provider.await.unwrap();
+}
+
+fn tool_results(request: &Value) -> Vec<String> {
+    request["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|message| message["role"] == "tool")
+        .filter_map(|message| message["content"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// The `session_id` of the background process an earlier terminal result in `request` holds.
+fn background_id(request: &Value) -> String {
+    tool_results(request)
+        .iter()
+        .find_map(|content| {
+            let value: Value = serde_json::from_str(content).ok()?;
+            value["session_id"].as_str().map(str::to_owned)
+        })
+        .expect("a background session id in the history")
+}
+
+fn last_tool_result(request: &Value) -> Value {
+    serde_json::from_str(tool_results(request).last().expect("a tool result")).unwrap()
+}
+
+fn process_alive(pid: u64) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+async fn chat(
+    base: &str,
+    session: Option<&str>,
+    text: &str,
+) -> (reqwest::StatusCode, Option<String>) {
+    let mut request = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth(KEY)
+        .json(&json!({"messages":[{"role":"user","content":text}]}));
+    if let Some(session) = session {
+        request = request.header("X-Hermes-Session-Id", session);
+    }
+    let response = request.send().await.unwrap();
+    let status = response.status();
+    let session = response
+        .headers()
+        .get("X-Hermes-Session-Id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    (status, session)
+}
+
+const TERMINAL: &str = "platform_toolsets:\n  api_server:\n    - terminal\n";
+
+#[cfg(unix)]
+#[tokio::test]
+async fn background_processes_outlive_requests_and_are_scoped_to_their_session() {
+    let mode = MODES[0].name;
+    // Requests: 0 start | 2 own poll | 4 other poll | 6 other kill | 8 other list |
+    // 10 own list | 12 own kill; each tool call is followed by a final reply.
+    let mut id = String::new();
+    let (address, task) = provider_with(14, move |index, request| {
+        if index == 2 {
+            id = background_id(request);
+        }
+        match index {
+            0 => tool_call(
+                mode,
+                "terminal",
+                &json!({"command": "sleep 300", "background": true}),
+            ),
+            2 | 4 => tool_call(
+                mode,
+                "process_manage",
+                &json!({"action": "poll", "session_id": id}),
+            ),
+            6 => tool_call(
+                mode,
+                "process_manage",
+                &json!({"action": "kill", "session_id": id}),
+            ),
+            8 | 10 => tool_call(mode, "process_manage", &json!({"action": "list"})),
+            12 => tool_call(
+                mode,
+                "process_manage",
+                &json!({"action": "kill", "session_id": id}),
+            ),
+            _ => final_text(mode, "done"),
+        }
+    })
+    .await;
+    let workspace = tempdir().unwrap();
+    let state = tempdir().unwrap();
+    let (_child, base) = start_gateway(
+        state.path(),
+        workspace.path(),
+        TERMINAL,
+        mode,
+        MODES[0].credential,
+        address,
+    );
+    let (status, owner) = chat(&base, None, "start a server").await;
+    assert_eq!(status, reqwest::StatusCode::OK);
+    let owner = owner.expect("session id header");
+    // Request 2 is a new request (a new Tools set) of the same session: the process is still
+    // there.
+    let (status, _) = chat(&base, Some(&owner), "check it").await;
+    assert_eq!(status, reqwest::StatusCode::OK);
+
+    // Another session is handed the id and cannot poll, kill or list it.
+    let (status, other) = chat(&base, None, "poll the foreign id").await;
+    assert_eq!(status, reqwest::StatusCode::OK);
+    let other = other.expect("session id header");
+    assert_ne!(other, owner);
+    for text in ["kill the foreign id", "list"] {
+        let (status, _) = chat(&base, Some(&other), text).await;
+        assert_eq!(status, reqwest::StatusCode::OK);
+    }
+    let (status, _) = chat(&base, Some(&owner), "list mine").await;
+    assert_eq!(status, reqwest::StatusCode::OK);
+    let (status, _) = chat(&base, Some(&owner), "kill it").await;
+    assert_eq!(status, reqwest::StatusCode::OK);
+
+    let requests = task.await.unwrap();
+    let started = last_tool_result(&requests[1]);
+    let pid = started["pid"].as_u64().expect("pid");
+    assert_eq!(started["exit_code"], 0);
+    let own_poll = last_tool_result(&requests[3]);
+    assert_eq!(own_poll["status"], "running", "{own_poll}");
+    assert_eq!(own_poll["session_id"], started["session_id"]);
+    for index in [5, 7] {
+        let foreign = last_tool_result(&requests[index]);
+        assert_eq!(foreign["status"], "not_found", "{foreign}");
+    }
+    let other_list = last_tool_result(&requests[9]);
+    assert_eq!(other_list["processes"], json!([]), "{other_list}");
+    let own_list = last_tool_result(&requests[11]);
+    assert_eq!(own_list["processes"].as_array().unwrap().len(), 1);
+    assert_eq!(own_list["processes"][0]["owner_task_id"], owner);
+    let killed = last_tool_result(&requests[13]);
+    assert_eq!(killed["status"], "killed", "{killed}");
+    assert!(!process_alive(pid));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn gateway_shutdown_kills_background_processes() {
+    let mode = MODES[0].name;
+    let (address, task) = provider_with(2, move |index, _| match index {
+        0 => tool_call(
+            mode,
+            "terminal",
+            &json!({"command": "sleep 300", "background": true}),
+        ),
+        _ => final_text(mode, "started"),
+    })
+    .await;
+    let workspace = tempdir().unwrap();
+    let state = tempdir().unwrap();
+    let (mut child, base) = start_gateway(
+        state.path(),
+        workspace.path(),
+        TERMINAL,
+        mode,
+        MODES[0].credential,
+        address,
+    );
+    let (status, _) = chat(&base, None, "start a server").await;
+    assert_eq!(status, reqwest::StatusCode::OK);
+    let requests = task.await.unwrap();
+    let pid = last_tool_result(&requests[1])["pid"].as_u64().expect("pid");
+    assert!(process_alive(pid), "the process outlives its request");
+    let status = Command::new("kill")
+        .args(["-TERM", &child.0.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    child.0.wait().unwrap();
+    for _ in 0..50 {
+        if !process_alive(pid) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("background process {pid} survived the gateway");
 }
