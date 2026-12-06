@@ -862,6 +862,7 @@ async fn streamed_writes_skip_the_prompt_when_the_profile_turns_approvals_off() 
     gateway.provider.await.unwrap();
 }
 
+#[cfg(unix)]
 fn tool_results(request: &Value) -> Vec<String> {
     request["messages"]
         .as_array()
@@ -873,6 +874,7 @@ fn tool_results(request: &Value) -> Vec<String> {
 }
 
 /// The `session_id` of the background process an earlier terminal result in `request` holds.
+#[cfg(unix)]
 fn background_id(request: &Value) -> String {
     tool_results(request)
         .iter()
@@ -883,18 +885,23 @@ fn background_id(request: &Value) -> String {
         .expect("a background session id in the history")
 }
 
+#[cfg(unix)]
 fn last_tool_result(request: &Value) -> Value {
     serde_json::from_str(tool_results(request).last().expect("a tool result")).unwrap()
 }
 
+#[cfg(unix)]
 fn process_alive(pid: u64) -> bool {
-    Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+    let output = Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .expect("inspect process state");
+    let state = String::from_utf8_lossy(&output.stdout);
+    let state = state.trim();
+    !state.is_empty() && !state.starts_with('Z')
 }
 
+#[cfg(unix)]
 async fn chat(
     base: &str,
     session: Option<&str>,
@@ -917,6 +924,7 @@ async fn chat(
     (status, session)
 }
 
+#[cfg(unix)]
 const TERMINAL: &str = "platform_toolsets:\n  api_server:\n    - terminal\n";
 
 #[cfg(unix)]
