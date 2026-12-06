@@ -892,14 +892,28 @@ Deliberate or open differences:
 - Lint: the result carries `lint`, a map from each written header path (Add, and Update
   that changed the file) to upstream's `LintResult.to_dict()`: `{"status": "ok",
   "output": ""}` for `.json`, `.yaml`, `.yml`, `.toml` (already parsed fail-closed before
-  the write), else `{"status": "skipped", "message": ...}` with upstream's texts: `No linter
-  for {ext} files`, `No linter available for .py (missing dependency)`, and `{node|npx|go|
-  rustfmt} not available` for `.js`, `.ts`, `.go`, `.rs`. Delete and Move add no entry.
+  the write). `.js`, `.ts`, `.go`, `.rs` run upstream's commands (`node --check`, `npx tsc
+  --noEmit`, `go vet`, `rustfmt --check`, 30 s timeout, stderr merged, exit 124 on timeout)
+  on the written file when the tool is on `PATH`; `.py` runs `ast.parse` through
+  `python3`/`python`. Upstream's skipped texts apply only when the tool is absent (`{tool}
+  not available`, `No linter available for .py (missing dependency)`, `No linter for {ext}
+  files`), when a tool says it cannot run (`{tool} not usable: ...`), or when a project
+  `tsconfig.json` is an ancestor of a `.ts` file. A failed Python lint with known pre-write
+  text reports only new lines (`New lint errors introduced by this edit ...`) or the
+  `Pre-existing lint errors` message. Delete and Move add no entry.
+- `write_file` and the single-file `patch` results carry `lint` (one dict, as upstream's
+  `WriteResult.lint` / `PatchResult.lint`). Upstream lints the path exactly as given
+  (raw); the Rust linters receive the resolved absolute path, which is the file's real
+  location. V4A keys its map by the shown header path, as upstream's `op.file_path`.
 - Delete of a file above the read limit (16 MiB native, 50 MiB upstream) is legal, as
   upstream: validation accepts it and apply removes it without reading, reporting
   `# Deleted: path`. Move of such a file is still refused.
-- Open: `lsp_diagnostics`; real Python/shell linter runs and the lint-delta text
-  (`New lint errors introduced by this edit ...`); the single-file `patch` `lint` field.
+- Open: `lsp_diagnostics` and the LSP-dependent lint tiers (LSP-redundancy skip,
+  untrusted-workspace skip, Hermes-managed Node); Python is checked by an external
+  interpreter rather than in process, so a host without Python reports the skip text.
+  Upstream's shell-linter delta re-lints the file on disk, so a failing `.js`/`.go`/`.rs`
+  check reports `Pre-existing ...` only when pre-write content was captured, which
+  upstream does for in-process extensions alone (so effectively never for them).
 - Deleting a file above the read limit is refused; upstream allows it without a diff.
 - A Move into a missing directory fails in the apply phase with native error text
   (upstream's `mv` text differs).
