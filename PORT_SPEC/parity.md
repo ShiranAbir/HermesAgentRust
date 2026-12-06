@@ -2421,8 +2421,7 @@ Open gaps: DDGS, xAI, OpenAI-native and the Nous Tool Gateway / managed
 Perplexity; the keyless tiers (Tavily/Exa/Parallel/Keenable without a key
 report the missing-key error) and `web.provider_tier`; Exa and Parallel are
 spoken to over REST rather than their SDKs, so SDK-specific error wording
-differs (`<Vendor> <kind> failed: HTTP <code>: <body>`); config values for credentials (the selected profile `.env` and process environment are read); the
-`security.website_blocklist` policy and `security.allow_private_urls` /
+differs (`<Vendor> <kind> failed: HTTP <code>: <body>`); config values for credentials (the selected profile `.env` and process environment are read); `security.allow_private_urls` /
 `fake_ip_ranges` config; the keyless rescue ring and keyless Firecrawl cloud;
 search memo, bucketed limits, and the extract disk cache; storing the full text
 of truncated pages (the footer uses upstream's "could not be stored" variant
@@ -2430,6 +2429,21 @@ because `read_file` cannot reach `cache/web`); `web.extract_char_limit` and
 `web.extract_timeout` config; HTTP `Interrupted` cancellation; the `search`
 subset toolset; `WEB_TOOLS_DEBUG` logs; DNS pinning at connect time (the
 backend, not Rust, fetches pages, so rebinding applies to Firecrawl).
+
+
+`security.website_blocklist` (`tools/website_policy.py`, `plugins/web/firecrawl/provider.py`,
+`tools/web_tools_extract.py`): ported in `web/policy.rs` and
+`hermes_config::web::WebsiteBlocklist`. Domains and shared files (relative paths
+against the profile, `~`, BOM, comments, URL-form rules, de-duplicated by
+pattern and source) normalize to hosts; bare hosts match exactly or as a parent
+domain and `*.` rules glob. `web_extract` refuses a blocklisted URL before any
+backend call and again for a redirect target (after the private-address check
+for Firecrawl, before it for other backends), with upstream's message and a
+`blocked_by_policy` `{host, rule, source}` entry. A malformed config fails open.
+Tests: `web/policy.rs`, `web/tests.rs`, config parser tests. Gaps: the 30 second
+policy cache (Rust re-reads per call), `fnmatch` `[seq]` classes, the cached
+final-URL gate (no extract cache yet), keyless-rescue skipping, and the vision,
+browser, skills-hub and image-source consumers.
 
 
 ## Cron, session import, and CLI follow-through

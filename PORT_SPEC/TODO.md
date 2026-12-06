@@ -126,8 +126,11 @@ Track the port against Nous Research Hermes Agent at
       binary-page detection, redaction, `--toolset web` and gateway `platform_toolsets`.
       Also Tavily, Perplexity, Exa, Parallel, Keenable, SearXNG and Brave (free) with
       `web.backend` / `web.search_backend` / `web.extract_backend` selection and autodetect.
-      DDGS, xAI, OpenAI-native, the Nous gateway, keyless tiers, the website blocklist and
-      result caches remain open.
+      DDGS, xAI, OpenAI-native, the Nous gateway, keyless tiers and result caches remain open.
+    - [x] Port the `security.website_blocklist` policy for `web_extract` (config domains and
+      shared files, `*.` globs, parent-domain match, fail-open on bad config, `blocked_by_policy`
+      on refused entries and on blocklisted redirect targets). Open: the other URL-capable tools
+      (vision, browser, skills hub) and `security.allow_private_urls`.
     - [x] Port the foreground `terminal` tool on the local backend: schema, workspace
       cwd scope, timeout with process-group kill, truncation and redaction, dangerous
       command detection (subset), approval flow, and unknown-effect recovery.
