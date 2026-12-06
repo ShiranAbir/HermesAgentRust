@@ -128,7 +128,7 @@ fn model_switching_needs_a_real_model_and_rejects_unported_flags() {
     let dir = profile("{}\n");
     let output = chat(
         dir.path(),
-        "/model gpt-x\n/model gpt-x --global\n/model gpt-x extra\n",
+        "/model gpt-x\n/model --refresh\n/model gpt-x extra\n/model gpt-x --once --global\n/model reset --global\n",
     );
     let text = out(&output);
     assert!(
@@ -136,10 +136,18 @@ fn model_switching_needs_a_real_model_and_rejects_unported_flags() {
         "{text}"
     );
     assert!(
-        text.contains("/model --global is not supported by this port yet."),
+        text.contains("/model --refresh is not supported by this port yet."),
         "{text}"
     );
-    assert!(text.contains("Usage: /model <name> [--session]"), "{text}");
+    assert!(
+        text.contains("Usage: /model <name> [--provider <slug>]"),
+        "{text}"
+    );
+    assert!(
+        text.contains("/model --once cannot be combined with --global"),
+        "{text}"
+    );
+    assert!(text.contains("/model reset takes no flags"), "{text}");
 }
 
 fn read_request(socket: &std::net::TcpStream) -> Value {
@@ -239,7 +247,7 @@ fn model_switch_applies_to_later_requests_and_status() {
         text.contains("  \u{2713} Model switched: second-model"),
         "{text}"
     );
-    assert!(text.contains("    (session only)"), "{text}");
+    assert!(text.contains("    (session only"), "{text}");
     assert!(text.contains("Model: second-model (unknown)"), "{text}");
     assert!(text.contains("Tokens: 15"), "{text}");
 }
