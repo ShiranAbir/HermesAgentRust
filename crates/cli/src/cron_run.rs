@@ -300,6 +300,7 @@ pub(crate) fn build_model(
         .model
         .clone()
         .context("set model.default in profile")?;
+    let reasoning = config.reasoning_for_model(&model);
     let mode = ApiMode::resolve(None, config.api_mode.as_deref(), base_url)?;
     let definitions = tools.definitions()?;
     let system = tools.system_prompt(profiles::read_soul(root)?);
@@ -317,7 +318,7 @@ pub(crate) fn build_model(
         ),
         ApiMode::CodexResponses => ChatModel::Responses(
             Responses::with_system_prompt(base_url, model, false, definitions, system)?
-                .with_reasoning(config.reasoning.clone()),
+                .with_reasoning(reasoning),
         ),
     }
     .with_summary_model(config.compression.summary_model.clone()))
