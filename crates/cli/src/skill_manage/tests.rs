@@ -551,6 +551,35 @@ fn write_approval_stages_instead_of_writing() {
 }
 
 #[test]
+fn staged_write_replays_through_the_gated_path_once_approved() {
+    let (dir, manage) = setup();
+    std::fs::write(
+        dir.path().join("config.yaml"),
+        "skills:\n  write_approval: true\n",
+    )
+    .unwrap();
+    let staged = create(&manage, "demo", SKILL);
+    let id = staged["pending_id"].as_str().unwrap();
+    let record: Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.path().join(format!("pending/skills/{id}.json"))).unwrap(),
+    )
+    .unwrap();
+    let diff = manage.pending_diff(&record);
+    assert!(diff.starts_with("## op 1/1: create 'demo'"), "{diff}");
+    assert!(diff.ends_with(SKILL), "{diff}");
+    let applied: Value =
+        serde_json::from_str(&SkillManage::apply_pending(dir.path(), &record["payload"])).unwrap();
+    assert_eq!(applied["success"], true, "{applied}");
+    assert_eq!(read(&dir, "demo/SKILL.md"), SKILL);
+    // The replay is validated like a live call: the duplicate create is refused.
+    let again: Value =
+        serde_json::from_str(&SkillManage::apply_pending(dir.path(), &record["payload"])).unwrap();
+    assert_eq!(again["success"], false);
+    // A live call is still staged, not bypassed.
+    assert_eq!(create(&manage, "other", SKILL)["staged"], true);
+}
+
+#[test]
 fn opt_in_scan_blocks_injection_and_restores() {
     let (dir, manage) = setup();
     create(&manage, "demo", SKILL);

@@ -510,6 +510,23 @@ impl Repl {
                 );
                 Ok(Flow::Continue)
             }
+            "skills" => {
+                let words: Vec<&str> = args.split_whitespace().collect();
+                let review = words.first().is_some_and(|word| {
+                    crate::skill_review::REVIEW_WORDS.contains(&word.to_lowercase().as_str())
+                });
+                match review
+                    .then(|| crate::skill_review::handle(&self.root, &words))
+                    .flatten()
+                {
+                    Some(out) => say(self.json, &out),
+                    None => eprintln!(
+                        "/skills {} is not supported by this port yet (only pending, approve, reject, diff, approval).",
+                        args.escape_debug()
+                    ),
+                }
+                Ok(Flow::Continue)
+            }
             "retry" => self.retry().await,
             "undo" => {
                 self.undo(args).await?;

@@ -1762,8 +1762,21 @@ sidecar writes, read-before-write, archive-on-delete, `absorbed_into` consolidat
 usage and audit ledgers and prompt-cache clearing, `skills.create_dir` and external roots, the
 advisory skill linter (`lint_warnings`), upstream's `skills_guard` scanner (pattern set and
 report text), cross-profile not-found hints, a cross-process lock (the lock is in-process), YAML
-parse-error detail, `/skills pending|approve|diff` review of staged writes, and
-`system_prompt_preview` fidelity for non-ASCII widths.
+parse-error detail, and `system_prompt_preview` fidelity for non-ASCII widths.
+
+Staged writes are reviewed in the interactive CLI with `/skills pending`, `approve|apply <id|all>`,
+`reject|deny|drop <id|all>`, `diff <id>` and `approval|mode [on|off]` (upstream
+`write_approval_commands.py`: same listing, usage, `Approved N skills write(s).`/`Failed:` and
+`Rejected ...` texts). `diff` prints the full content of a create, a unified diff against the
+on-disk file for edit, patch and write_file (a patch is folded through the same matcher approval
+runs, else `(patch would fail: ...)`), and per-op sections for a staged batch that diff against
+earlier ops. Approval replays the payload through `skill_manage` itself with only the staging gate
+bypassed, so validation, size limits and no-follow handling apply; a failed replay keeps its
+record. Record ids must be plain file names. Deviations: `approval on|off` only prints the
+`hermes config set skills.write_approval` command (upstream's no-setter fallback); other `/skills`
+subcommands answer `not supported by this port yet`; the gateway `/skills` review, `/memory`
+review and the `[auto]` background-review origin are not ported; upstream has no `hermes skills`
+pending subcommands, so none were added.
 
 Authenticated gateway chat uses the same profile persona reader in all three
 provider modes. The pinned gateway comparison verifies that unauthorized
