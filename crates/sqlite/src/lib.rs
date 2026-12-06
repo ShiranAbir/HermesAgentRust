@@ -1699,6 +1699,79 @@ pub async fn pin_system_prompt(
     .await?
 }
 
+/// The route a session runs on, recorded after a `/model` switch.
+pub struct SessionRoute {
+    pub model: String,
+    pub provider: Option<String>,
+    pub base_url: Option<String>,
+    pub api_mode: Option<String>,
+}
+
+/// `_persist_model_switch_to_session`: write the session row's `model` column and the route
+/// in both `model_config` shapes (nested `gateway_runtime` and top-level). Absent values delete
+/// stale keys. Credentials are never stored.
+pub async fn set_session_route(
+    root: PathBuf,
+    id: SessionId,
+    route: SessionRoute,
+) -> Result<(), AdapterError> {
+    tokio::task::spawn_blocking(move || {
+        let (root, _) = prepare_profile_layout(&root)?;
+        let mut connection = connect(&root.join("sessions.sqlite3"))?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        initialize_session_schema(&transaction)?;
+        transaction.execute(
+            "INSERT INTO session_metadata(session_id) VALUES (?1) \
+             ON CONFLICT(session_id) DO NOTHING",
+            [id.as_str()],
+        )?;
+        let stored: Option<String> = transaction.query_row(
+            "SELECT model_config FROM session_metadata WHERE session_id = ?1",
+            [id.as_str()],
+            |row| row.get(0),
+        )?;
+        let mut config =
+            match stored.and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok()) {
+                Some(serde_json::Value::Object(map)) => map,
+                _ => serde_json::Map::new(),
+            };
+        let mut runtime = match config.remove("gateway_runtime") {
+            Some(serde_json::Value::Object(map)) => map,
+            _ => serde_json::Map::new(),
+        };
+        let fields = [
+            ("provider", route.provider.clone()),
+            ("base_url", route.base_url.clone()),
+            ("api_mode", route.api_mode.clone()),
+        ];
+        for (key, value) in fields {
+            match value {
+                Some(value) => {
+                    config.insert(key.to_owned(), value.clone().into());
+                    runtime.insert(key.to_owned(), value.into());
+                }
+                None => {
+                    config.remove(key);
+                    runtime.remove(key);
+                }
+            }
+        }
+        runtime.insert("model".to_owned(), route.model.clone().into());
+        config.insert("gateway_runtime".to_owned(), runtime.into());
+        transaction.execute(
+            "UPDATE session_metadata SET model = ?2, model_config = ?3 WHERE session_id = ?1",
+            params![
+                id.as_str(),
+                route.model,
+                serde_json::Value::Object(config).to_string()
+            ],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    })
+    .await?
+}
+
 fn session_lock_name(spelling: &str) -> String {
     // Keep existing UUID locks compatible with the original fixture build.
     if uuid::Uuid::parse_str(spelling).is_ok_and(|id| id.to_string() == spelling) {

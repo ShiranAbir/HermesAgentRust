@@ -312,6 +312,15 @@ enum ApiMode {
 }
 
 impl ApiMode {
+    /// The `api_mode` spelling stored in config and session rows.
+    fn wire_name(self) -> &'static str {
+        match self {
+            Self::ChatCompletions => "chat_completions",
+            Self::AnthropicMessages => "anthropic_messages",
+            Self::CodexResponses => "codex_responses",
+        }
+    }
+
     fn resolve(
         cli_mode: Option<Self>,
         configured_mode: Option<&str>,
@@ -474,6 +483,7 @@ async fn main() -> Result<()> {
             let cache_ttl = profile_config.cache_ttl;
             let route_ttl_ceilings = profile_config.route_ttl_ceilings.clone();
             let compaction = Some(compaction::policy(&profile_config));
+            let mut provider_name: Option<String> = None;
             let mut model = match fixture {
                 Some(path) => ChatModel::Fixture(FixtureModel::open(&path)?),
                 None => {
@@ -496,41 +506,31 @@ async fn main() -> Result<()> {
                         Some(route) => route.mode,
                         None => ApiMode::resolve(api_mode, config.api_mode.as_deref(), &base_url)?,
                     };
+                    provider_name =
+                        custom
+                            .as_ref()
+                            .map(|route| route.provider.clone())
+                            .or_else(|| {
+                                config
+                                    .provider
+                                    .clone()
+                                    .filter(|name| !name.eq_ignore_ascii_case("auto"))
+                            });
                     let custom_providers = config.custom_providers.clone();
                     let definitions = tools.definitions()?;
                     let compression = &config.compression;
                     let main_model_name = model.clone();
-                    let built = match api_mode {
-                        ApiMode::ChatCompletions => {
-                            ChatModel::Completions(Completions::with_system_prompt(
-                                &base_url,
-                                model,
-                                stream,
-                                definitions,
-                                system_prompt,
-                            )?)
-                        }
-                        ApiMode::AnthropicMessages => ChatModel::Messages(
-                            Messages::with_system_prompt(
-                                &base_url,
-                                model,
-                                stream,
-                                definitions,
-                                system_prompt,
-                            )?
-                            .with_prompt_caching(cache_ttl, &route_ttl_ceilings),
-                        ),
-                        ApiMode::CodexResponses => ChatModel::Responses(
-                            Responses::with_system_prompt(
-                                &base_url,
-                                model,
-                                stream,
-                                definitions,
-                                system_prompt,
-                            )?
-                            .with_reasoning(profile_config.reasoning_for_model(&main_model_name)),
-                        ),
-                    };
+                    let built = providers::build(providers::Build {
+                        base_url: &base_url,
+                        model,
+                        mode: api_mode,
+                        stream,
+                        definitions,
+                        system_prompt,
+                        cache_ttl,
+                        route_ttl_ceilings: &route_ttl_ceilings,
+                        reasoning: profile_config.reasoning_for_model(&main_model_name),
+                    })?;
                     let built = match &custom {
                         Some(route) => providers::finish(built, route)?,
                         None => built,
@@ -551,6 +551,8 @@ async fn main() -> Result<()> {
                     max_model_calls,
                     compaction,
                     json,
+                    provider: provider_name,
+                    stream,
                 })
                 .await?;
             } else {

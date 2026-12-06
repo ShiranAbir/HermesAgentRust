@@ -514,19 +514,40 @@ gateway-only notice match `process_command`. Ported, with upstream strings from
   line and note for the compressed, fallback, aborted, refused and no-op
   outcomes. Fewer than 4 messages or no turn yet prints the upstream notices.
 - `/model` (no arguments) prints the configured model name. `/model <name>`
-  (optionally `--session`) switches the model name for the rest of the session
-  and prints `Model switched`; `--global`, `--once`, `--provider`, `--reasoning`,
-  `reset`, the picker, the provider line, the next-turn self-identification note
-  and the session-row model update remain open.
+  switches the model name on the current route; `--provider <slug>` (custom
+  `providers:` / `custom_providers:` entries only) rebuilds the client on that entry's
+  endpoint, key, headers and api mode (`--provider` alone uses the entry's `model`);
+  `reset` rebuilds on config.yaml's `model.default` / `model.provider` (a no-op notice
+  when already there); `--once` restores the displaced route after the next turn;
+  `--session` is explicit session scope; `--global` persists `model.default` and
+  `model.provider` through `profiles::set_config_value`, which re-reads the edit with the
+  real parser before writing (a failure keeps the switch session-only and says so).
+  A first switch with no configured `model.default` / `model.provider` persists, as
+  `resolve_persist_behavior` does. Output is `Model switched`, the `Provider:` line and
+  the scope line; a non-`--once` switch records the model and route (`provider`,
+  `base_url`, `api_mode`, never a key) in the session row's `model` and `model_config`
+  (both the nested `gateway_runtime` and top-level shapes), and the next user message
+  carries upstream's `[Note: model was just switched from A to B via P. ...]` prefix.
+  The system prompt is not rebuilt (upstream keeps it across a switch). Gaps: the note is
+  stored in the transcript with the user message (upstream keeps it API-local),
+  `--reasoning`, `--refresh`, `--runtime`, the picker, built-in provider slugs and
+  aliases, `model.persist_switch_by_default`, the context/capability summary lines,
+  the expensive-model confirmation, and clearing a stale `model.base_url` / `api_mode`
+  on `--global` are open. `ChatModel::set_name` keeps the endpoint and key of the current
+  route.
 - `/approvals` prints `Approval mode: <mode> (persistent profile setting).`;
   `/approvals manual|smart|off` persists `approvals.mode` in the profile
   `config.yaml` (in-place text edit that keeps comments; flow and block mappings;
   an unsupported shape reports `Failed to save approval mode`) and re-reads the
   effective mode; other values print the usage line. Managed-scope policy is open.
 - `/status` prints the `Hermes CLI Status` block: session ID, path, title, model
-  (provider shown as `unknown`), approvals, created, last activity (the REPL
-  start time; no stored activity stamp), lifetime tokens and `Agent Running: No`.
-  The reasoning, context-usage and yolo-bypass lines and the egress section are open.
+  with the provider (`unknown` when none is configured), a `Reasoning:` line when
+  `agent.reasoning_effort` / `reasoning_overrides` configure one for the model, approvals,
+  a `Context:` line once a turn has run (`N% left · used / window tokens used`, where
+  `used` is the same rough estimate `/context` makes, not a provider-reported count),
+  created, last activity (the REPL start time; no stored activity stamp), lifetime tokens
+  and `Agent Running: No`. The yolo-bypass line, the reasoning display suffix and the
+  egress section are open.
 - `/yolo` flips an in-memory session bypass, as upstream's `_toggle_yolo` does for
   `approval.gate._session_yolo`: it prints `YOLO mode ON/OFF` and skips the dangerous
   command prompt and the external-tool prompt for the rest of the session, below the
