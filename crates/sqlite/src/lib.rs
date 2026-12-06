@@ -77,16 +77,22 @@ pub struct MessageMetadata {
     pub reasoning_content: Option<String>,
     /// JSON text exactly as stored by Python (validated to parse).
     pub reasoning_details: Option<String>,
+    /// JSON array text exactly as stored by Python (Responses reasoning items).
+    pub codex_reasoning_items: Option<String>,
 }
 
+/// Type tag of the private reasoning carrier an import stores on assistant messages.
+pub const IMPORTED_REASONING_TYPE: &str = "hermes.imported_reasoning";
+
 /// Columns added to the Rust `messages` table after the initial schema: (name, SQL type).
-const EXTRA_MESSAGE_COLUMNS: [(&str, &str); 6] = [
+const EXTRA_MESSAGE_COLUMNS: [(&str, &str); 7] = [
     ("timestamp", "REAL"),
     ("token_count", "INTEGER"),
     ("finish_reason", "TEXT"),
     ("reasoning", "TEXT"),
     ("reasoning_content", "TEXT"),
     ("reasoning_details", "TEXT"),
+    ("codex_reasoning_items", "TEXT"),
 ];
 
 type ImportedSession = (
@@ -445,6 +451,7 @@ fn read_python_session_messages(
                 row.get::<_, rusqlite::types::Value>(10)?,
                 row.get::<_, rusqlite::types::Value>(11)?,
                 row.get::<_, rusqlite::types::Value>(12)?,
+                row.get::<_, rusqlite::types::Value>(13)?,
             ],
         ))
     })?;
@@ -550,13 +557,19 @@ fn read_python_session_messages(
                     messages.push(Message::AssistantToolCalls {
                         calls,
                         content,
-                        reasoning: Vec::new(),
+                        reasoning: message_metadata
+                            .last()
+                            .map(imported_reasoning)
+                            .unwrap_or_default(),
                     });
                     pending = Some(outstanding);
                 } else {
                     messages.push(Message::Assistant {
                         content: python_text_content(raw_content, row_id)?,
-                        reasoning: Vec::new(),
+                        reasoning: message_metadata
+                            .last()
+                            .map(imported_reasoning)
+                            .unwrap_or_default(),
                     });
                 }
             }
@@ -589,7 +602,7 @@ fn read_python_session_messages(
 }
 
 fn python_message_metadata(
-    raw: [rusqlite::types::Value; 6],
+    raw: [rusqlite::types::Value; 7],
     row_id: i64,
 ) -> io::Result<MessageMetadata> {
     use rusqlite::types::Value;
@@ -600,6 +613,7 @@ fn python_message_metadata(
         reasoning,
         reasoning_content,
         reasoning_details,
+        codex_reasoning_items,
     ] = raw;
     let timestamp = match timestamp {
         Value::Null => None,
@@ -628,6 +642,15 @@ fn python_message_metadata(
             "malformed Python message at row {row_id}: reasoning_details is not valid JSON"
         )));
     }
+    let codex_reasoning_items =
+        python_optional_text(codex_reasoning_items, "codex_reasoning_items", row_id)?;
+    if let Some(items) = &codex_reasoning_items
+        && !serde_json::from_str::<serde_json::Value>(items).is_ok_and(|v| v.is_array())
+    {
+        return Err(io::Error::other(format!(
+            "malformed Python message at row {row_id}: codex_reasoning_items is not a JSON array"
+        )));
+    }
     Ok(MessageMetadata {
         timestamp,
         token_count,
@@ -635,7 +658,44 @@ fn python_message_metadata(
         reasoning: python_optional_text(reasoning, "reasoning", row_id)?,
         reasoning_content: python_optional_text(reasoning_content, "reasoning_content", row_id)?,
         reasoning_details,
+        codex_reasoning_items,
     })
+}
+
+/// The replay carrier for an imported assistant turn: the Python reasoning columns
+/// as one private item (`hermes.imported_reasoning`), followed by the stored Responses
+/// reasoning items verbatim. Each model adapter picks what its wire reads.
+fn imported_reasoning(meta: &MessageMetadata) -> Vec<serde_json::Value> {
+    let mut items = Vec::new();
+    let mut carrier = serde_json::Map::new();
+    carrier.insert("type".into(), IMPORTED_REASONING_TYPE.into());
+    for (key, value) in [
+        ("reasoning", &meta.reasoning),
+        ("reasoning_content", &meta.reasoning_content),
+    ] {
+        if let Some(text) = value {
+            carrier.insert(key.into(), text.clone().into());
+        }
+    }
+    if let Some(details) = meta
+        .reasoning_details
+        .as_deref()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+        .filter(|value| !value.is_null())
+    {
+        carrier.insert("reasoning_details".into(), details);
+    }
+    if carrier.len() > 1 {
+        items.push(serde_json::Value::Object(carrier));
+    }
+    if let Some(Ok(serde_json::Value::Array(stored))) = meta
+        .codex_reasoning_items
+        .as_deref()
+        .map(serde_json::from_str::<serde_json::Value>)
+    {
+        items.extend(stored.into_iter().filter(serde_json::Value::is_object));
+    }
+    items
 }
 
 /// Import several explicitly selected sessions atomically into one profile.
@@ -764,8 +824,8 @@ fn import_python_sessions_impl(
     {
         let mut insert = transaction.prepare(
             "INSERT INTO messages(session_id, payload, timestamp, token_count, finish_reason, \
-             reasoning, reasoning_content, reasoning_details) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             reasoning, reasoning_content, reasoning_details, codex_reasoning_items) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )?;
         for (id, _, messages, message_metadata) in &sessions {
             for (message, meta) in messages.iter().zip(message_metadata) {
@@ -778,6 +838,7 @@ fn import_python_sessions_impl(
                     meta.reasoning.as_deref(),
                     meta.reasoning_content.as_deref(),
                     meta.reasoning_details.as_deref(),
+                    meta.codex_reasoning_items.as_deref(),
                 ])?;
             }
         }

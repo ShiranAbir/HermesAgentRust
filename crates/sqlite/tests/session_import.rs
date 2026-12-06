@@ -1002,3 +1002,68 @@ fn malformed_session_columns_are_rejected_naming_session_and_column() {
         assert!(!root.join("sessions.sqlite3").exists(), "{update_sql}");
     }
 }
+
+#[tokio::test]
+async fn import_maps_reasoning_columns_into_replayed_assistant_messages() {
+    let temp = TempDir::new().unwrap();
+    let source = temp.path().join("python-snapshot.sqlite3");
+    create_snapshot(
+        &source,
+        &[(1, "user", Some("q")), (2, "assistant", Some("a"))],
+    );
+    let connection = Connection::open(&source).unwrap();
+    connection.execute_batch(MESSAGE_METADATA_COLUMNS).unwrap();
+    connection
+        .execute_batch(
+            "ALTER TABLE messages ADD COLUMN codex_reasoning_items TEXT;
+             UPDATE messages SET reasoning = 'r', reasoning_content = '',
+                 reasoning_details = '[{\"type\":\"thinking\",\"thinking\":\"t\",\"signature\":\"s\"}]',
+                 codex_reasoning_items = '[{\"type\":\"reasoning\",\"encrypted_content\":\"blob\"}]'
+             WHERE id = 2;",
+        )
+        .unwrap();
+    drop(connection);
+    let id = SessionId::from_str("20260103_040506_ab12cd").unwrap();
+    let root = temp.path().join("rust-profile");
+    import_python_session(&source, &root, &id).unwrap();
+    let session = SqliteSession::open(root, id, true).await.unwrap();
+    let messages = session.load().await.unwrap();
+    let Message::Assistant { reasoning, .. } = &messages[1] else {
+        panic!("expected assistant message");
+    };
+    assert_eq!(
+        reasoning,
+        &vec![
+            serde_json::json!({
+                "type": hermes_sqlite::IMPORTED_REASONING_TYPE,
+                "reasoning": "r", "reasoning_content": "",
+                "reasoning_details": [{"type":"thinking","thinking":"t","signature":"s"}],
+            }),
+            serde_json::json!({"type":"reasoning","encrypted_content":"blob"}),
+        ]
+    );
+    assert!(matches!(&messages[0], Message::User { .. }));
+}
+
+#[test]
+fn import_rejects_non_array_codex_reasoning_items() {
+    let temp = TempDir::new().unwrap();
+    let source = temp.path().join("python-snapshot.sqlite3");
+    create_snapshot(&source, &[(1, "user", Some("q"))]);
+    let connection = Connection::open(&source).unwrap();
+    connection
+        .execute_batch(
+            "ALTER TABLE messages ADD COLUMN codex_reasoning_items TEXT;
+             UPDATE messages SET codex_reasoning_items = '{}' WHERE id = 1;",
+        )
+        .unwrap();
+    drop(connection);
+    let id = SessionId::from_str("20260103_040506_ab12cd").unwrap();
+    let error = import_python_session(&source, &temp.path().join("p"), &id).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("row 1: codex_reasoning_items is not a JSON array"),
+        "{error}"
+    );
+}

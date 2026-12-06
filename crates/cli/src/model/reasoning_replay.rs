@@ -1,0 +1,591 @@
+//! Replay of stored assistant reasoning, mirroring upstream's per-provider policy:
+//! `agent/message_sanitization.py` (`reasoning_replay_route`, `apply_reasoning_content_policy`)
+//! for Chat Completions, and `agent/anthropic_message_convert.py` plus
+//! `agent/anthropic_thinking_policy.py` (`_extract_preserved_thinking_blocks`,
+//! `_manage_thinking_signatures`) for Messages, at the pinned upstream commit.
+//!
+//! An imported Python assistant turn carries one private `hermes.imported_reasoning` item in
+//! `Message::reasoning` holding the `reasoning`, `reasoning_content` and `reasoning_details`
+//! columns. Responses replay reads only items with `encrypted_content` and ignores it.
+
+use std::net::IpAddr;
+use std::sync::LazyLock;
+
+use regex::Regex;
+use reqwest::Url;
+use serde_json::{Value, json};
+
+pub(super) use hermes_sqlite::IMPORTED_REASONING_TYPE;
+
+fn carrier(items: &[Value]) -> Option<&Value> {
+    items
+        .iter()
+        .find(|item| item.get("type").and_then(Value::as_str) == Some(IMPORTED_REASONING_TYPE))
+}
+
+fn field<'a>(carrier: Option<&'a Value>, key: &str) -> Option<&'a str> {
+    carrier?.get(key)?.as_str()
+}
+
+/// `_replayable_reasoning_text`: a non-blank `reasoning_content` wins over `reasoning`.
+fn replayable_text(carrier: Option<&Value>) -> Option<&str> {
+    ["reasoning_content", "reasoning"]
+        .into_iter()
+        .filter_map(|key| field(carrier, key))
+        .find(|text| !text.trim().is_empty())
+}
+
+fn host_of(url: &Url) -> String {
+    url.host_str()
+        .unwrap_or_default()
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+/// `base_url_host_matches`: the host is `domain` or a subdomain of it.
+fn host_matches(host: &str, domain: &str) -> bool {
+    host == domain
+        || host
+            .strip_suffix(domain)
+            .is_some_and(|rest| rest.ends_with('.'))
+}
+
+fn any_host(host: &str, domains: &[&str]) -> bool {
+    domains.iter().any(|domain| host_matches(host, domain))
+}
+
+/// `is_local_endpoint`: loopback, container DNS, unqualified, private, link-local, CGNAT.
+fn is_local_host(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if matches!(host, "localhost" | "127.0.0.1" | "::1" | "0.0.0.0")
+        || host.ends_with(".docker.internal")
+        || host.ends_with(".containers.internal")
+        || host.ends_with(".lima.internal")
+        || host.ends_with(".local")
+        || (!host.is_empty() && !host.contains('.') && !host.contains(':'))
+    {
+        return true;
+    }
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(addr)) => {
+            let [a, b, ..] = addr.octets();
+            addr.is_private()
+                || addr.is_loopback()
+                || addr.is_link_local()
+                || (a == 100 && (64..=127).contains(&b))
+        }
+        Ok(IpAddr::V6(addr)) => addr.is_loopback() || (addr.segments()[0] & 0xffc0) == 0xfe80,
+        Err(_) => false,
+    }
+}
+
+/// `needs_reasoning_echo` for the host and model signals (the provider id is not known to
+/// the adapters): Kimi, DeepSeek, MiMo and the stealth `missingno` model 400 on a replayed
+/// turn without `reasoning_content`.
+fn needs_echo(host: &str, model: &str) -> bool {
+    let model = model.to_lowercase();
+    any_host(host, &["api.kimi.com", "moonshot.ai", "moonshot.cn"])
+        || model.contains("deepseek")
+        || host_matches(host, "api.deepseek.com")
+        || model.contains("mimo")
+        || any_host(host, &["api.xiaomimimo.com", "xiaomimimo.com"])
+        || model.contains("stealth/missingno")
+}
+
+/// The reasoning keys a Chat Completions route reads (`reasoning_replay_route`).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ChatRoute {
+    pad: bool,
+    content: bool,
+    text: bool,
+    details: bool,
+}
+
+impl ChatRoute {
+    pub(super) fn resolve(endpoint: &Url, model: &str) -> Self {
+        let host = host_of(endpoint);
+        let (content, text, details) = if any_host(
+            &host,
+            &[
+                "mistral.ai",
+                "groq.com",
+                "cerebras.ai",
+                "sambanova.ai",
+                "hunyuan.cloud.tencent.com",
+            ],
+        ) {
+            (false, false, false)
+        } else if host_matches(&host, "fireworks.ai") {
+            (true, false, false)
+        } else if any_host(
+            &host,
+            &[
+                "openrouter.ai",
+                "kilo.ai",
+                "ai-gateway.vercel.sh",
+                "nousresearch.com",
+            ],
+        ) {
+            (true, true, true)
+        } else if any_host(
+            &host,
+            &[
+                "novita.ai",
+                "tokenhub.tencentmaas.com",
+                "tokenhub-intl.tencentcloudmaas.com",
+                "minimax.io",
+                "minimaxi.com",
+            ],
+        ) {
+            (true, false, true)
+        } else if any_host(&host, &["ollama.com", "upstage.ai"]) || is_local_host(&host) {
+            (true, true, false)
+        } else {
+            (true, false, false)
+        };
+        Self {
+            // A strict route never gets a reasoning key, not even the must-echo pad.
+            pad: needs_echo(&host, model) && content,
+            content,
+            text,
+            details,
+        }
+    }
+
+    /// `apply_reasoning_content_policy` for an assistant wire message.
+    pub(super) fn shape(&self, wire: &mut Value, reasoning: &[Value]) {
+        let carrier = carrier(reasoning);
+        let text = replayable_text(carrier);
+        if self.content && (text.is_some() || self.pad) {
+            wire["reasoning_content"] = json!(text.unwrap_or(" "));
+        }
+        if let Some(text) = text.filter(|_| self.text) {
+            wire["reasoning"] = json!(text);
+        }
+        if self.details
+            && let Some(Value::Array(details)) = carrier.and_then(|c| c.get("reasoning_details"))
+        {
+            // Private `*.native_assistant` records never ride the generic wire.
+            let kept: Vec<&Value> = details
+                .iter()
+                .filter(|detail| {
+                    !detail
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .is_some_and(|kind| kind.ends_with(".native_assistant"))
+                })
+                .collect();
+            if !kept.is_empty() {
+                wire["reasoning_details"] = json!(kept);
+            }
+        }
+    }
+}
+
+/// `anthropic_thinking_route`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ThinkingRoute {
+    Kimi,
+    Deepseek,
+    Native,
+    Minimax,
+    ThirdParty,
+}
+
+const THINKING_TYPES: [&str; 2] = ["thinking", "redacted_thinking"];
+
+fn is_thinking(block: &Value) -> bool {
+    block
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| THINKING_TYPES.contains(&kind.trim().to_lowercase().as_str()))
+}
+
+fn kimi_model(model: &str) -> bool {
+    let name = model.trim().to_lowercase();
+    let name = name.rsplit('/').next().unwrap_or_default();
+    name == "k3"
+        || [
+            "kimi-",
+            "kimi_",
+            "moonshot-",
+            "moonshot_",
+            "k1.",
+            "k1-",
+            "k2.",
+            "k2-",
+            "k25",
+            "k3.",
+            "k3-",
+        ]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
+fn deepseek_thinking_model(model: &str) -> bool {
+    let name = model.trim().to_lowercase();
+    let name = name.rsplit('/').next().unwrap_or_default();
+    [
+        "deepseek-r",
+        "deepseek-v4",
+        "deepseek_v4",
+        "deepseek-pro",
+        "deepseek_pro",
+        "deepseek-flash",
+        "deepseek_flash",
+    ]
+    .iter()
+    .any(|prefix| name.starts_with(prefix))
+}
+
+static FAMILY_VERSION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)claude[-_.](opus|sonnet|haiku|fable|mythos)[-_.](\d+)(?:[-_.](\d{1,2})(?:$|[-_.]))?",
+    )
+    .expect("static regex")
+});
+static LAST_TURN_ONLY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)claude[-_.]?3(?:[^0-9]|$)").expect("static regex"));
+
+/// `model_preserves_prior_thinking`.
+fn model_preserves_prior_thinking(model: &str) -> bool {
+    if !model.to_lowercase().contains("claude") || LAST_TURN_ONLY.is_match(model.trim()) {
+        return false;
+    }
+    let Some(caps) = FAMILY_VERSION.captures(model.trim()) else {
+        return true;
+    };
+    let family = caps[1].to_lowercase();
+    let major: u64 = caps[2].parse().unwrap_or(0);
+    let minor: u64 = caps
+        .get(3)
+        .and_then(|m| m.as_str().parse().ok())
+        .unwrap_or(0);
+    let floor = match family.as_str() {
+        "opus" => (4, 5),
+        "sonnet" => (4, 6),
+        "haiku" => (5, 5),
+        _ => (5, 0),
+    };
+    (major, minor) >= floor
+}
+
+/// The Messages replay decision for one endpoint and model.
+#[derive(Clone, Debug)]
+pub(super) struct ThinkingReplay {
+    route: ThinkingRoute,
+    preserve_prior: bool,
+    pad: bool,
+}
+
+impl ThinkingReplay {
+    pub(super) fn resolve(endpoint: &Url, model: &str) -> Self {
+        let host = host_of(endpoint);
+        let url = endpoint.as_str().to_lowercase();
+        let third_party = !url.contains("anthropic.com");
+        let nous = host == "inference-api.nousresearch.com";
+        let off_anthropic = third_party && !nous;
+        let route = if any_host(&host, &["api.kimi.com", "moonshot.ai", "moonshot.cn"])
+            || kimi_model(model)
+        {
+            ThinkingRoute::Kimi
+        } else if (host_matches(&host, "api.deepseek.com") && url.contains("/anthropic"))
+            || (off_anthropic && deepseek_thinking_model(model))
+        {
+            ThinkingRoute::Deepseek
+        } else if !off_anthropic {
+            ThinkingRoute::Native
+        } else if url.starts_with("https://api.minimax.io/anthropic")
+            || url.starts_with("https://api.minimaxi.com/anthropic")
+        {
+            ThinkingRoute::Minimax
+        } else {
+            ThinkingRoute::ThirdParty
+        };
+        Self {
+            route,
+            preserve_prior: route == ThinkingRoute::Minimax
+                || (route == ThinkingRoute::Native && model_preserves_prior_thinking(model)),
+            pad: needs_echo(&host, model),
+        }
+    }
+
+    /// The thinking blocks an assistant turn replays: the `thinking` and `redacted_thinking`
+    /// entries of `reasoning_details`, else (must-echo routes) a block built from
+    /// `reasoning_content` with upstream's legacy pad.
+    pub(super) fn blocks(&self, reasoning: &[Value], has_calls: bool) -> Vec<Value> {
+        let carrier = carrier(reasoning);
+        let details: Vec<Value> = carrier
+            .and_then(|c| c.get("reasoning_details"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|detail| is_thinking(detail))
+            .cloned()
+            .collect();
+        if !details.is_empty() || !self.pad {
+            return details;
+        }
+        let text = if let Some(existing) = field(carrier, "reasoning_content") {
+            if existing.is_empty() { " " } else { existing }
+        } else {
+            field(carrier, "reasoning")
+                .filter(|text| !text.is_empty())
+                .filter(|_| !has_calls)
+                .unwrap_or(" ")
+        };
+        vec![json!({"type": "thinking", "thinking": text})]
+    }
+
+    /// `_manage_thinking_signatures`: strip, demote or keep thinking per route. Returns, for
+    /// each message, the old block indexes that survive, so callers can remap cache carriers.
+    pub(super) fn manage(&self, messages: &mut [Value]) -> Vec<Vec<usize>> {
+        let loop_start = current_tool_loop_start(messages);
+        let last_assistant = messages
+            .iter()
+            .rposition(|m| m["role"] == "assistant")
+            .unwrap_or(messages.len());
+        let loop_start = loop_start.min(last_assistant);
+        let mut kept_all = Vec::with_capacity(messages.len());
+        for (index, message) in messages.iter_mut().enumerate() {
+            let count = message["content"].as_array().map_or(0, Vec::len);
+            let mut kept: Vec<usize> = (0..count).collect();
+            if message["role"] == "assistant"
+                && let Some(blocks) = message["content"].as_array().cloned()
+            {
+                let strip_all = self.route == ThinkingRoute::ThirdParty
+                    || (index < loop_start
+                        && !self.preserve_prior
+                        && !matches!(self.route, ThinkingRoute::Kimi | ThinkingRoute::Deepseek));
+                let mut out = Vec::with_capacity(blocks.len());
+                kept.clear();
+                for (position, block) in blocks.into_iter().enumerate() {
+                    if !is_thinking(&block) {
+                        kept.push(position);
+                        out.push(block);
+                        continue;
+                    }
+                    let redacted = block["type"] == "redacted_thinking";
+                    let signed = if redacted {
+                        block.get("data")
+                    } else {
+                        block.get("signature")
+                    }
+                    .is_some_and(truthy);
+                    let readable = block.get("thinking").is_some_and(truthy);
+                    let mut block = block;
+                    if let Some(object) = block.as_object_mut() {
+                        object.remove("cache_control");
+                    }
+                    match self.route {
+                        _ if strip_all => {}
+                        ThinkingRoute::Kimi => {
+                            kept.push(position);
+                            out.push(block);
+                        }
+                        ThinkingRoute::Deepseek => {
+                            let data = block.get("data").is_some_and(truthy);
+                            if !(signed || data) {
+                                kept.push(position);
+                                out.push(block);
+                            }
+                        }
+                        _ => {
+                            if signed {
+                                kept.push(position);
+                                out.push(block);
+                            } else if !redacted && readable {
+                                kept.push(position);
+                                out.push(json!({"type": "text", "text": block["thinking"]}));
+                            }
+                        }
+                    }
+                }
+                if out.is_empty() {
+                    let placeholder = if strip_all {
+                        "(thinking elided)"
+                    } else {
+                        "(empty)"
+                    };
+                    out.push(json!({"type": "text", "text": placeholder}));
+                }
+                message["content"] = Value::Array(out);
+            }
+            kept_all.push(kept);
+        }
+        kept_all
+    }
+}
+
+fn truthy(value: &Value) -> bool {
+    match value {
+        Value::Null | Value::Bool(false) => false,
+        Value::String(text) => !text.is_empty(),
+        Value::Number(number) => number.as_f64().is_some_and(|n| n != 0.0),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+        Value::Bool(true) => true,
+    }
+}
+
+/// `_current_tool_loop_start`.
+fn current_tool_loop_start(messages: &[Value]) -> usize {
+    for (index, message) in messages.iter().enumerate().rev() {
+        if message["role"] != "user" {
+            continue;
+        }
+        let has_result = message["content"]
+            .as_array()
+            .is_some_and(|blocks| blocks.iter().any(|b| b["type"] == "tool_result"));
+        if !has_result {
+            return index + 1;
+        }
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn url(text: &str) -> Url {
+        Url::parse(text).unwrap()
+    }
+
+    fn imported() -> Vec<Value> {
+        vec![json!({
+            "type": IMPORTED_REASONING_TYPE,
+            "reasoning": "r", "reasoning_content": "rc",
+            "reasoning_details": [
+                {"type": "reasoning.summary", "summary": "s"},
+                {"type": "hermes.native_assistant", "x": 1}
+            ],
+        })]
+    }
+
+    #[test]
+    fn chat_route_carriers_follow_the_host() {
+        let shaped = |host: &str| {
+            let mut wire = json!({"role": "assistant", "content": "x"});
+            ChatRoute::resolve(&url(host), "m").shape(&mut wire, &imported());
+            wire
+        };
+        let strict = shaped("https://api.groq.com/v1");
+        assert!(strict.get("reasoning_content").is_none() && strict.get("reasoning").is_none());
+        let fireworks = shaped("https://api.fireworks.ai/v1");
+        assert_eq!(fireworks["reasoning_content"], "rc");
+        assert!(fireworks.get("reasoning").is_none());
+        let gateway = shaped("https://openrouter.ai/api/v1");
+        assert_eq!(gateway["reasoning"], "rc");
+        assert_eq!(
+            gateway["reasoning_details"],
+            json!([{"type": "reasoning.summary", "summary": "s"}])
+        );
+        let vendor = shaped("https://api.minimax.io/v1");
+        assert!(vendor.get("reasoning").is_none() && vendor.get("reasoning_details").is_some());
+        let remote = shaped("https://example.com/v1");
+        assert_eq!(remote["reasoning_content"], "rc");
+        assert!(remote.get("reasoning").is_none());
+        assert_eq!(shaped("http://10.0.0.5:8080/v1")["reasoning"], "rc");
+    }
+
+    #[test]
+    fn strict_routes_never_get_the_pad() {
+        let mut wire = json!({"role": "assistant", "content": "x"});
+        ChatRoute::resolve(&url("https://api.deepseek.com/v1"), "deepseek-chat")
+            .shape(&mut wire, &[]);
+        assert_eq!(wire["reasoning_content"], " ");
+        let mut wire = json!({"role": "assistant", "content": "x"});
+        ChatRoute::resolve(&url("https://api.groq.com/v1"), "deepseek-r1").shape(&mut wire, &[]);
+        assert!(wire.get("reasoning_content").is_none());
+    }
+
+    fn thinking_turn() -> Vec<Value> {
+        vec![
+            json!({"role": "user", "content": "a"}),
+            json!({"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "t", "signature": "s"},
+                {"type": "thinking", "thinking": "u"},
+                {"type": "text", "text": "x"}
+            ]}),
+            json!({"role": "user", "content": "b"}),
+            json!({"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "t2", "signature": "s2"},
+                {"type": "text", "text": "y"}
+            ]}),
+            json!({"role": "user", "content": "c"}),
+        ]
+    }
+
+    #[test]
+    fn native_route_keeps_signed_thinking_and_demotes_unsigned() {
+        let replay = ThinkingReplay::resolve(
+            &url("https://api.anthropic.com/v1/messages"),
+            "claude-opus-4-6",
+        );
+        let mut messages = thinking_turn();
+        let kept = replay.manage(&mut messages);
+        assert_eq!(
+            messages[1]["content"],
+            json!([
+                {"type": "thinking", "thinking": "t", "signature": "s"},
+                {"type": "text", "text": "u"},
+                {"type": "text", "text": "x"}
+            ])
+        );
+        assert_eq!(kept[1], vec![0, 1, 2]);
+        assert_eq!(messages[3]["content"][0]["signature"], "s2");
+    }
+
+    #[test]
+    fn last_turn_only_models_strip_historical_thinking() {
+        let replay = ThinkingReplay::resolve(
+            &url("https://api.anthropic.com/v1/messages"),
+            "claude-3-5-haiku",
+        );
+        let mut messages = thinking_turn();
+        let kept = replay.manage(&mut messages);
+        assert_eq!(
+            messages[1]["content"],
+            json!([{"type": "text", "text": "x"}])
+        );
+        assert_eq!(kept[1], vec![2]);
+        assert_eq!(messages[3]["content"][0]["signature"], "s2");
+    }
+
+    #[test]
+    fn prior_thinking_models_follow_the_version_floor() {
+        for (model, keeps) in [
+            ("claude-opus-4-5", true),
+            ("claude-opus-4-1", false),
+            ("claude-sonnet-4-6", true),
+            ("claude-sonnet-4-20250514", false),
+            ("claude-haiku-5-5", true),
+            ("claude-3-7-sonnet", false),
+            ("gpt-5", false),
+        ] {
+            assert_eq!(model_preserves_prior_thinking(model), keeps, "{model}");
+        }
+    }
+
+    #[test]
+    fn minimax_replays_signed_blocks_and_relays_strip_them() {
+        let minimax = ThinkingReplay::resolve(
+            &url("https://api.minimax.io/anthropic/v1/messages"),
+            "MiniMax-M2",
+        );
+        let mut messages = thinking_turn();
+        minimax.manage(&mut messages);
+        assert_eq!(messages[1]["content"][0]["signature"], "s");
+        let relay = ThinkingReplay::resolve(
+            &url("https://relay.example.com/v1/messages"),
+            "claude-opus-4-6",
+        );
+        let mut messages = thinking_turn();
+        relay.manage(&mut messages);
+        assert_eq!(
+            messages[3]["content"],
+            json!([{"type": "text", "text": "y"}])
+        );
+    }
+}

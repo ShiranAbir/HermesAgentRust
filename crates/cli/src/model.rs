@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use crate::fixture::FixtureModel;
 
 mod anthropic;
+mod reasoning_replay;
 mod responses;
 
 pub use anthropic::Messages;
@@ -38,6 +39,7 @@ pub struct Completions {
     stream: bool,
     tools: Vec<Value>,
     system_prompt: Option<String>,
+    reasoning_route: reasoning_replay::ChatRoute,
 }
 
 impl Completions {
@@ -67,6 +69,7 @@ impl Completions {
         let key = env::var("HERMES_CHAT_COMPLETIONS_API_KEY")
             .ok()
             .filter(|key| !key.is_empty());
+        let reasoning_route = reasoning_replay::ChatRoute::resolve(&endpoint, &model);
         Ok(Self {
             client,
             endpoint,
@@ -75,6 +78,7 @@ impl Completions {
             stream,
             tools,
             system_prompt,
+            reasoning_route,
         })
     }
 
@@ -132,15 +136,24 @@ impl Completions {
         for message in history {
             let wire_message = match message {
                 Message::User { content } => json!({"role": "user", "content": content}),
-                Message::Assistant { content, .. } => {
-                    json!({"role": "assistant", "content": content})
+                Message::Assistant { content, reasoning } => {
+                    let mut wire = json!({"role": "assistant", "content": content});
+                    self.reasoning_route.shape(&mut wire, reasoning);
+                    wire
                 }
-                Message::AssistantToolCalls { calls, content, .. } if tools_enabled => {
+                Message::AssistantToolCalls {
+                    calls,
+                    content,
+                    reasoning,
+                } if tools_enabled => {
                     let calls: Vec<_> = calls.iter().map(|call| json!({
                         "id": call.id, "type": "function",
                         "function": {"name": call.name, "arguments": call.arguments.to_string()}
                     })).collect();
-                    json!({"role": "assistant", "content": content, "tool_calls": calls})
+                    let mut wire =
+                        json!({"role": "assistant", "content": content, "tool_calls": calls});
+                    self.reasoning_route.shape(&mut wire, reasoning);
+                    wire
                 }
                 Message::Tool {
                     tool_call_id,
