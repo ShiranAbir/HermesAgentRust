@@ -67,7 +67,9 @@ fn parse(output: &str) -> Value {
     serde_json::from_str(output).unwrap()
 }
 
-fn tool(settings: Settings) -> Web {
+fn tool(mut settings: Settings) -> Web {
+    // Backend tests assert exact vendor requests, so the process-wide memo stays out of them.
+    settings.config.cache_enabled = false;
     Web::with_settings(settings)
 }
 
@@ -114,7 +116,7 @@ async fn tavily_search_sends_the_upstream_request_and_normalises_hits() {
     assert_eq!(header(&calls[0], "x-client-name").unwrap(), "hermes-agent");
     assert_eq!(
         calls[0].body,
-        json!({"query": "rust", "max_results": 2, "include_raw_content": false, "include_images": false})
+        json!({"query": "rust", "max_results": 10, "include_raw_content": false, "include_images": false})
     );
 }
 
@@ -303,7 +305,7 @@ async fn exa_search_and_extract_use_the_sdk_wire_shape() {
     assert_eq!(header(&calls[0], "x-api-key").unwrap(), "exa-test");
     assert_eq!(
         calls[0].body,
-        json!({"query": "q", "numResults": 3, "contents": {"highlights": true}})
+        json!({"query": "q", "numResults": 10, "contents": {"highlights": true}})
     );
     assert_eq!(calls[1].target, "/contents");
     assert_eq!(calls[1].body["text"], true);
@@ -417,7 +419,7 @@ async fn keenable_search_and_per_url_fetch() {
         header(&calls[0], "x-keenable-title").unwrap(),
         "hermes-agent"
     );
-    assert_eq!(calls[0].body, json!({"query": "q", "max_results": 5}));
+    assert_eq!(calls[0].body, json!({"query": "q", "max_results": 10}));
     assert_eq!(calls[1].method, "GET");
     assert!(calls[1].target.starts_with("/v1/fetch?url="));
 }
@@ -592,6 +594,7 @@ fn backend_selection_follows_upstream_precedence() {
         backend: "exa".into(),
         search_backend: "brave-free".into(),
         extract_backend: String::new(),
+        ..WebConfig::default()
     };
     let settings = keyed(config);
     assert_eq!(backends::search_backend_name(&settings), "brave-free");
