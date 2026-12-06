@@ -1,6 +1,6 @@
 //! Explicit `/save` export for the current interactive session.
 
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail, ensure};
 use hermes_runtime::Session;
 use serde_json::{Value, json};
 
-const USAGE: &str = "/save — export the current conversation\nUsage: /save <json|md|html> [filename] [redact]\n\nFormats: json (message snapshot), md (readable transcript), html (standalone page).\nWithout a filename, saves under this profile's sessions/saved/. Existing files are never overwritten.";
+const USAGE: &str = "/save — export the current conversation\nUsage: /save <json|md|html> [filename] [redact]\n\nFormats: json (message snapshot), md (readable transcript), html (standalone page).\nWithout a filename, saves under this profile's sessions/saved/. Existing files are never overwritten. Redaction covers patterns recognized by the native file redactor.";
 const MAX_MESSAGES: usize = 10_000;
 const MAX_EXPORT_BYTES: usize = 16 * 1024 * 1024;
 
@@ -51,8 +51,8 @@ pub async fn save(session: &dyn Session, root: &Path, args: &str) -> Result<Save
         "transcript has {} messages; /save is limited to {MAX_MESSAGES}",
         messages.len()
     );
-    let snapshot = json!({"id": session.id().as_str(), "messages": messages});
-    let content = render(&snapshot, format, redact)?;
+    let mut snapshot = json!({"id": session.id().as_str(), "messages": messages});
+    let content = render(&mut snapshot, format, redact)?;
     ensure!(
         content.len() <= MAX_EXPORT_BYTES,
         "rendered export exceeds the 16 MiB /save limit"
@@ -104,33 +104,31 @@ fn default_path(dir: &Path, id: &str, format: &str) -> PathBuf {
 }
 
 fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path).with_context(|| {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
+    let mut file = tempfile::NamedTempFile::new_in(parent.unwrap_or_else(|| Path::new(".")))
+        .with_context(|| format!("prepare export for {}", path.display()))?;
+    file.write_all(bytes)
+        .with_context(|| format!("write {}", path.display()))?;
+    file.as_file()
+        .sync_all()
+        .with_context(|| format!("flush {}", path.display()))?;
+    file.persist_noclobber(path).with_context(|| {
         format!(
             "create {} without overwriting an existing file",
             path.display()
         )
     })?;
-    file.write_all(bytes)
-        .with_context(|| format!("write {}", path.display()))?;
-    file.sync_all()
-        .with_context(|| format!("flush {}", path.display()))?;
     Ok(())
 }
 
-fn render(snapshot: &Value, format: &str, redact: bool) -> Result<String> {
-    let mut data = snapshot.clone();
+fn render(data: &mut Value, format: &str, redact: bool) -> Result<String> {
     if redact {
-        redact_value(&mut data);
+        redact_value(data);
     }
     match format {
-        "json" => Ok(serde_json::to_string_pretty(&data)? + "\n"),
+        "json" => Ok(serde_json::to_string_pretty(data)? + "\n"),
         "md" => Ok(render_markdown(
             data["messages"].as_array().context("missing messages")?,
         )),
@@ -241,11 +239,19 @@ mod tests {
 
     #[test]
     fn renders_all_formats_and_escapes_html() {
-        let value = json!({"id":"x", "messages":[{"role":"user", "content":"<script>"}]});
-        assert!(render(&value, "json", false).unwrap().contains("<script>"));
-        assert!(render(&value, "md", false).unwrap().contains("<script>"));
+        let mut value = json!({"id":"x", "messages":[{"role":"user", "content":"<script>"}]});
         assert!(
-            render(&value, "html", false)
+            render(&mut value, "json", false)
+                .unwrap()
+                .contains("<script>")
+        );
+        assert!(
+            render(&mut value, "md", false)
+                .unwrap()
+                .contains("<script>")
+        );
+        assert!(
+            render(&mut value, "html", false)
                 .unwrap()
                 .contains("&lt;script&gt;")
         );
