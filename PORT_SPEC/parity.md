@@ -992,6 +992,13 @@ stores the text as its own user message after the tool results, wrapped in
 upstream's `[OUT-OF-BAND USER MESSAGE ...]` marker (`steer_user_row`), so a
 cancel before the drain loses nothing durable. Steers queued after the last
 batch ride as `pending_steer` (newline-joined) on the terminal event and status.
+The runtime also drains before each model call (upstream `turn_iteration_prep`
+pre-API-call drain, after compaction): only when the transcript tail is a tool
+result, the row goes right after it; otherwise (no tool result yet, e.g. a
+no-tool turn) the text stays queued and is handed back as `pending_steer`, as
+upstream requeues. The drained text is restored if the durable write fails or
+the turn is cancelled mid-write. Upstream exposes steer only on `/v1/runs` (not
+chat completions or Responses), so there is no further surface to port.
 `/clarify` and `/resolve-unknown` need upstream's session authority
 (`respond_run`, `resolve_unknown_run` answer `not_found` without one), so an
 owned run gets 409 `{"error": {"message": "not_found", "code": "not_found"}}`
@@ -1018,8 +1025,7 @@ A completed run carries `runtime` (`provider`, `model`, `route_source`, and
 Open gaps: runs are in memory for this process only (no durable idempotency
 store, no `interrupted` restart recovery); the cap counts runs only, not chat
 and responses turns that upstream counts as agent work; session-authority
-`/clarify` and `/resolve-unknown`, steer delivery before the first tool
-batch (upstream also drains before each model call), `resolve_all`, room grants, `previous_response_id` chains,
+`/clarify` and `/resolve-unknown`, `resolve_all`, room grants, `previous_response_id` chains,
 model routing and request model overrides (a body `model` is echoed, not used),
 the runtime `provider` (always empty) and `model_routes` sources,
 `turn_exit_reason` values other than the two above, `message.interim`,

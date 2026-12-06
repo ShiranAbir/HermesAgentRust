@@ -66,11 +66,12 @@ Track the port against Nous Research Hermes Agent at
         error text, and `turn_exit_reason` / `runtime` fields.
       - [x] Port `/v1/runs/{id}/steer` (queued text delivered as a user message
         after the next tool batch, leftover text as `pending_steer` on the
-        terminal event) and the authority-less `clarify` and `resolve-unknown`
-        refusals.
+        terminal event; also drained before each model call that follows a tool
+        result, as upstream's pre-API-call drain) and the authority-less
+        `clarify` and `resolve-unknown` refusals.
       - [ ] Port the rest of `/v1/runs` (durable run store and idempotency,
-        session authority behind clarify and resolve-unknown, steer ahead of
-        the first tool batch, cap on chat and responses turns),
+        session authority behind clarify and resolve-unknown, cap on chat and
+        responses turns),
         `resolve_all`, and
         approvals on the Responses and session-chat surfaces.
     - [ ] Decide whether ordinary workspace writes should stay fail-closed.

@@ -313,7 +313,8 @@ pub async fn run_turn(
     run_turn_steered(session, model, tools, input, events, cancel, limits, None).await
 }
 
-/// `run_turn` that also delivers queued steer guidance at each tool-batch boundary.
+/// `run_turn` that also delivers queued steer guidance after each tool batch and before each
+/// model call that follows a tool result.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_turn_steered(
     session: &mut impl Session,
@@ -496,6 +497,12 @@ pub async fn run_turn_steered(
                 persist_guard(session, &guard, &mut saved_guard).await?;
             }
         }
+        // Upstream `turn_iteration_prep` pre-API-call drain: guidance sent during the last model
+        // call or compaction lands in this request, after the newest tool result. Without a tool
+        // result at the tail it stays queued for the post-batch drain or the terminal handback.
+        if matches!(transcript.last(), Some(Message::Tool { .. })) {
+            deliver_steer(session, steer, &mut transcript).await?;
+        }
         let step = async {
             let mut output = TextOutput {
                 events: &events,
@@ -610,23 +617,53 @@ pub async fn run_turn_steered(
                     deadline.as_mut(),
                 )
                 .await?;
-                if let Some(queue) = steer
-                    && let Some(text) = queue.drain()
-                {
-                    let message = Message::User {
-                        content: steer_message(&text),
-                    };
-                    if let Err(error) = session.append(std::slice::from_ref(&message)).await {
-                        queue.restore(text);
-                        return Err(adapter("save steer input")(error));
-                    }
-                    transcript.push(message);
-                }
+                deliver_steer(session, steer, &mut transcript).await?;
             }
         }
     }
 
     Err(TurnError::Budget)
+}
+
+/// Puts drained steer text back unless the durable write completed, so a failed or dropped
+/// (cancelled) append never loses guidance.
+struct SteerHold<'a> {
+    queue: &'a SteerQueue,
+    text: Option<String>,
+}
+
+impl Drop for SteerHold<'_> {
+    fn drop(&mut self) {
+        if let Some(text) = self.text.take() {
+            self.queue.restore(text);
+        }
+    }
+}
+
+/// Store queued steer text as its own marker-wrapped user row after the newest tool result.
+async fn deliver_steer(
+    session: &mut impl Session,
+    steer: Option<&SteerQueue>,
+    transcript: &mut Vec<Message>,
+) -> Result<(), TurnError> {
+    let Some(queue) = steer else { return Ok(()) };
+    let Some(text) = queue.drain() else {
+        return Ok(());
+    };
+    let message = Message::User {
+        content: steer_message(&text),
+    };
+    let mut hold = SteerHold {
+        queue,
+        text: Some(text),
+    };
+    session
+        .append(std::slice::from_ref(&message))
+        .await
+        .map_err(adapter("save steer input"))?;
+    hold.text = None;
+    transcript.push(message);
+    Ok(())
 }
 
 fn pending_tools(tail: &[Message]) -> Result<Vec<ToolCall>, TurnError> {
