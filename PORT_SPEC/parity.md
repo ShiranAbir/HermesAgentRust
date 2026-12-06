@@ -2385,8 +2385,10 @@ whole-call refusal for a URL carrying a provider token (also percent-encoded),
 per-URL refusal of private, loopback, link-local, CGNAT, reserved, ULA and
 cloud-metadata targets (DNS-resolved, fail closed, ambiguous authorities such
 as userinfo or backslash refused, IPv4-mapped IPv6 seen through, redirect
-target re-checked), `HERMES_ALLOW_PRIVATE_URLS` lifting everything but the
-metadata floor, `HTTP <code> from origin[: reason]` for origin errors, the
+target re-checked), `HERMES_ALLOW_PRIVATE_URLS` (explicit false wins over config) and
+`security.allow_private_urls` / legacy `browser.allow_private_urls` lifting everything but the
+metadata floor, `security.fake_ip_ranges` (undeclarable ranges dropped, default empty), the
+trusted `multimedia.nt.qq.com.cn` HTTPS host, `HTTP <code> from origin[: reason]` for origin errors, the
 60 second scrape timeout text, char budget 15000 (clamped 2000 to 500000) with
 the 75/25 head and tail window, line snapping, `[TRUNCATED]` footer,
 `[IMAGE: alt]` placeholders, binary-payload errors, `{"results": [{url, title,
@@ -2425,8 +2427,7 @@ Open gaps: DDGS, xAI, OpenAI-native and the Nous Tool Gateway / managed
 Perplexity; the keyless tiers (Tavily/Exa/Parallel/Keenable without a key
 report the missing-key error) and `web.provider_tier`; Exa and Parallel are
 spoken to over REST rather than their SDKs, so SDK-specific error wording
-differs (`<Vendor> <kind> failed: HTTP <code>: <body>`); config values for credentials (the selected profile `.env` and process environment are read); `security.allow_private_urls` /
-`fake_ip_ranges` config; the keyless rescue ring and keyless Firecrawl cloud;
+differs (`<Vendor> <kind> failed: HTTP <code>: <body>`); config values for credentials (the selected profile `.env` and process environment are read); managed-scope pins of `allow_private_urls` and `fake_ip_ranges`, netmask-form CIDR entries; the keyless rescue ring and keyless Firecrawl cloud;
 search memo, bucketed limits, and the extract disk cache; storing the full text
 of truncated pages (the footer uses upstream's "could not be stored" variant
 because `read_file` cannot reach `cache/web`); `web.extract_char_limit` and
