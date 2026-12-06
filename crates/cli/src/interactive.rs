@@ -235,7 +235,11 @@ fn say(json: bool, text: &str) {
 
 enum Flow {
     Continue,
-    Exit { delete: bool },
+    /// `/retry`: send this text to the model as the next user message.
+    Send(String),
+    Exit {
+        delete: bool,
+    },
 }
 
 struct Repl {
@@ -309,6 +313,14 @@ fn sanitize_title(raw: &str) -> Result<String, String> {
         return Err(format!("Title too long ({length} chars, max 100)"));
     }
     Ok(cleaned)
+}
+
+/// The text of a refused or failed rewind, as upstream's `str(exc)`.
+fn rewind_error(error: &AdapterError) -> String {
+    match error.downcast_ref::<hermes_sqlite::RewindRefused>() {
+        Some(refused) => refused.to_string(),
+        None => error.to_string(),
+    }
 }
 
 impl Repl {
@@ -496,6 +508,11 @@ impl Repl {
                     self.json,
                     "  \u{2728} (\u{25d5}\u{203f}\u{25d5})\u{2728} Fresh start! Screen cleared and conversation reset.\n",
                 );
+                Ok(Flow::Continue)
+            }
+            "retry" => self.retry().await,
+            "undo" => {
+                self.undo(args).await?;
                 Ok(Flow::Continue)
             }
             "history" => {
@@ -747,6 +764,109 @@ impl Repl {
             .map_err(anyhow::Error::from_boxed)
             .context("load compaction")?;
         Ok(hermes_runtime::compaction::apply(rows, compaction.as_ref()))
+    }
+
+    /// `retry_last`: rewind the last user turn durably and return its text to re-send.
+    async fn retry(&mut self) -> Result<Flow> {
+        let messages = self.view().await?;
+        if messages.is_empty() {
+            say(self.json, "(._.) No messages to retry.");
+            return Ok(Flow::Continue);
+        }
+        if !messages
+            .iter()
+            .any(|message| matches!(message, Message::User { .. }))
+        {
+            say(self.json, "(._.) No user message found to retry.");
+            return Ok(Flow::Continue);
+        }
+        match self.session.rewind_user_turns(1).await {
+            Ok(rewound) => {
+                let Some(Message::User { content }) = rewound.removed.first() else {
+                    return Ok(Flow::Continue);
+                };
+                let (text, suffix) = preview(content, 60);
+                say(self.json, &format!("(^_^)b Retrying: \"{text}{suffix}\""));
+                Ok(Flow::Send(content.clone()))
+            }
+            Err(error) => {
+                say(
+                    self.json,
+                    &format!(
+                        "(x_x) Retry rewind failed; history was not changed: {}",
+                        rewind_error(&error)
+                    ),
+                );
+                Ok(Flow::Continue)
+            }
+        }
+    }
+
+    /// `undo_last`: back up N user turns, soft-deleting them on disk. The line REPL has no
+    /// input buffer to prefill, so the backed-up text is only shown.
+    async fn undo(&mut self, args: &str) -> Result<()> {
+        let mut turns = 1usize;
+        if let Some(raw) = args.split_whitespace().next() {
+            match raw.parse::<i128>() {
+                Ok(value) => turns = usize::try_from(value.max(1)).unwrap_or(usize::MAX),
+                Err(_) => {
+                    say(
+                        self.json,
+                        &format!("Invalid count \"{raw}\" \u{2014} use /undo or /undo N."),
+                    );
+                    return Ok(());
+                }
+            }
+        }
+        let messages = self.view().await?;
+        if messages.is_empty() {
+            say(self.json, "(._.) No messages to undo.");
+            return Ok(());
+        }
+        if !messages
+            .iter()
+            .any(|message| matches!(message, Message::User { .. }))
+        {
+            say(self.json, "(._.) No user message found to undo.");
+            return Ok(());
+        }
+        let rewound = match self.session.rewind_user_turns(turns).await {
+            Ok(rewound) => rewound,
+            Err(error) => {
+                say(
+                    self.json,
+                    &format!(
+                        "(x_x) Undo failed; history was not changed: {}",
+                        rewind_error(&error)
+                    ),
+                );
+                return Ok(());
+            }
+        };
+        let backup = match rewound.removed.first() {
+            Some(Message::User { content }) => content.as_str(),
+            _ => "",
+        };
+        let (text, suffix) = preview(backup, 60);
+        let noun = if rewound.turns_undone == 1 {
+            "turn"
+        } else {
+            "turns"
+        };
+        say(
+            self.json,
+            &format!(
+                "(^_^)b Undid {} {noun} ({} message(s)). Backed up to: \"{text}{suffix}\"",
+                rewound.turns_undone,
+                rewound.removed.len()
+            ),
+        );
+        let remaining = self.view().await?.len();
+        say(
+            self.json,
+            &format!("  {remaining} message(s) remaining in history."),
+        );
+        Ok(())
     }
 
     async fn history(&self) -> Result<()> {
@@ -1291,6 +1411,7 @@ pub async fn run(setup: Setup) -> Result<()> {
         if text.is_empty() {
             continue;
         }
+        let mut resend: Option<String> = None;
         // A path such as `/tmp/x` is a message, not a command.
         let is_command = text.starts_with('/')
             && text
@@ -1314,14 +1435,18 @@ pub async fn run(setup: Setup) -> Result<()> {
             }
             match repl.dispatch(def, &line).await {
                 Ok(Flow::Continue) => {}
+                Ok(Flow::Send(message)) => resend = Some(message),
                 Ok(Flow::Exit { delete: remove }) => {
                     delete = remove;
                     break;
                 }
                 Err(error) => eprintln!("Error: {error:#}"),
             }
-            continue;
+            if resend.is_none() {
+                continue;
+            }
         }
+        let text = resend.as_deref().unwrap_or(text);
         repl.agent_started = true;
         let result = crate::run_one_turn(
             &mut repl.session,
