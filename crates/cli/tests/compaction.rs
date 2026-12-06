@@ -203,6 +203,11 @@ fn disabled_compression_sends_the_full_history() {
 }
 
 fn read_request(socket: &std::net::TcpStream) -> Value {
+    read_request_with_auth(socket).0
+}
+
+/// The request body and its `Authorization` header.
+fn read_request_with_auth(socket: &std::net::TcpStream) -> (Value, Option<String>) {
     let mut reader = BufReader::new(socket);
     let headers: Vec<_> = (&mut reader)
         .lines()
@@ -217,9 +222,14 @@ fn read_request(socket: &std::net::TcpStream) -> Value {
                 .then(|| value.trim().parse::<usize>().unwrap())
         })
         .unwrap();
+    let authorization = headers.iter().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("authorization")
+            .then(|| value.trim().to_owned())
+    });
     let mut body = vec![0; length];
     reader.read_exact(&mut body).unwrap();
-    serde_json::from_slice(&body).unwrap()
+    (serde_json::from_slice(&body).unwrap(), authorization)
 }
 
 /// Seed a session past the compaction trigger with the fixture model, then resume it against
@@ -374,6 +384,22 @@ fn scripted_endpoint(
     extra_config: &str,
     responses: Vec<(u16, Value)>,
 ) -> (Vec<Value>, String, TempDir) {
+    let (requests, _, session, directory) =
+        scripted_with_aux(extra_config, "", responses, Vec::new());
+    (requests, session, directory)
+}
+
+/// What an auxiliary loopback endpoint received: the body and the `Authorization` header.
+type AuxRequests = Vec<(Value, Option<String>)>;
+
+/// `scripted_endpoint` with a second loopback endpoint, spliced into `extra_config` at
+/// `{AUX}`, that answers `aux_responses` in order.
+fn scripted_with_aux(
+    extra_config: &str,
+    dotenv: &str,
+    responses: Vec<(u16, Value)>,
+    aux_responses: Vec<(u16, Value)>,
+) -> (Vec<Value>, AuxRequests, String, TempDir) {
     let directory = TempDir::new().expect("temporary profile");
     let root = directory.path();
     std::fs::create_dir_all(root.join("state")).unwrap();
@@ -394,6 +420,10 @@ fn scripted_endpoint(
     }
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let aux_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let aux_base = format!("http://{}/v1", aux_listener.local_addr().unwrap());
+    let extra_config = extra_config.replace("{AUX}", &aux_base);
+    std::fs::write(root.join("state/.env"), dotenv).unwrap();
     std::fs::write(
         root.join("state/config.yaml"),
         format!(
@@ -402,6 +432,25 @@ fn scripted_endpoint(
     )
     .unwrap();
     let count = responses.len();
+    let aux_count = aux_responses.len();
+    let aux_server = thread::spawn(move || {
+        let mut requests = Vec::new();
+        for (status, body) in aux_responses {
+            let (mut socket, _) = aux_listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            requests.push(read_request_with_auth(&socket));
+            let body = body.to_string();
+            write!(
+                socket,
+                "HTTP/1.1 {status} Status\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+        requests
+    });
     let server = thread::spawn(move || {
         let mut requests = Vec::new();
         for (status, body) in responses {
@@ -437,12 +486,14 @@ fn scripted_endpoint(
         .unwrap();
     let requests = server.join().unwrap();
     assert_eq!(requests.len(), count);
+    let aux_requests = aux_server.join().unwrap();
+    assert_eq!(aux_requests.len(), aux_count);
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    (requests, session, directory)
+    (requests, aux_requests, session, directory)
 }
 
 fn completion(content: &str, finish: &str) -> Value {
@@ -534,4 +585,96 @@ fn a_truncated_summary_response_still_records_its_usage_and_keeps_the_history() 
         )
         .unwrap();
     assert_eq!((calls, input), (1, 1200));
+}
+
+const AUX_SUMMARY: &str =
+    "## Historical Task Snapshot\nStale task\n\n## Goal\nAUX ENDPOINT SUMMARY";
+
+#[test]
+fn the_summary_goes_to_the_auxiliary_endpoint_with_its_own_key_and_usage_is_billed_there() {
+    let (requests, aux, session, directory) = scripted_with_aux(
+        "auxiliary: {compression: {model: aux-model, base_url: '{AUX}', api_key: aux-secret}}\n",
+        "",
+        vec![(200, completion("done", "stop"))],
+        vec![(200, completion(AUX_SUMMARY, "stop"))],
+    );
+    assert_eq!(aux.len(), 1);
+    assert_eq!(aux[0].0["model"], "aux-model");
+    assert_eq!(aux[0].1.as_deref(), Some("Bearer aux-secret"));
+    assert!(
+        aux[0].0["messages"]
+            .to_string()
+            .contains("TURNS TO SUMMARIZE")
+    );
+    // The main endpoint only sees the continued turn, with the auxiliary summary in history.
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["model"], "main-model");
+    assert!(
+        requests[0]["messages"]
+            .to_string()
+            .contains("AUX ENDPOINT SUMMARY")
+    );
+    let connection =
+        rusqlite::Connection::open(directory.path().join("state/sessions.sqlite3")).unwrap();
+    let (model, provider, base_url, input): (String, String, String, i64) = connection
+        .query_row(
+            "SELECT model, billing_provider, billing_base_url, input_tokens FROM session_model_usage \
+             WHERE session_id = ?1 AND task = 'compression'",
+            [&session],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(model, "aux-model");
+    assert_eq!(provider, "custom");
+    assert!(base_url.starts_with("http://127.0.0.1:"), "{base_url}");
+    assert_eq!(input, 1200);
+}
+
+#[test]
+fn a_failed_auxiliary_endpoint_is_retried_on_the_main_model_with_the_main_key() {
+    let (requests, aux, _, _directory) = scripted_with_aux(
+        "auxiliary: {compression: {provider: custom, base_url: '{AUX}', api_key: aux-secret}}\n",
+        "",
+        vec![
+            (200, completion(AUX_SUMMARY, "stop")),
+            (200, completion("done", "stop")),
+        ],
+        vec![(500, json!({"error": "aux down"}))],
+    );
+    assert_eq!(aux.len(), 1);
+    // No auxiliary model named: the route keeps the main model's name.
+    assert_eq!(aux[0].0["model"], "main-model");
+    assert_eq!(requests[0]["model"], "main-model");
+    assert_eq!(requests[0]["messages"], aux[0].0["messages"]);
+    assert!(
+        requests[1]["messages"]
+            .to_string()
+            .contains("AUX ENDPOINT SUMMARY")
+    );
+}
+
+#[test]
+fn an_unresolvable_auxiliary_provider_keeps_summaries_on_the_main_model() {
+    let (requests, aux, _, _directory) = scripted_with_aux(
+        "auxiliary: {compression: {provider: no-such-provider, model: cheap}}\n",
+        "",
+        vec![
+            (200, completion(AUX_SUMMARY, "stop")),
+            (200, completion("done", "stop")),
+        ],
+        Vec::new(),
+    );
+    assert!(aux.is_empty());
+    assert_eq!(requests[0]["model"], "main-model");
+}
+
+#[test]
+fn a_key_env_value_that_only_the_profile_dotenv_defines_authenticates_the_auxiliary_call() {
+    let (_, aux, _, _directory) = scripted_with_aux(
+        "auxiliary: {compression: {model: aux-model, base_url: '{AUX}', key_env: AUX_ONLY_KEY}}\n",
+        "AUX_ONLY_KEY=dotenv-secret\n",
+        vec![(200, completion("done", "stop"))],
+        vec![(200, completion(AUX_SUMMARY, "stop"))],
+    );
+    assert_eq!(aux[0].1.as_deref(), Some("Bearer dotenv-secret"));
 }

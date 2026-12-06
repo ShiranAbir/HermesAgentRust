@@ -267,6 +267,8 @@ Track the port against Nous Research Hermes Agent at
     retry once on the main model after a distinct `auxiliary.compression.model` fails, back off after a
     structural no-op, skip the summary call after two fallbacks in a row or a feasibility strike, and
     record usage for summary calls that fail after a response.
+  - [x] Route `auxiliary.compression` to its own endpoint: non-`auto` named providers (`openai`, `anthropic`, `openrouter`, or any with a `base_url`), a distinct `base_url` and `api_key`/`key_env`, `api_mode` or URL-inferred api mode, and usage billed under the auxiliary model and endpoint, keeping the main-model retry.
+  - [ ] Port the rest of the auxiliary provider registry (OAuth and pool providers, `custom_providers`, `inherit_from`), and other auxiliary tasks.
   - [x] Send compaction summary requests through the Anthropic Messages and
     Responses adapters (upstream request body per api_mode, tool history as
     text on Messages) and compact gateway turns with the profile's

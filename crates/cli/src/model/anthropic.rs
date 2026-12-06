@@ -27,6 +27,7 @@ pub struct Messages {
     pub(super) system_prompt: Option<String>,
     thinking: ThinkingReplay,
     pub(super) summary_model: Option<String>,
+    pub(super) auxiliary: Option<Box<super::Auxiliary>>,
 }
 
 impl Messages {
@@ -100,7 +101,16 @@ impl Messages {
             stream,
             system_prompt,
             summary_model: None,
+            auxiliary: None,
         })
+    }
+
+    /// Send requests with an explicit API key instead of the ambient one.
+    pub fn with_api_key(mut self, key: &str) -> Result<Self> {
+        let mut header = HeaderValue::from_str(key).context("invalid Anthropic API key")?;
+        header.set_sensitive(true);
+        self.key = Some(header);
+        Ok(self)
     }
 
     /// Route summary calls to `auxiliary.compression.model`; a model equal to the main one is

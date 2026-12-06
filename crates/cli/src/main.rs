@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod auxiliary;
 mod compaction;
 mod credentials;
 mod cron_list;
@@ -482,8 +483,9 @@ async fn main() -> Result<()> {
                     let api_mode =
                         ApiMode::resolve(api_mode, config.api_mode.as_deref(), &base_url)?;
                     let definitions = tools.definitions()?;
-                    let summary_model = config.compression.summary_model.clone();
-                    match api_mode {
+                    let compression = config.compression;
+                    let main_model_name = model.clone();
+                    let built = match api_mode {
                         ApiMode::ChatCompletions => {
                             ChatModel::Completions(Completions::with_system_prompt(
                                 &base_url,
@@ -513,8 +515,8 @@ async fn main() -> Result<()> {
                             )?
                             .with_reasoning(reasoning),
                         ),
-                    }
-                    .with_summary_model(summary_model)
+                    };
+                    auxiliary::apply(built, &main_model_name, &compression)
                 }
             };
             let mut session = SqliteSession::open(root.clone(), id, is_resume)

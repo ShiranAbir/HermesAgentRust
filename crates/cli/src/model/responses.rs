@@ -28,6 +28,7 @@ pub struct Responses {
     base_url: String,
     reasoning: Option<ReasoningConfig>,
     pub(super) summary_model: Option<String>,
+    pub(super) auxiliary: Option<Box<super::Auxiliary>>,
 }
 
 impl Responses {
@@ -90,7 +91,15 @@ impl Responses {
             base_url: base_url.to_owned(),
             reasoning: None,
             summary_model: None,
+            auxiliary: None,
         })
+    }
+
+    /// Send requests with an explicit API key instead of the ambient one.
+    #[must_use]
+    pub fn with_api_key(mut self, key: String) -> Self {
+        self.key = Some(key);
+        self
     }
 
     /// Route summary calls to `auxiliary.compression.model`; a model equal to the main one is
