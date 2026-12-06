@@ -26,6 +26,7 @@ struct Reply {
     body: String,
     /// Hold the response until this is notified.
     hold: Option<std::sync::Arc<tokio::sync::Notify>>,
+    request_received: Option<std::sync::Arc<tokio::sync::Notify>>,
 }
 
 fn sse(frames: &[Value]) -> String {
@@ -70,6 +71,9 @@ async fn provider(
                 bytes.extend_from_slice(&chunk[..read]);
             }
             requests.push(serde_json::from_slice(&bytes[header_end..]).unwrap());
+            if let Some(received) = &reply.request_received {
+                received.notify_one();
+            }
             if let Some(hold) = &reply.hold {
                 hold.notified().await;
             }
@@ -148,6 +152,7 @@ fn stream_tool_call(id: &str, name: &str, arguments: &Value) -> Reply {
     Reply {
         content_type: "text/event-stream",
         hold: None,
+        request_received: None,
         body: sse(&[
             json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":id,
                 "type":"function","function":{"name":name,
@@ -161,6 +166,7 @@ fn stream_text(text: &str) -> Reply {
     Reply {
         content_type: "text/event-stream",
         hold: None,
+        request_received: None,
         body: sse(&[
             json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":null}]}),
             json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
@@ -976,7 +982,9 @@ async fn clarify_and_resolve_unknown_answer_the_authorityless_refusal() {
 
 #[tokio::test]
 async fn a_steer_during_the_final_no_tool_call_is_handed_back_not_injected() {
-    let (last, gate) = held(stream_text("Done"));
+    let (mut last, gate) = held(stream_text("Done"));
+    let received = std::sync::Arc::new(tokio::sync::Notify::new());
+    last.request_received = Some(std::sync::Arc::clone(&received));
     let gateway = gateway_with(
         vec![
             stream_tool_call("call_1", "read_file", &json!({"path": "missing.txt"})),
@@ -988,9 +996,10 @@ async fn a_steer_during_the_final_no_tool_call_is_handed_back_not_injected() {
     let base = &gateway.base;
     let run_id = start(base, &json!({"input": "Read it"})).await;
     running(base, &run_id).await;
-    // The first call and its tool batch finish quickly; the second reply is held, so the
-    // pre-call drain has already run when the steer lands.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The second request confirms the pre-call drain finished while the reply is held.
+    tokio::time::timeout(Duration::from_secs(10), received.notified())
+        .await
+        .expect("provider received the second model request");
     let (code, _) = post(
         base,
         &format!("/v1/runs/{run_id}/steer"),
