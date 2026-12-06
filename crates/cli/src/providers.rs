@@ -152,6 +152,52 @@ pub fn main_route(
     Some(route(entry, explicit_base_url, None, explicit_mode, None))
 }
 
+/// What `build` needs to construct a wire client for a route.
+pub struct Build<'a> {
+    pub base_url: &'a str,
+    pub model: String,
+    pub mode: ApiMode,
+    pub stream: bool,
+    pub definitions: Vec<serde_json::Value>,
+    pub system_prompt: Option<String>,
+    pub cache_ttl: hermes_config::model::CacheTtl,
+    pub route_ttl_ceilings: &'a hermes_config::model::CacheTtlCeilings,
+    pub reasoning: Option<hermes_config::model::ReasoningConfig>,
+}
+
+/// The client for `args.mode`, shared by startup and the interactive `/model` switch.
+pub fn build(args: Build<'_>) -> Result<ChatModel> {
+    use crate::model::{Completions, Messages, Responses};
+    let Build {
+        base_url,
+        model,
+        mode,
+        stream,
+        definitions,
+        system_prompt,
+        cache_ttl,
+        route_ttl_ceilings,
+        reasoning,
+    } = args;
+    Ok(match mode {
+        ApiMode::ChatCompletions => ChatModel::Completions(Completions::with_system_prompt(
+            base_url,
+            model,
+            stream,
+            definitions,
+            system_prompt,
+        )?),
+        ApiMode::AnthropicMessages => ChatModel::Messages(
+            Messages::with_system_prompt(base_url, model, stream, definitions, system_prompt)?
+                .with_prompt_caching(cache_ttl, route_ttl_ceilings),
+        ),
+        ApiMode::CodexResponses => ChatModel::Responses(
+            Responses::with_system_prompt(base_url, model, stream, definitions, system_prompt)?
+                .with_reasoning(reasoning),
+        ),
+    })
+}
+
 /// Give `model` the route's credential and `extra_headers`.
 pub fn finish(model: ChatModel, route: &Route) -> Result<ChatModel> {
     let key = route.key.clone();

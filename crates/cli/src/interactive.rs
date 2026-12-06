@@ -226,6 +226,10 @@ pub struct Setup {
     pub max_model_calls: usize,
     pub compaction: Option<CompactionPolicy>,
     pub json: bool,
+    /// The named provider the main route uses, when known.
+    pub provider: Option<String>,
+    /// `--stream`, kept so a `/model` switch builds the same kind of client.
+    pub stream: bool,
 }
 
 /// Slash command output goes to stdout like upstream's `print`, or to stderr under
@@ -261,6 +265,17 @@ struct Repl {
     pending_title: Option<String>,
     /// Upstream builds its agent on the first message; `/usage` and `/compress` say so before.
     agent_started: bool,
+    provider: Option<String>,
+    stream: bool,
+    /// `/model --once`: what to put back after the next turn.
+    restore: Option<Restore>,
+    /// `_pending_model_switch_note`, prepended to the next user message.
+    pending_note: Option<String>,
+}
+
+enum Restore {
+    Model(Box<ChatModel>, Option<String>),
+    Name(String),
 }
 
 /// `_split_destructive_skip`: the argument text minus the `now` / `--yes` / `-y` tokens.
@@ -562,7 +577,7 @@ impl Repl {
                     let name = self.model.name().unwrap_or("(scripted fixture)");
                     say(self.json, &format!("  Current model: {name}"));
                 } else {
-                    self.switch_model(args);
+                    self.switch_model(args).await;
                 }
                 Ok(Flow::Continue)
             }
@@ -1359,55 +1374,237 @@ impl Repl {
         Ok(())
     }
 
-    /// `/model <name>`: switch the model for this session only (`_handle_model_switch`
-    /// without `--global`). The provider, `--once`, reset and the picker are not ported.
-    fn switch_model(&mut self, args: &str) {
-        let mut target = None;
-        for token in args.split_whitespace() {
-            match token {
-                "--session" => {}
-                flag if flag.starts_with("--") => {
-                    say(
-                        self.json,
-                        &format!("  \u{2717} /model {flag} is not supported by this port yet."),
-                    );
-                    return;
-                }
-                name if target.is_none() => target = Some(name),
-                _ => {
-                    say(self.json, "  \u{2717} Usage: /model <name> [--session]");
-                    return;
-                }
-            }
+    /// `/model ...` (`_handle_model_switch`): a typed switch with `--provider`, `--global`,
+    /// `--session`, `--once` and `reset`. The picker, `--reasoning`, `--refresh` and `--runtime`
+    /// are not ported.
+    async fn switch_model(&mut self, args: &str) {
+        if let Err(message) = self.try_switch(args).await {
+            say(self.json, &format!("  \u{2717} {message}"));
         }
-        let Some(target) = target.filter(|name| *name != "reset") else {
-            say(
-                self.json,
-                "  \u{2717} /model reset is not supported by this port yet.",
-            );
-            return;
+    }
+
+    async fn try_switch(&mut self, args: &str) -> Result<(), String> {
+        let request = SwitchRequest::parse(args)?;
+        let raw = crate::profiles::read_config(&self.root).map_err(|e| e.to_string())?;
+        let config = hermes_config::model::ModelConfig::parse(&raw)
+            .map_err(|e| format!("Could not reload profile model settings: {e}"))?;
+        let old_name = self.model.name().map(str::to_owned);
+        let Some(old_name) = old_name else {
+            return Err("The scripted fixture model cannot be switched.".to_owned());
         };
-        let config = crate::profiles::read_config(&self.root)
-            .and_then(|raw| Ok(hermes_config::model::ModelConfig::parse(&raw)?));
-        let config = match config {
-            Ok(config) => config,
-            Err(error) => {
+
+        // Resolve the target route: (model, provider name, custom route).
+        let reset = request.target.as_deref().is_some_and(is_reset_token);
+        let mut custom: Option<crate::providers::Route> = None;
+        let provider_name: Option<String>;
+        let target: String;
+        if reset {
+            let configured_provider = config
+                .provider
+                .clone()
+                .filter(|name| !name.eq_ignore_ascii_case("auto"));
+            custom = crate::providers::main_route(&config, None, None);
+            target = config
+                .model
+                .clone()
+                .or_else(|| custom.as_ref().and_then(|route| route.model.clone()))
+                .ok_or("No default model is configured in config.yaml.")?;
+            provider_name = custom
+                .as_ref()
+                .map(|route| route.provider.clone())
+                .or(configured_provider);
+            if target == old_name && provider_name == self.provider {
+                self.restore = None;
                 say(
                     self.json,
-                    &format!("  Could not reload profile model settings: {error}"),
+                    &format!("  Already on the configured default: {target}"),
                 );
-                return;
+                return Ok(());
             }
+        } else if let Some(name) = &request.provider {
+            let entry = crate::providers::find(&config.custom_providers, name).ok_or_else(|| {
+                format!("Unknown provider '{name}'. Only custom providers from config.yaml are supported by this port.")
+            })?;
+            let route = crate::providers::route(entry, None, None, None, None);
+            target = request
+                .target
+                .clone()
+                .or_else(|| route.model.clone())
+                .ok_or_else(|| {
+                    format!("Provider '{name}' has no default model; pass /model <name> --provider {name}.")
+                })?;
+            provider_name = Some(route.provider.clone());
+            custom = Some(route);
+        } else {
+            target = request.target.clone().unwrap_or_default();
+            provider_name = self.provider.clone();
+        }
+
+        // `resolve_persist_behavior`: a fresh install's first pick persists.
+        let persist = !reset
+            && !request.once
+            && !request.session
+            && (request.global || (config.model.is_none() && config.provider.is_none()));
+
+        // Swap the client. A name-only switch on the current route changes the name in place.
+        let rebuild = reset || request.provider.is_some();
+        let mut base_url: Option<String> = None;
+        let mut api_mode: Option<&'static str> = None;
+        let displaced = if rebuild {
+            let base = custom
+                .as_ref()
+                .map(|route| route.base_url.clone())
+                .or_else(|| config.base_url.clone())
+                .ok_or("set model.base_url in the selected profile")?;
+            let mode = match &custom {
+                Some(route) => route.mode,
+                None => crate::ApiMode::resolve(None, config.api_mode.as_deref(), &base)
+                    .map_err(|e| e.to_string())?,
+            };
+            let definitions = self.tools.inner.definitions().map_err(|e| e.to_string())?;
+            let built = crate::providers::build(crate::providers::Build {
+                base_url: &base,
+                model: target.clone(),
+                mode,
+                stream: self.stream,
+                definitions,
+                system_prompt: self.model.system_prompt().map(str::to_owned),
+                cache_ttl: config.cache_ttl,
+                route_ttl_ceilings: &config.route_ttl_ceilings,
+                reasoning: config.reasoning_for_model(&target),
+            })
+            .and_then(|built| match &custom {
+                Some(route) => crate::providers::finish(built, route),
+                None => Ok(built),
+            })
+            .map_err(|e| format!("Could not switch to {target}: {e:#}"))?;
+            let built = crate::auxiliary::apply(
+                built,
+                &target,
+                &config.compression,
+                &config.custom_providers,
+            );
+            base_url = Some(base);
+            api_mode = Some(mode.wire_name());
+            Some(std::mem::replace(&mut self.model, built))
+        } else {
+            if !self.model.set_name(&target, &config) {
+                return Err("The scripted fixture model cannot be switched.".to_owned());
+            }
+            None
         };
-        if !self.model.set_name(target, &config) {
+        if request.once {
+            // A second `--once` before the turn restores to the route before the first.
+            if self.restore.is_none() {
+                self.restore = Some(match displaced {
+                    Some(old) => Restore::Model(Box::new(old), self.provider.clone()),
+                    None => Restore::Name(old_name.clone()),
+                });
+            }
+        } else {
+            self.restore = None;
+        }
+        self.provider = provider_name.clone();
+
+        let label = provider_name
+            .clone()
+            .unwrap_or_else(|| "the configured endpoint".to_owned());
+        self.pending_note = Some(format!(
+            "[Note: model was just switched from {old_name} to {target} via {label}. {}Adjust your self-identification accordingly.]",
+            if request.once {
+                "This override applies to the next turn only. "
+            } else {
+                ""
+            }
+        ));
+        say(self.json, &format!("  \u{2713} Model switched: {target}"));
+        if let Some(name) = &provider_name {
+            say(self.json, &format!("    Provider: {name}"));
+        }
+        let mut persisted = false;
+        if persist {
+            let mut result =
+                crate::profiles::set_config_value(&self.root, "model", "default", &target);
+            if result.is_ok()
+                && let Some(name) = &provider_name
+            {
+                result = crate::profiles::set_config_value(&self.root, "model", "provider", name);
+            }
+            match result {
+                Ok(()) => persisted = true,
+                Err(error) => say(
+                    self.json,
+                    &format!("    Could not save to config.yaml: {error:#}"),
+                ),
+            }
+        }
+        if persisted {
+            say(self.json, "    Saved to config.yaml");
+        } else if request.once {
             say(
                 self.json,
-                "  \u{2717} The scripted fixture model cannot be switched.",
+                "    (next turn only \u{2014} restores after one response)",
             );
-            return;
+        } else {
+            say(
+                self.json,
+                "    (session only \u{2014} add --global to persist)",
+            );
         }
-        say(self.json, &format!("  \u{2713} Model switched: {target}"));
-        say(self.json, "    (session only)");
+        // The row records what this session runs even on `--global`; `--once` never touches it.
+        if !request.once {
+            let route = hermes_sqlite::SessionRoute {
+                model: target.clone(),
+                provider: provider_name,
+                base_url,
+                api_mode: api_mode.map(str::to_owned),
+            };
+            if let Err(error) = hermes_sqlite::set_session_route(
+                self.root.clone(),
+                self.session.id().clone(),
+                route,
+            )
+            .await
+            {
+                say(
+                    self.json,
+                    &format!("    Could not update the session's model: {error}"),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// After a turn, put back the route a `/model --once` displaced.
+    fn restore_once(&mut self) {
+        match self.restore.take() {
+            None => {}
+            Some(Restore::Model(old, provider)) => {
+                self.model = *old;
+                self.provider = provider;
+            }
+            Some(Restore::Name(name)) => {
+                let config = crate::profiles::read_config(&self.root)
+                    .ok()
+                    .and_then(|raw| hermes_config::model::ModelConfig::parse(&raw).ok())
+                    .unwrap_or_default();
+                self.model.set_name(&name, &config);
+            }
+        }
+    }
+
+    /// Rough tokens in the frozen prompt, tool schemas and transcript.
+    async fn context_estimate(&self) -> Result<u64> {
+        let messages = self.view().await?;
+        let mut total = hermes_runtime::compaction::estimate_tokens_rough(
+            self.model.system_prompt().unwrap_or(""),
+        );
+        for definition in self.tools.inner.definitions()? {
+            total += hermes_runtime::compaction::estimate_tokens_rough(
+                &serde_json::to_string(&definition).unwrap_or_default(),
+            );
+        }
+        Ok(total + hermes_runtime::compaction::estimate_messages_tokens(&messages))
     }
 
     /// `_show_session_status`: the gateway-style session report.
@@ -1455,8 +1652,33 @@ impl Repl {
         if !title.is_empty() {
             lines.push(format!("Title: {title}"));
         }
-        lines.push(format!("Model: {} (unknown)", model.unwrap_or("(unknown)")));
+        lines.push(format!(
+            "Model: {} ({})",
+            model.unwrap_or("(unknown)"),
+            self.provider.as_deref().unwrap_or("unknown")
+        ));
+        let config =
+            hermes_config::model::ModelConfig::parse(&crate::profiles::read_config(&self.root)?)?;
+        match model.and_then(|name| config.reasoning_for_model(name)) {
+            Some(hermes_config::model::ReasoningConfig::Disabled) => {
+                lines.push("Reasoning: off".to_owned());
+            }
+            Some(hermes_config::model::ReasoningConfig::Effort(effort)) => {
+                lines.push(format!("Reasoning: {effort}"));
+            }
+            None => {}
+        }
         lines.push(format!("Approvals: {}", approval_mode_name(policy.mode)));
+        let limit = self.compaction.as_ref().map_or(0, |p| p.context_length);
+        if self.agent_started && limit > 0 {
+            let used = self.context_estimate().await?.min(limit);
+            let left = 100u64.saturating_sub(used * 100 / limit);
+            lines.push(format!(
+                "Context: {left}% left \u{b7} {} / {} tokens used (estimated)",
+                crate::slash::thousands(i64::try_from(used).unwrap_or(i64::MAX)),
+                crate::slash::thousands(i64::try_from(limit).unwrap_or(i64::MAX)),
+            ));
+        }
         lines.push(format!("Created: {stamp}"));
         lines.push(format!("Last Activity: {stamp}"));
         lines.push(format!("Tokens: {}", crate::slash::thousands(tokens)));
@@ -1556,6 +1778,60 @@ impl Repl {
     }
 }
 
+fn is_reset_token(target: &str) -> bool {
+    target.trim().eq_ignore_ascii_case("reset")
+}
+
+const SWITCH_USAGE: &str =
+    "Usage: /model <name> [--provider <slug>] [--global | --session | --once]  |  /model reset";
+
+/// `parse_model_switch_args`: the `/model` flags this port handles.
+#[derive(Default)]
+struct SwitchRequest {
+    target: Option<String>,
+    provider: Option<String>,
+    global: bool,
+    session: bool,
+    once: bool,
+}
+
+impl SwitchRequest {
+    fn parse(args: &str) -> Result<Self, String> {
+        let mut request = Self::default();
+        let mut tokens = args.split_whitespace();
+        while let Some(token) = tokens.next() {
+            match token {
+                "--global" => request.global = true,
+                "--session" => request.session = true,
+                "--once" => request.once = true,
+                "--provider" => match tokens.next() {
+                    Some(name) => request.provider = Some(name.to_owned()),
+                    None => return Err(SWITCH_USAGE.to_owned()),
+                },
+                flag if flag.starts_with("--") => {
+                    return Err(format!("/model {flag} is not supported by this port yet."));
+                }
+                name if request.target.is_none() => request.target = Some(name.to_owned()),
+                _ => return Err(SWITCH_USAGE.to_owned()),
+            }
+        }
+        let flags = request.global || request.session || request.once || request.provider.is_some();
+        if request.target.as_deref().is_some_and(is_reset_token) && flags {
+            return Err("/model reset takes no flags \u{2014} it clears this session's model override so the configured default applies again.".to_owned());
+        }
+        if request.once && request.global {
+            return Err("/model --once cannot be combined with --global".to_owned());
+        }
+        if request.once && request.target.is_none() && request.provider.is_none() {
+            return Err("/model --once requires a model or provider.".to_owned());
+        }
+        if request.target.is_none() && request.provider.is_none() {
+            return Err(SWITCH_USAGE.to_owned());
+        }
+        Ok(request)
+    }
+}
+
 fn approval_mode_name(mode: hermes_config::approval::ApprovalMode) -> &'static str {
     use hermes_config::approval::ApprovalMode;
     match mode {
@@ -1574,6 +1850,8 @@ pub async fn run(setup: Setup) -> Result<()> {
         max_model_calls,
         compaction,
         json,
+        provider,
+        stream,
     } = setup;
     let timeout = crate::write_file::prompt_timeout(root.clone()).await;
     let grants = Arc::new(
@@ -1613,6 +1891,10 @@ pub async fn run(setup: Setup) -> Result<()> {
         started: Instant::now(),
         pending_title: None,
         agent_started: false,
+        provider,
+        stream,
+        restore: None,
+        pending_note: None,
     };
     let tty = io::stdin().is_terminal();
     let mut delete = false;
@@ -1664,6 +1946,11 @@ pub async fn run(setup: Setup) -> Result<()> {
             }
         }
         let text = resend.as_deref().unwrap_or(text);
+        let text = match repl.pending_note.take() {
+            Some(note) => format!("{note}\n\n{text}"),
+            None => text.to_owned(),
+        };
+        let text = text.as_str();
         repl.agent_started = true;
         let result = crate::run_one_turn(
             &mut repl.session,
@@ -1679,6 +1966,7 @@ pub async fn run(setup: Setup) -> Result<()> {
         if let Err(error) = result {
             eprintln!("Error: {error:#}");
         }
+        repl.restore_once();
         if let Some(title) = repl.pending_title.clone()
             && repl
                 .session

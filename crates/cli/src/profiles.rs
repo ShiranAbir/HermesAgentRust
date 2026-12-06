@@ -184,6 +184,12 @@ fn verify(text: &str, section: &str, key: &str, value: &str) -> Result<()> {
         ("approvals", "mode") => hermes_config::approval::ApprovalPolicy::parse(text)
             .ok()
             .map(|policy| format!("{:?}", policy.mode).to_lowercase()),
+        ("model", "default") => hermes_config::model::ModelConfig::parse(text)
+            .ok()
+            .and_then(|config| config.model),
+        ("model", "provider") => hermes_config::model::ModelConfig::parse(text)
+            .ok()
+            .and_then(|config| config.provider),
         _ => return Ok(()),
     };
     ensure!(
