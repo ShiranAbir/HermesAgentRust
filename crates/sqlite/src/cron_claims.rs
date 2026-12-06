@@ -46,6 +46,15 @@ impl SqliteCronClaims {
                     PRIMARY KEY(job_id, occurrence)
                 );",
             )?;
+            let connection = connect(&db_path)?;
+            let has_time = connection
+                .prepare("PRAGMA table_info(cron_claims)")?
+                .query_map([], |row| row.get::<_, String>(1))?
+                .any(|name| name.is_ok_and(|name| name == "claimed_at"));
+            if !has_time {
+                // Nullable: claims made before this column existed are never auto-recovered.
+                connection.execute("ALTER TABLE cron_claims ADD COLUMN claimed_at INTEGER", [])?;
+            }
             Ok(Self { db_path })
         })
         .await?
@@ -57,6 +66,19 @@ impl SqliteCronClaims {
         &self,
         job_id: &str,
         occurrence: &str,
+    ) -> Result<Option<CronClaim>, AdapterError> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        self.try_claim_at(job_id, occurrence, now).await
+    }
+
+    /// Like `try_claim`, stamping the claim with a caller-supplied clock (epoch seconds).
+    pub async fn try_claim_at(
+        &self,
+        job_id: &str,
+        occurrence: &str,
+        claimed_at: i64,
     ) -> Result<Option<CronClaim>, AdapterError> {
         if job_id.is_empty() || occurrence.is_empty() {
             return Err(io::Error::new(
@@ -73,11 +95,11 @@ impl SqliteCronClaims {
         let path = self.db_path.clone();
         tokio::task::spawn_blocking(move || {
             let inserted = connect(&path)?.execute(
-                "INSERT INTO cron_claims(job_id, occurrence, token)
-                 SELECT ?1, ?2, ?3 WHERE NOT EXISTS (
+                "INSERT INTO cron_claims(job_id, occurrence, token, claimed_at)
+                 SELECT ?1, ?2, ?3, ?4 WHERE NOT EXISTS (
                      SELECT 1 FROM cron_outcomes WHERE job_id = ?1 AND occurrence = ?2
                  ) ON CONFLICT(job_id) DO NOTHING",
-                params![claim.job_id, claim.occurrence, claim.token],
+                params![claim.job_id, claim.occurrence, claim.token, claimed_at],
             )?;
             Ok((inserted == 1).then_some(claim))
         })
@@ -102,6 +124,23 @@ impl SqliteCronClaims {
                     },
                 )
                 .optional()?)
+        })
+        .await?
+    }
+
+    /// Epoch-second timestamp of the current claim, if it was recorded.
+    pub async fn claimed_at(&self, job_id: &str) -> Result<Option<i64>, AdapterError> {
+        let path = self.db_path.clone();
+        let job_id = job_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            Ok(connect(&path)?
+                .query_row(
+                    "SELECT claimed_at FROM cron_claims WHERE job_id = ?1",
+                    [job_id],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .optional()?
+                .flatten())
         })
         .await?
     }
