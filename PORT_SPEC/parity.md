@@ -1709,11 +1709,49 @@ to `skills.index_desc_limit` (60 to 1024, default 60), and `metadata.hermes` act
 conditions follow the offered tools. A `chat -q` session uses the shorter one-shot wording.
 The index is built once and persisted, so later skill edits do not change a stored prompt.
 
-`skill_manage` ships in upstream's default toolsets but is not ported, so the index still
-names `skill_manage(action='patch')` as upstream does. Also open: plugin, external and
-project skill roots and tiers, readiness reporting (`required_environment_variables` are
-always empty and `setup_needed` false), SKILL.md preprocessing, the discovery cache, usage
-counters, view de-duplication, `skills.auto_load`, and the hermes-agent help guidance.
+Also open for the read tools: plugin, external and project skill roots and tiers, readiness
+reporting (`required_environment_variables` are always empty and `setup_needed` false), SKILL.md
+preprocessing, the discovery cache, usage counters, view de-duplication, `skills.auto_load`, and
+the hermes-agent help guidance.
+
+## Model-facing `skill_manage`
+
+The `skills` toolset also offers upstream's `skill_manage` (order `skills_list`, `skill_view`,
+`skill_manage`) with the pinned schema: one advertised `operations` array of per-action shapes
+(`create`, `patch` targeted or full rewrite, `write_file`, `remove_file`, `delete`). The legacy
+flat single-op shape and the `edit` alias are still accepted. The schema description's
+description-width follows `skills.index_desc_limit`. Batches (max 20 ops) validate every op shape
+and the one-destructive-op-per-file clobber rule before any effect, then snapshot every touched
+skill and restore all of them on the first failure (`failed_index`, `completed_before_failure`,
+`all touched skills rolled back`); `delete` must be the sole op. Name (`^[a-z0-9][a-z0-9._-]*$`,
+64 chars), category, frontmatter (name and description mapping, 1024-char description, non-empty
+body), the 60..1024 `skills.index_desc_limit` description budget, the 100,000-char SKILL.md cap,
+the 1 MiB supporting-file cap, `references|templates|scripts|assets` file paths and upstream's
+error texts, shape hints for a text slot filled in the wrong action, and patch matching (the
+`patch` tool's exact, line-trimmed, whitespace, escape and similarity chain, with `file_preview`
+on a miss) follow upstream. Every open, read, rename and delete goes through no-follow directory
+handles, so a symlinked skill, category, support directory or file is refused with `Path escapes
+allowed directory: symbolic links are not followed`; writes use a temporary file plus rename. A
+delete refuses `hermes-agent` and skills flagged `pinned` in `skills/.usage.json`, validates
+`absorbed_into`, and removes an emptied category directory.
+
+The tool is classified as an external effect (durable checkpoint). Upstream's `skills.write_approval`
+(default off) stages the call under `pending/skills/<id>.json` and returns `staged`, `pending_id`,
+`gist` and the review message instead of writing. The opt-in `skills.guard_agent_created` scan
+reuses the memory threat patterns on the written text (only findings the write introduces block).
+When `skill_manage` is offered the tool guidance gains `SKILLS_GUIDANCE` and the memory guidance
+switches to the "Skills come first" wording; the `## Skills` index text is unconditional upstream
+and unchanged.
+
+Deviations: `remove_file SKILL.md` is refused (upstream would delete the manifest), a
+`<other>/SKILL.md` file path is refused instead of creating a nested skill, a `.`-component file
+path is normalized as Python does. Open: the curator and background-review guards (locks, pinned
+sidecar writes, read-before-write, archive-on-delete, `absorbed_into` consolidation rules), the
+usage and audit ledgers and prompt-cache clearing, `skills.create_dir` and external roots, the
+advisory skill linter (`lint_warnings`), upstream's `skills_guard` scanner (pattern set and
+report text), cross-profile not-found hints, a cross-process lock (the lock is in-process), YAML
+parse-error detail, `/skills pending|approve|diff` review of staged writes, and
+`system_prompt_preview` fidelity for non-ASCII widths.
 
 Authenticated gateway chat uses the same profile persona reader in all three
 provider modes. The pinned gateway comparison verifies that unauthorized

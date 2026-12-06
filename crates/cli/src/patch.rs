@@ -206,6 +206,55 @@ fn apply(
     Ok(result)
 }
 
+/// The outcome of one find-and-replace over in-memory text, as `skill_manage` needs it.
+pub(crate) struct TextPatch {
+    pub text: String,
+    pub count: usize,
+    pub note: Option<String>,
+}
+
+/// Upstream `fuzzy_find_and_replace` for text that is not a workspace file: the same
+/// strategy chain, error texts and no-match hints as the `patch` tool.
+pub(crate) fn patch_text(
+    content: &str,
+    old: &str,
+    new: &str,
+    all: bool,
+) -> Result<TextPatch, String> {
+    if old == new {
+        return Err(IDENTICAL_STRINGS_ERROR.to_owned());
+    }
+    let edit = Replacement {
+        path: PathBuf::new(),
+        old,
+        new,
+        all,
+    };
+    match replace_text(content, &edit) {
+        Ok(Some(replaced)) => {
+            let exact = content.matches(old).count();
+            Ok(TextPatch {
+                count: if all && exact > 0 { exact } else { 1 },
+                note: combined_note(
+                    replaced.gutter_stripped,
+                    boundary_note(
+                        &replaced.similarity.into_iter().collect::<Vec<_>>(),
+                        "old_string's",
+                        "",
+                    ),
+                ),
+                text: replaced.text,
+            })
+        }
+        Ok(None) => Err(format!(
+            "{NO_MATCH}{}{}",
+            miss_suffix(content, old),
+            no_match_hint(NO_MATCH, old, content)
+        )),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 const NO_MATCH: &str = "Could not find a match for old_string in the file";
 
 /// Replaced text plus the similarity strategy (`block_anchor` or

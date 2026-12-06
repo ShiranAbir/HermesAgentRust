@@ -307,9 +307,13 @@ Track the port against Nous Research Hermes Agent at
     Upstream registry inspection remains open.
   - [x] Offer `skills_list` and `skill_view` (`--toolset skills`, gateway default) with
     progressive disclosure, linked files under the skill directory, enablement filtering and the
-    persisted `## Skills` prompt index. Open: `skill_manage` (in upstream's default toolsets),
-    plugin skills, external/project skill roots, readiness env capture and preprocessing, the
+    persisted `## Skills` prompt index. Open: plugin skills, external/project skill roots, readiness env capture and preprocessing, the
     per-session catalog cache, and the hermes-agent help guidance.
+  - [x] Offer `skill_manage` (create, targeted and full-rewrite patch, write_file, remove_file,
+    delete; atomic batches with rollback; no-follow path and symlink protection; size and
+    frontmatter validation; `skills.write_approval` staging; opt-in scan; `SKILLS_GUIDANCE`).
+    Open: curator/background-review guards, usage and audit ledgers, `skills.create_dir` and
+    external roots, the skill linter and `skills_guard` scanner, `/skills pending` review.
   - [x] Filter the local catalog by source and profile skill enablement.
   - [x] List configured MCP servers from the selected profile without contacting them.
 - [ ] **Client rewrites.** Port the TUI, dashboard, and desktop shell using the

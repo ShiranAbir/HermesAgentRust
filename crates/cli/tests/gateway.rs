@@ -298,7 +298,13 @@ async fn gateway_chat_completions_uses_profile_provider_and_commits_session() {
             let request: Value =
                 serde_json::from_slice(&bytes[header_end..header_end + length]).unwrap();
             assert_eq!(request["model"], "profile-model");
-            assert_eq!(request["messages"], expected);
+            // `skill_manage` is offered, so upstream's SKILLS_GUIDANCE leads every request.
+            let mut messages = request["messages"].as_array().unwrap().clone();
+            assert_eq!(
+                messages.remove(0),
+                json!({"role": "system", "content": "When you work out a non-trivial workflow, record it with skill_manage for future reuse."})
+            );
+            assert_eq!(Value::Array(messages), expected);
             assert_eq!(request["stream"], streaming);
             let mut tool_names: Vec<&str> = request["tools"]
                 .as_array()
@@ -313,6 +319,7 @@ async fn gateway_chat_completions_uses_profile_provider_and_commits_session() {
                     "patch",
                     "read_file",
                     "search_files",
+                    "skill_manage",
                     "skill_view",
                     "skills_list",
                     "todo_list",

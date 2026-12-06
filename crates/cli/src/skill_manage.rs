@@ -1,0 +1,1712 @@
+//! Model-facing `skill_manage` tool.
+//!
+//! Mirrors upstream `tools/skill_manager_tool.py`, `skill_manager_batch.py` and the skill
+//! half of `approval/write_approval.py`: the advertised call is an `operations` array that
+//! applies atomically (every touched skill is snapshotted and restored on failure), the
+//! legacy flat single-operation shape is still accepted, and `delete` must be the sole op.
+//!
+//! Every filesystem access goes through `cap-std` directory handles that never follow
+//! symlinks, so a poisoned skill tree cannot redirect a write, read or delete outside the
+//! skill. Writes land through a temporary file and a rename. Not ported: the curator and
+//! background-review guards, the usage and audit ledgers, `skills.create_dir` and external
+//! skill roots, the advisory skill linter, upstream's `skills_guard` scanner (the opt-in
+//! `skills.guard_agent_created` scan reuses the memory threat patterns instead) and the
+//! `/skills pending` review commands for staged writes.
+
+use std::ffi::OsStr;
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+use cap_std::ambient_authority;
+use cap_std::fs::{Dir, OpenOptions};
+use regex::Regex;
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::skills_tool::{
+    J, SkillsTool, clip_description, render, truthy, value_text, yaml_to_json,
+};
+use crate::threat_scan::scan_for_threats;
+
+pub const TOOL: &str = "skill_manage";
+
+const MAX_NAME_LENGTH: usize = 64;
+const MAX_DESCRIPTION_LENGTH: usize = 1024;
+const MAX_SKILL_CONTENT_CHARS: usize = 100_000;
+const MAX_SKILL_FILE_BYTES: usize = 1_048_576;
+const MAX_READ_BYTES: u64 = 4 * 1024 * 1024;
+const ALLOWED_SUBDIRS: [&str; 4] = ["assets", "references", "scripts", "templates"];
+const BATCH_MAX_OPS: usize = 20;
+const BATCH_ACTIONS: [&str; 4] = ["create", "patch", "remove_file", "write_file"];
+const NAME_RULE: &str = "Use lowercase letters, numbers, hyphens, dots, and underscores.";
+const SYMLINK_ESCAPE: &str = "Path escapes allowed directory: symbolic links are not followed";
+const PATCH_NEEDS_OLD_STRING: &str = "old_string is required for 'patch' and must be the EXACT text currently in the file. Read the target file first (read_file on the skill's SKILL.md, or the file named by file_path) and copy the snippet verbatim, then retry 'patch'. Do NOT fall back to action='write_file' — that rewrites the entire file and destroys unrelated content.";
+const PATCH_NEEDS_NEW_STRING: &str =
+    "new_string is required for 'patch'. Use an empty string to delete matched text.";
+const PATCH_EITHER_OR: &str = "Pass EITHER content (full SKILL.md rewrite) OR old_string/new_string (targeted replacement), not both.";
+const TRUTHY_STRINGS: [&str; 7] = ["on", "true", "yes", "1", "approve", "enabled", "enable"];
+
+type Pairs = Vec<(String, J)>;
+type Reply = Result<Pairs, Pairs>;
+
+fn pair(key: &str, value: J) -> (String, J) {
+    (key.to_owned(), value)
+}
+
+fn text(value: impl Into<String>) -> J {
+    J::S(value.into())
+}
+
+/// Upstream `_refusal`: `{"success": false, "error": ...}` plus extras.
+fn refusal(message: impl Into<String>) -> Pairs {
+    vec![pair("success", J::B(false)), pair("error", text(message))]
+}
+
+/// Upstream `tool_error(message, success=False)`: the error key comes first.
+fn tool_error(message: impl Into<String>) -> Pairs {
+    vec![pair("error", text(message)), pair("success", J::B(false))]
+}
+
+fn done(pairs: Pairs) -> String {
+    render(J::M(pairs))
+}
+
+fn commas(number: usize) -> String {
+    let digits = number.to_string();
+    let mut out = String::new();
+    for (index, ch) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn clip(source: &str, limit: usize, ellipsis: &str) -> String {
+    if source.chars().count() > limit {
+        format!(
+            "{}{ellipsis}",
+            source.chars().take(limit).collect::<String>()
+        )
+    } else {
+        source.to_owned()
+    }
+}
+
+fn description_text(limit: usize) -> String {
+    format!(
+        "Create, update or delete skills: your procedural memory for recurring tasks. The operations apply atomically — any failure rolls every touched skill back. Ops: create (lands in the profile's skills directory or configured skills.create_dir; must precede that skill's other ops), patch (targeted old_string/new_string fix — preferred), write_file/remove_file (supporting files), delete (sole op only). Existing skills are modified wherever they live. Description: max {limit} chars, 'Use when <trigger>. <behavior>.', never the category name (the index shows it). Write lessons, not logs: imperative rule + why, no PR numbers/dates/incident narration, one rule per lesson, references/ named by topic (extend before adding). skill_view() shows format conventions."
+    )
+}
+
+fn op_schema(action: &str, properties: Value, required: &[&str]) -> Value {
+    let mut all =
+        json!({"name": {"type": "string"}, "action": {"type": "string", "enum": [action]}});
+    if let (Some(base), Some(extra)) = (all.as_object_mut(), properties.as_object()) {
+        base.extend(extra.clone());
+    }
+    let mut needed = vec!["name", "action"];
+    needed.extend_from_slice(required);
+    json!({"type": "object", "additionalProperties": false, "properties": all, "required": needed})
+}
+
+/// The pinned `SKILL_MANAGE_SCHEMA`; the description's width follows `skills.index_desc_limit`.
+pub fn definition(limit: usize) -> Value {
+    let file_path = json!({"type": "string", "description": "Path RELATIVE to the skill's own directory, e.g. 'references/api.md' — no leading slash, never absolute; first segment references/, templates/, scripts/, or assets/."});
+    json!({
+        "name": TOOL,
+        "description": description_text(limit),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "operations": {
+                    "type": "array",
+                    "description": "Ordered ops (a single edit is a list of one); each names its target skill (lowercase, hyphens/underscores, max 64 chars). Each action is its own shape; another action's text slot is invalid.",
+                    "items": {"anyOf": [
+                        op_schema("create", json!({
+                            "content": {"type": "string", "description": "Full SKILL.md text (YAML frontmatter + markdown body)."},
+                            "category": {"type": "string", "description": "Optional category subdir (e.g. 'devops')."}
+                        }), &["content"]),
+                        op_schema("patch", json!({
+                            "old_string": {"type": "string", "description": "Text to find (same matching semantics as the patch tool)."},
+                            "new_string": {"type": "string", "description": "Replacement; empty string deletes the match."},
+                            "replace_all": {"type": "boolean", "description": "Replace all occurrences.", "default": false},
+                            "file_path": {"type": "string", "description": "Optional supporting file (write_file's shape); default SKILL.md."}
+                        }), &["old_string", "new_string"]),
+                        op_schema("patch", json!({
+                            "content": {"type": "string", "description": "Full SKILL.md rewrite (REPLACES the whole file; last resort — read it via skill_view() first)."}
+                        }), &["content"]),
+                        op_schema("write_file", json!({
+                            "file_path": file_path,
+                            "file_content": {"type": "string", "description": "Full text of the supporting file."}
+                        }), &["file_path", "file_content"]),
+                        op_schema("remove_file", json!({
+                            "file_path": {"type": "string", "description": "Supporting file (write_file's shape)."}
+                        }), &["file_path"]),
+                        op_schema("delete", json!({
+                            "absorbed_into": {"type": "string", "description": "Curator consolidation only: umbrella skill that absorbed this one (must exist)."}
+                        }), &[]),
+                    ]}
+                }
+            },
+            "required": ["operations"]
+        }
+    })
+}
+
+/// One operation: the flat call shape, or one element of `operations`.
+#[derive(Clone, Default)]
+struct Op {
+    action: String,
+    name: String,
+    content: Option<String>,
+    category: Option<String>,
+    file_path: Option<String>,
+    file_content: Option<String>,
+    old_string: Option<String>,
+    new_string: Option<String>,
+    replace_all: bool,
+    absorbed_into: Option<String>,
+}
+
+impl Op {
+    fn from_value(value: &Value, default_name: Option<&str>) -> Self {
+        let get = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_owned);
+        Self {
+            action: get("action").unwrap_or_default(),
+            name: get("name")
+                .filter(|n| !n.is_empty())
+                .or_else(|| default_name.map(str::to_owned))
+                .unwrap_or_default(),
+            content: get("content"),
+            category: get("category"),
+            file_path: get("file_path"),
+            file_content: get("file_content"),
+            old_string: get("old_string"),
+            new_string: get("new_string"),
+            replace_all: value.get("replace_all").is_some_and(truthy),
+            absorbed_into: get("absorbed_into"),
+        }
+    }
+
+    fn non_empty(value: &Option<String>) -> bool {
+        value.as_deref().is_some_and(|v| !v.is_empty())
+    }
+
+    fn payload(&self) -> Value {
+        let mut map = Map::new();
+        map.insert("action".into(), json!(self.action));
+        map.insert("name".into(), json!(self.name));
+        for (key, value) in [
+            ("content", &self.content),
+            ("category", &self.category),
+            ("file_path", &self.file_path),
+            ("file_content", &self.file_content),
+            ("old_string", &self.old_string),
+            ("new_string", &self.new_string),
+            ("absorbed_into", &self.absorbed_into),
+        ] {
+            if let Some(value) = value {
+                map.insert(key.into(), json!(value));
+            }
+        }
+        if self.replace_all {
+            map.insert("replace_all".into(), json!(true));
+        }
+        Value::Object(map)
+    }
+
+    /// Upstream `_misplaced_text_hint`: name the text slot this op filled but never reads.
+    fn misplaced_hint(&self) -> String {
+        let (reads, destination): (&[&str], &str) = match self.action.as_str() {
+            "create" | "edit" => (&["content"], "'content'"),
+            "patch" => (
+                &["content", "new_string"],
+                "old_string/new_string (targeted) or 'content' (full rewrite, last resort)",
+            ),
+            "write_file" => (&["file_content"], "'file_content'"),
+            _ => return String::new(),
+        };
+        let stray: Vec<String> = [
+            (
+                "content",
+                "create (and a full-rewrite patch)",
+                &self.content,
+            ),
+            (
+                "new_string",
+                "a targeted patch (with old_string)",
+                &self.new_string,
+            ),
+            ("file_content", "write_file", &self.file_content),
+        ]
+        .into_iter()
+        .filter(|(key, _, value)| !reads.contains(key) && value.is_some())
+        .map(|(key, owner, _)| format!("'{key}' (that key is for {owner})"))
+        .collect();
+        if stray.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " Note: this op carries {} — move that text to {destination}.",
+                stray.join(" and ")
+            )
+        }
+    }
+
+    /// Upstream `_op_shape_error`.
+    fn shape_error(&self) -> Option<String> {
+        let missing = |message: &str| Some(format!("{message}{}", self.misplaced_hint()));
+        match self.action.as_str() {
+            "create" if !Self::non_empty(&self.content) => {
+                return missing(
+                    "content is required for 'create'. Provide the full SKILL.md text (frontmatter + body).",
+                );
+            }
+            "edit" if !Self::non_empty(&self.content) => {
+                return missing(
+                    "content is required for a full rewrite. Provide the full updated SKILL.md text.",
+                );
+            }
+            "write_file" => {
+                if !Self::non_empty(&self.file_path) {
+                    return missing(
+                        "file_path is required for 'write_file'. Example: 'references/api-guide.md'",
+                    );
+                }
+                if self.file_content.is_none() {
+                    return missing("file_content is required for 'write_file'.");
+                }
+            }
+            "remove_file" if !Self::non_empty(&self.file_path) => {
+                return missing("file_path is required for 'remove_file'.");
+            }
+            "patch" => {
+                let content = Self::non_empty(&self.content);
+                if content && (Self::non_empty(&self.old_string) || self.new_string.is_some()) {
+                    return Some(PATCH_EITHER_OR.to_owned());
+                }
+                if !Self::non_empty(&self.old_string) && !content {
+                    return Some(format!("{PATCH_NEEDS_OLD_STRING}{}", self.misplaced_hint()));
+                }
+                if !content && self.new_string.is_none() {
+                    return Some(PATCH_NEEDS_NEW_STRING.to_owned());
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
+fn valid_identifier(value: &str) -> bool {
+    let mut chars = value.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && chars
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
+}
+
+fn check_identifier(value: &str, label: &str, invalid: String) -> Option<String> {
+    if value.chars().count() > MAX_NAME_LENGTH {
+        return Some(format!("{label} exceeds {MAX_NAME_LENGTH} characters."));
+    }
+    (!valid_identifier(value)).then_some(invalid)
+}
+
+fn validate_name(name: &str) -> Option<String> {
+    if name.is_empty() {
+        return Some("Skill name is required.".to_owned());
+    }
+    check_identifier(
+        name,
+        "Skill name",
+        format!("Invalid skill name '{name}'. {NAME_RULE} Must start with a letter or digit."),
+    )
+}
+
+fn validate_category(category: Option<&str>) -> Option<String> {
+    let category = category?.trim();
+    if category.is_empty() {
+        return None;
+    }
+    let invalid = format!(
+        "Invalid category '{category}'. {NAME_RULE} Categories must be a single directory name."
+    );
+    if category.contains(['/', '\\']) {
+        return Some(invalid);
+    }
+    check_identifier(category, "Category", invalid)
+}
+
+fn frontmatter_end() -> &'static Regex {
+    static END: OnceLock<Regex> = OnceLock::new();
+    END.get_or_init(|| Regex::new(r"\n---\s*\n").expect("static regex"))
+}
+
+/// Upstream `_validate_frontmatter`: the mapping, or the refusal text.
+fn validate_frontmatter(content: &str) -> Result<Map<String, Value>, String> {
+    if content.trim().is_empty() {
+        return Err("Content cannot be empty.".to_owned());
+    }
+    let content = content.trim_start_matches('\u{feff}');
+    if !content.starts_with("---") {
+        return Err(
+            "SKILL.md must start with YAML frontmatter (---). See existing skills for format."
+                .to_owned(),
+        );
+    }
+    let rest = &content[3..];
+    let Some(end) = frontmatter_end().find(rest) else {
+        return Err(
+            "SKILL.md frontmatter is not closed. Ensure you have a closing '---' line.".to_owned(),
+        );
+    };
+    let source = &rest[..end.start()];
+    let parsed = if source.trim().is_empty() {
+        Value::Null
+    } else {
+        yaml_to_json(source)
+            .ok_or_else(|| "YAML frontmatter parse error: invalid YAML".to_owned())?
+    };
+    let Value::Object(map) = parsed else {
+        return Err("Frontmatter must be a YAML mapping (key: value pairs).".to_owned());
+    };
+    for field in ["name", "description"] {
+        if !map.contains_key(field) {
+            return Err(format!("Frontmatter must include '{field}' field."));
+        }
+    }
+    if value_text(&map["description"]).chars().count() > MAX_DESCRIPTION_LENGTH {
+        return Err(format!(
+            "Description exceeds {MAX_DESCRIPTION_LENGTH} characters."
+        ));
+    }
+    if rest[end.end()..].trim().is_empty() {
+        return Err(
+            "SKILL.md must have content after the frontmatter (instructions, procedures, etc.)."
+                .to_owned(),
+        );
+    }
+    Ok(map)
+}
+
+/// Frontmatter of `content` without validation; empty when absent or unparseable.
+fn lenient_frontmatter(content: &str) -> Map<String, Value> {
+    let content = content.trim_start_matches('\u{feff}');
+    let Some(rest) = content.strip_prefix("---") else {
+        return Map::new();
+    };
+    let Some(end) = frontmatter_end().find(rest) else {
+        return Map::new();
+    };
+    match yaml_to_json(&rest[..end.start()]) {
+        Some(Value::Object(map)) => map,
+        _ => Map::new(),
+    }
+}
+
+fn description_of(content: &str) -> Option<String> {
+    let map = lenient_frontmatter(content);
+    map.get("description").map(|value| {
+        value_text(value)
+            .trim()
+            .trim_matches(['\'', '"'])
+            .to_owned()
+    })
+}
+
+fn description_preview(content: &str) -> String {
+    let map = lenient_frontmatter(content);
+    let description = map.get("description").map(value_text).unwrap_or_default();
+    description.chars().take(120).collect()
+}
+
+fn validate_content_size(content: &str, label: &str) -> Option<String> {
+    let chars = content.chars().count();
+    (chars > MAX_SKILL_CONTENT_CHARS).then(|| {
+        format!(
+            "{label} content is {} characters (limit: {}). Consider splitting into a smaller SKILL.md with supporting files in references/ or templates/.",
+            commas(chars),
+            commas(MAX_SKILL_CONTENT_CHARS)
+        )
+    })
+}
+
+/// Upstream `Path(file_path).parts`.
+fn path_parts(file_path: &str) -> Vec<String> {
+    Path::new(file_path)
+        .components()
+        .filter_map(|component| match component {
+            Component::RootDir => Some("/".to_owned()),
+            Component::ParentDir => Some("..".to_owned()),
+            Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            Component::CurDir | Component::Prefix(_) => None,
+        })
+        .collect()
+}
+
+/// Upstream `_validate_file_path`.
+fn validate_file_path(file_path: &str) -> Option<String> {
+    if file_path.is_empty() {
+        return Some("file_path is required.".to_owned());
+    }
+    let parts = path_parts(file_path);
+    if parts.iter().any(|part| part == "..") {
+        return Some("Path traversal ('..') is not allowed.".to_owned());
+    }
+    if parts.last().is_some_and(|last| last == "SKILL.md") && matches!(parts.len(), 1 | 2) {
+        return None;
+    }
+    if parts
+        .first()
+        .is_none_or(|first| !ALLOWED_SUBDIRS.contains(&first.as_str()))
+    {
+        return Some(format!(
+            "File must be under one of: {}. Got: '{file_path}'",
+            ALLOWED_SUBDIRS.join(", ")
+        ));
+    }
+    if parts.len() < 2 {
+        return Some(format!(
+            "Provide a file path, not just a directory. Example: '{}/myfile.md'",
+            parts[0]
+        ));
+    }
+    None
+}
+
+/// Python `posixpath.normpath` for the clobber guard.
+fn normpath(path: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if out.last().is_some_and(|last| *last != "..") {
+                    out.pop();
+                } else {
+                    out.push("..");
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    if out.is_empty() {
+        ".".to_owned()
+    } else {
+        out.join("/")
+    }
+}
+
+fn base_name(name: &str) -> String {
+    Path::new(name)
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            Component::ParentDir => Some("..".to_owned()),
+            _ => None,
+        })
+        .next_back()
+        .unwrap_or_default()
+}
+
+fn io_text(error: &std::io::Error) -> String {
+    error.to_string()
+}
+
+/// Walk `parts` below `dir` without following symlinks, optionally creating directories.
+fn walk(dir: &Dir, parts: &[String], create: bool) -> Result<Dir, String> {
+    let mut current = dir.try_clone().map_err(|e| io_text(&e))?;
+    for part in parts {
+        match current.symlink_metadata(OsStr::new(part)) {
+            Ok(meta) if meta.is_symlink() => return Err(SYMLINK_ESCAPE.to_owned()),
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Err(format!("'{part}' exists and is not a directory.")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && create => {
+                current
+                    .create_dir(OsStr::new(part))
+                    .map_err(|e| io_text(&e))?;
+            }
+            Err(error) => return Err(io_text(&error)),
+        }
+        current = current
+            .open_dir_nofollow(OsStr::new(part))
+            .map_err(|_| SYMLINK_ESCAPE.to_owned())?;
+    }
+    Ok(current)
+}
+
+/// Read a regular file in `dir`; `None` when missing. Symlinks are refused.
+fn read_text(dir: &Dir, name: &str) -> Result<Option<String>, String> {
+    match dir.symlink_metadata(OsStr::new(name)) {
+        Ok(meta) if meta.is_symlink() => return Err(SYMLINK_ESCAPE.to_owned()),
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Err(format!("'{name}' is not a regular file.")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io_text(&error)),
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    let file = dir
+        .open_with(OsStr::new(name), &options)
+        .map_err(|e| io_text(&e))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_READ_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| io_text(&e))?;
+    if bytes.len() as u64 > MAX_READ_BYTES {
+        return Err(format!("'{name}' is too large to edit."));
+    }
+    let content = String::from_utf8(bytes).map_err(|_| format!("'{name}' is not valid UTF-8."))?;
+    Ok(Some(content.trim_start_matches('\u{feff}').to_owned()))
+}
+
+fn temp_name(name: &str) -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// Write `bytes` to `name` through a temporary file and a rename.
+fn write_atomic(dir: &Dir, name: &str, bytes: &[u8]) -> Result<(), String> {
+    match dir.symlink_metadata(OsStr::new(name)) {
+        Ok(meta) if meta.is_symlink() => return Err(SYMLINK_ESCAPE.to_owned()),
+        Ok(meta) if meta.is_dir() => return Err(format!("'{name}' is a directory.")),
+        _ => {}
+    }
+    let temp = temp_name(name);
+    let mut options = OpenOptions::new();
+    options
+        .write(true)
+        .create_new(true)
+        .follow(FollowSymlinks::No);
+    let result = (|| {
+        let mut file = dir.open_with(OsStr::new(&temp), &options)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        dir.rename(OsStr::new(&temp), dir, OsStr::new(name))
+    })();
+    if let Err(error) = result {
+        let _ = dir.remove_file(OsStr::new(&temp));
+        return Err(io_text(&error));
+    }
+    Ok(())
+}
+
+fn is_empty(dir: &Dir) -> bool {
+    dir.entries()
+        .is_ok_and(|mut entries| entries.next().is_none())
+}
+
+/// Remove the immediate directory `parts.last()` of `root` when it is empty and real.
+fn rmdir_if_empty(root: &Dir, parts: &[String]) {
+    if parts.is_empty() {
+        return;
+    }
+    let Ok(parent) = walk(root, &parts[..parts.len() - 1], false) else {
+        return;
+    };
+    let last = OsStr::new(&parts[parts.len() - 1]);
+    if let Ok(dir) = parent.open_dir_nofollow(last)
+        && is_empty(&dir)
+    {
+        drop(dir);
+        let _ = parent.remove_dir(last);
+    }
+}
+
+/// Regular files below `dir` as `prefix`-relative `/` paths; symlinks are skipped.
+fn list_files(dir: &Dir, prefix: &str, depth: usize, out: &mut Vec<String>) {
+    if depth > 16 {
+        return;
+    }
+    let Ok(entries) = dir.entries() else { return };
+    let mut names: Vec<(String, bool)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let kind = entry.file_type().ok()?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            kind.is_file()
+                .then_some((name.clone(), false))
+                .or_else(|| kind.is_dir().then_some((name, true)))
+        })
+        .collect();
+    names.sort();
+    for (name, is_dir) in names {
+        let rel = format!("{prefix}{name}");
+        if is_dir {
+            if let Ok(sub) = dir.open_dir_nofollow(OsStr::new(&name)) {
+                list_files(&sub, &format!("{rel}/"), depth + 1, out);
+            }
+        } else {
+            out.push(rel);
+        }
+    }
+}
+
+type Snapshot = Vec<(String, Option<Vec<u8>>)>;
+
+fn snapshot_dir(dir: &Dir, prefix: &str, out: &mut Snapshot) -> Result<(), String> {
+    for entry in dir.entries().map_err(|e| io_text(&e))?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let rel = format!("{prefix}{name}");
+        let kind = entry.file_type().map_err(|e| io_text(&e))?;
+        if kind.is_symlink() {
+            return Err(format!("'{rel}' is a symbolic link"));
+        }
+        if kind.is_dir() {
+            out.push((rel.clone(), None));
+            let sub = dir
+                .open_dir_nofollow(OsStr::new(&name))
+                .map_err(|e| io_text(&e))?;
+            snapshot_dir(&sub, &format!("{rel}/"), out)?;
+        } else {
+            let content = read_bytes(dir, &name)?;
+            out.push((rel, Some(content)));
+        }
+    }
+    Ok(())
+}
+
+fn read_bytes(dir: &Dir, name: &str) -> Result<Vec<u8>, String> {
+    let mut options = OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    let file = dir
+        .open_with(OsStr::new(name), &options)
+        .map_err(|e| io_text(&e))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_READ_BYTES * 4)
+        .read_to_end(&mut bytes)
+        .map_err(|e| io_text(&e))?;
+    Ok(bytes)
+}
+
+fn empty_dir(dir: &Dir) -> Result<(), String> {
+    for entry in dir.entries().map_err(|e| io_text(&e))?.flatten() {
+        let name = entry.file_name();
+        let kind = entry.file_type().map_err(|e| io_text(&e))?;
+        if kind.is_dir() {
+            dir.remove_dir_all(&name).map_err(|e| io_text(&e))?;
+        } else {
+            dir.remove_file(&name).map_err(|e| io_text(&e))?;
+        }
+    }
+    Ok(())
+}
+
+fn restore_dir(dir: &Dir, snapshot: &Snapshot) -> Result<(), String> {
+    empty_dir(dir)?;
+    for (rel, content) in snapshot {
+        let parts: Vec<String> = rel.split('/').map(str::to_owned).collect();
+        match content {
+            None => {
+                walk(dir, &parts, true)?;
+            }
+            Some(bytes) => {
+                let parent = walk(dir, &parts[..parts.len() - 1], true)?;
+                write_atomic(&parent, &parts[parts.len() - 1], bytes)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn lock() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Upstream `skill_gist`.
+fn gist(op: &Op) -> String {
+    let content = op.content.as_deref().unwrap_or("");
+    let name = &op.name;
+    if matches!(op.action.as_str(), "create" | "edit") && !content.is_empty() {
+        let description = Regex::new(r"(?m)^description:[ \t\r\n\x0b\x0c]*(.+)$")
+            .ok()
+            .and_then(|re| re.captures(content).map(|c| c[1].to_owned()))
+            .map(|d| {
+                d.trim()
+                    .trim_matches(['\'', '"'])
+                    .chars()
+                    .take(140)
+                    .collect::<String>()
+            })
+            .unwrap_or_default();
+        let chars = content.chars().count();
+        let size = if chars >= 1024 {
+            format!("{} KB", chars / 1024 + 1)
+        } else {
+            format!("{chars} chars")
+        };
+        let verb = if op.action == "create" {
+            "create"
+        } else {
+            "rewrite"
+        };
+        let tail = if description.is_empty() {
+            String::new()
+        } else {
+            format!(" — {description}")
+        };
+        return format!("{verb} '{name}'{tail} ({size})");
+    }
+    let file_path = op.file_path.as_deref().unwrap_or("");
+    match op.action.as_str() {
+        "patch" => {
+            let lines = |s: &Option<String>| match s.as_deref() {
+                Some(s) if !s.is_empty() => s.matches('\n').count() + 1,
+                _ => 0,
+            };
+            format!(
+                "patch '{name}' {} (+{}/-{} lines)",
+                if file_path.is_empty() {
+                    "SKILL.md"
+                } else {
+                    file_path
+                },
+                lines(&op.new_string),
+                lines(&op.old_string)
+            )
+        }
+        "write_file" => format!("write {file_path} in '{name}'"),
+        "remove_file" => format!("remove {file_path} from '{name}'"),
+        "delete" => format!("delete skill '{name}'"),
+        other => format!("{other} '{name}'"),
+    }
+}
+
+fn config_truthy(value: Option<&Value>, strings: &[&str]) -> bool {
+    match value {
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::String(text)) => strings.contains(&text.trim().to_lowercase().as_str()),
+        Some(Value::Number(number)) => number.as_f64().is_some_and(|n| n != 0.0),
+        _ => false,
+    }
+}
+
+/// The profile's skills, writable by the model.
+pub struct SkillManage {
+    profile: PathBuf,
+    skills: SkillsTool,
+}
+
+impl SkillManage {
+    pub fn new(profile: &Path) -> Self {
+        Self {
+            profile: profile.to_owned(),
+            skills: SkillsTool::new(profile),
+        }
+    }
+
+    pub fn definition(&self) -> Value {
+        definition(self.skills.index_desc_limit())
+    }
+
+    fn setting(&self, key: &str) -> Option<Value> {
+        self.skills.config().get("skills")?.get(key).cloned()
+    }
+
+    fn skills_dir(&self) -> PathBuf {
+        self.profile.join("skills")
+    }
+
+    fn root(&self, create: bool) -> Result<Dir, String> {
+        let profile =
+            Dir::open_ambient_dir(&self.profile, ambient_authority()).map_err(|e| io_text(&e))?;
+        walk(&profile, &["skills".to_owned()], create)
+    }
+
+    fn rel_parts(rel: &str) -> Vec<String> {
+        rel.split('/')
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn open_skill(&self, rel: &str) -> Result<Dir, String> {
+        walk(&self.root(false)?, &Self::rel_parts(rel), false)
+    }
+
+    fn profile_name(&self) -> String {
+        let parent_is_profiles = self
+            .profile
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|n| n == "profiles");
+        if parent_is_profiles {
+            self.profile
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        } else {
+            "default".to_owned()
+        }
+    }
+
+    fn not_found(&self, name: &str, suffix: &str) -> Pairs {
+        refusal(format!(
+            "Skill '{name}' not found in active profile '{}'. Use skills_list() to see available skills.{suffix}",
+            self.profile_name()
+        ))
+    }
+
+    fn locate(&self, name: &str, suffix: &str) -> Result<String, Pairs> {
+        self.skills
+            .find(name)
+            .ok_or_else(|| self.not_found(name, suffix))
+    }
+
+    /// Entry point for one tool call.
+    pub fn invoke(&self, arguments: &Value, headless: bool) -> String {
+        let default_name = arguments.get("name").and_then(Value::as_str);
+        match arguments.get("operations") {
+            Some(Value::Null) | None => {
+                let op = Op::from_value(arguments, None);
+                self.single(&op, headless)
+            }
+            Some(operations) => self.batch(operations, default_name, headless),
+        }
+    }
+
+    fn single(&self, op: &Op, headless: bool) -> String {
+        if let Some(staged) = self.gate(&json!(op.payload()), &gist(op), op, headless) {
+            return staged;
+        }
+        let _guard = lock();
+        done(match self.execute(op) {
+            Ok(pairs) | Err(pairs) => pairs,
+        })
+    }
+
+    /// The `skills.write_approval` gate: stage the write instead of applying it.
+    fn gate(&self, payload: &Value, gist: &str, op: &Op, headless: bool) -> Option<String> {
+        const HANDLED: [&str; 6] = [
+            "create",
+            "edit",
+            "patch",
+            "delete",
+            "write_file",
+            "remove_file",
+        ];
+        if payload.get("action") != Some(&json!("batch")) && !HANDLED.contains(&op.action.as_str())
+        {
+            return None;
+        }
+        if !config_truthy(self.setting("write_approval").as_ref(), &TRUTHY_STRINGS) {
+            return None;
+        }
+        let id = self.stage(payload, gist);
+        let directory = self.profile.join("pending").join("skills");
+        let place = if headless {
+            format!(
+                "pending records live in {} (review from an interactive CLI session with /skills pending)",
+                directory.display()
+            )
+        } else {
+            "review with /skills pending".to_owned()
+        };
+        Some(done(vec![
+            pair("success", J::B(true)),
+            pair("staged", J::B(true)),
+            pair("pending_id", text(id)),
+            pair("gist", text(gist)),
+            pair(
+                "message",
+                text(format!(
+                    "Staged for approval (skills.write_approval is on). Not yet saved — {place}."
+                )),
+            ),
+        ]))
+    }
+
+    fn stage(&self, payload: &Value, summary: &str) -> String {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let digest = Sha256::digest(
+            format!(
+                "{}:{}:{}",
+                nanos.as_nanos(),
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            )
+            .as_bytes(),
+        );
+        let id: String = digest.iter().take(4).map(|b| format!("{b:02x}")).collect();
+        let record = json!({
+            "id": id,
+            "subsystem": "skills",
+            "action": payload.get("action").cloned().unwrap_or(json!("")),
+            "summary": summary.trim(),
+            "origin": "foreground",
+            "created_at": nanos.as_secs_f64(),
+            "payload": payload,
+        });
+        let directory = self.profile.join("pending").join("skills");
+        // Best effort, like upstream: a failed stage loses the write, which is the safe side.
+        if std::fs::create_dir_all(&directory).is_ok() {
+            let temp = directory.join(format!(".{id}.tmp"));
+            if std::fs::write(&temp, record.to_string()).is_ok() {
+                let _ = std::fs::rename(&temp, directory.join(format!("{id}.json")));
+            }
+        }
+        id
+    }
+
+    /// One operation with the gate already cleared (upstream `_skill_manage_from` under bypass).
+    fn execute(&self, op: &Op) -> Reply {
+        if let Some(error) = op.shape_error() {
+            return Err(tool_error(error));
+        }
+        let checked = if op.action == "create" || op.name.is_empty() {
+            op.name.clone()
+        } else {
+            base_name(&op.name)
+        };
+        if let Some(error) = validate_name(&checked) {
+            return Err(refusal(error));
+        }
+        match op.action.as_str() {
+            "create" => self.create(op),
+            "edit" => self.edit(&op.name, op.content.as_deref().unwrap_or("")),
+            "patch" => {
+                if Op::non_empty(&op.content) {
+                    self.edit(&op.name, op.content.as_deref().unwrap_or(""))
+                } else {
+                    self.patch(op)
+                }
+            }
+            "delete" => self.delete(&op.name, op.absorbed_into.as_deref()),
+            "write_file" => self.write_file(op),
+            "remove_file" => self.remove_file(op),
+            other => Err(refusal(format!(
+                "Unknown action '{other}'. Use: create, edit, patch, delete, write_file, remove_file"
+            ))),
+        }
+    }
+
+    fn description_budget_error(&self, content: &str, before: Option<&str>) -> Option<String> {
+        let description = description_of(content).unwrap_or_default();
+        let limit = self.skills.index_desc_limit();
+        let length = description.chars().count();
+        if length <= limit
+            || before.is_some_and(|b| description_of(b).as_deref() == Some(description.as_str()))
+        {
+            return None;
+        }
+        Some(format!(
+            "Description is {length} chars; a skill description must fit the {limit}-char skill index (one sentence, trigger first, ends with a period, without repeating the category name). The index clips anything longer. Move detail into the skill body."
+        ))
+    }
+
+    /// Opt-in `skills.guard_agent_created` scan of the text about to be written. Only findings
+    /// the write introduces count.
+    fn scan_error(&self, content: &str, before: Option<&str>) -> Option<String> {
+        if !config_truthy(
+            self.setting("guard_agent_created").as_ref(),
+            &["1", "true", "yes", "on"],
+        ) {
+            return None;
+        }
+        let known = before.map(scan_for_threats).unwrap_or_default();
+        let introduced: Vec<String> = scan_for_threats(content)
+            .into_iter()
+            .filter(|finding| !known.contains(finding))
+            .collect();
+        if introduced.is_empty() {
+            return None;
+        }
+        let report: Vec<String> = introduced.iter().map(|f| format!("  - {f}")).collect();
+        Some(format!(
+            "Security scan blocked this skill (dangerous findings: {}):\n{}",
+            introduced.join(", "),
+            report.join("\n")
+        ))
+    }
+
+    /// Upstream `_guarded_write`: description budget for SKILL.md, the opt-in scan, then an
+    /// atomic write of `parts` below the skill directory.
+    fn guarded_write(&self, skill: &Dir, parts: &[String], content: &str) -> Result<(), Pairs> {
+        let (file, parents) = parts
+            .split_last()
+            .ok_or_else(|| refusal("file_path is required."))?;
+        let original = match walk(skill, parents, false) {
+            Ok(parent) => read_text(&parent, file).map_err(refusal)?,
+            Err(error) if error == SYMLINK_ESCAPE => return Err(refusal(error)),
+            Err(_) => None,
+        };
+        if parts == ["SKILL.md"]
+            && let Some(error) = self.description_budget_error(content, original.as_deref())
+        {
+            return Err(refusal(error));
+        }
+        if let Some(error) = self.scan_error(content, original.as_deref()) {
+            return Err(refusal(error));
+        }
+        let parent = walk(skill, parents, true).map_err(refusal)?;
+        write_atomic(&parent, file, content.as_bytes()).map_err(refusal)
+    }
+
+    fn preview(&self, content: &str) -> Option<J> {
+        let map = lenient_frontmatter(content);
+        let limit = self.skills.index_desc_limit();
+        let normalized = map
+            .get("description")
+            .filter(|v| truthy(v))
+            .map(|v| value_text(v).trim().trim_matches(['\'', '"']).to_owned())
+            .unwrap_or_default();
+        (normalized.chars().count() > limit).then(|| {
+            text(format!(
+                "System prompt will show: \"{}\" — shorten the description to {limit} chars so the index shows all of it.",
+                clip_description(&normalized, limit)
+            ))
+        })
+    }
+
+    fn create(&self, op: &Op) -> Reply {
+        let (name, content) = (op.name.as_str(), op.content.as_deref().unwrap_or(""));
+        let category = op
+            .category
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty());
+        if let Err(error) = validate_frontmatter(content) {
+            return Err(refusal(error));
+        }
+        if let Some(error) = validate_category(op.category.as_deref())
+            .or_else(|| validate_content_size(content, "SKILL.md"))
+        {
+            return Err(refusal(error));
+        }
+        if let Some(existing) = self.skills.find(name) {
+            return Err(refusal(format!(
+                "A skill named '{name}' already exists at {}.",
+                self.skills_dir().join(existing).display()
+            )));
+        }
+        let mut parts: Vec<String> = category.map(str::to_owned).into_iter().collect();
+        parts.push(name.to_owned());
+        let root = self.root(true).map_err(refusal)?;
+        let parent = walk(&root, &parts[..parts.len() - 1], true).map_err(refusal)?;
+        let blocked = || {
+            refusal(format!(
+                "Cannot create skill '{name}': {} already exists (not an empty directory, or unreadable). Choose another name, or move/remove that path and retry.",
+                self.skills_dir().join(parts.join("/")).display()
+            ))
+        };
+        match parent.create_dir(OsStr::new(name)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let usable = parent
+                    .symlink_metadata(OsStr::new(name))
+                    .is_ok_and(|meta| meta.is_dir() && !meta.is_symlink())
+                    && parent
+                        .open_dir_nofollow(OsStr::new(name))
+                        .is_ok_and(|dir| is_empty(&dir));
+                if !usable {
+                    return Err(blocked());
+                }
+            }
+            Err(_) => return Err(blocked()),
+        }
+        let skill = parent
+            .open_dir_nofollow(OsStr::new(name))
+            .map_err(|e| refusal(io_text(&e)))?;
+        if let Err(error) = self.guarded_write(&skill, &["SKILL.md".to_owned()], content) {
+            drop(skill);
+            let _ = parent.remove_dir(OsStr::new(name));
+            return Err(error);
+        }
+        let rel = parts.join("/");
+        let mut result = vec![
+            pair("success", J::B(true)),
+            pair("message", text(format!("Skill '{name}' created."))),
+            pair("path", text(rel.clone())),
+            pair(
+                "skill_md",
+                text(
+                    self.skills_dir()
+                        .join(&rel)
+                        .join("SKILL.md")
+                        .display()
+                        .to_string(),
+                ),
+            ),
+            pair(
+                "_change",
+                J::M(vec![pair(
+                    "description",
+                    text(description_preview(content)),
+                )]),
+            ),
+        ];
+        if let Some(category) = category {
+            result.push(pair("category", text(category)));
+        }
+        result.push(pair(
+            "hint",
+            text(format!(
+                "To add reference files, templates, or scripts, use skill_manage(action='write_file', name='{name}', file_path='references/example.md', file_content='...')"
+            )),
+        ));
+        if let Some(preview) = self.preview(content) {
+            result.push(pair("system_prompt_preview", preview));
+        }
+        Ok(result)
+    }
+
+    fn edit(&self, name: &str, content: &str) -> Reply {
+        if let Err(error) = validate_frontmatter(content) {
+            return Err(refusal(error));
+        }
+        if let Some(error) = validate_content_size(content, "SKILL.md") {
+            return Err(refusal(error));
+        }
+        let rel = self.locate(name, "")?;
+        let skill = self.open_skill(&rel).map_err(refusal)?;
+        self.guarded_write(&skill, &["SKILL.md".to_owned()], content)?;
+        let mut result = vec![
+            pair("success", J::B(true)),
+            pair(
+                "message",
+                text(format!("Skill '{name}' updated (full rewrite).")),
+            ),
+            pair(
+                "path",
+                text(self.skills_dir().join(&rel).display().to_string()),
+            ),
+            pair(
+                "_change",
+                J::M(vec![pair(
+                    "description",
+                    text(description_preview(content)),
+                )]),
+            ),
+        ];
+        if let Some(preview) = self.preview(content) {
+            result.push(pair("system_prompt_preview", preview));
+        }
+        Ok(result)
+    }
+
+    /// Validate `file_path` and resolve it to parts below the skill directory.
+    fn supporting_parts(file_path: &str, rel: &str, name: &str) -> Result<Vec<String>, Pairs> {
+        if let Some(error) = validate_file_path(file_path) {
+            return Err(refusal(error));
+        }
+        let parts = path_parts(file_path);
+        if parts.len() == 2 && parts[1] == "SKILL.md" {
+            // `<skill>/SKILL.md` names the skill's own manifest; any other directory would
+            // create a nested skill.
+            let own = rel.rsplit('/').next().unwrap_or("");
+            if parts[0] == own || parts[0] == base_name(name) {
+                return Ok(vec!["SKILL.md".to_owned()]);
+            }
+            return Err(refusal(format!(
+                "File must be under one of: {}. Got: '{file_path}'",
+                ALLOWED_SUBDIRS.join(", ")
+            )));
+        }
+        Ok(parts)
+    }
+
+    fn patch(&self, op: &Op) -> Reply {
+        let name = op.name.as_str();
+        let old = op.old_string.as_deref().unwrap_or("");
+        let new = op.new_string.as_deref().unwrap_or("");
+        let rel = self.locate(name, "")?;
+        let skill = self.open_skill(&rel).map_err(refusal)?;
+        let file_path = op.file_path.as_deref().filter(|p| !p.is_empty());
+        let label = file_path.unwrap_or("SKILL.md");
+        let parts = match file_path {
+            Some(path) => Self::supporting_parts(path, &rel, name)?,
+            None => vec!["SKILL.md".to_owned()],
+        };
+        let missing = || refusal(format!("File not found: {}", parts.join("/")));
+        let parent = walk(&skill, &parts[..parts.len() - 1], false).map_err(|e| {
+            if e == SYMLINK_ESCAPE {
+                refusal(e)
+            } else {
+                missing()
+            }
+        })?;
+        let content = read_text(&parent, &parts[parts.len() - 1])
+            .map_err(refusal)?
+            .ok_or_else(missing)?;
+        let patched = match crate::patch::patch_text(&content, old, new, op.replace_all) {
+            Ok(patched) => patched,
+            Err(error) => {
+                let mut pairs = refusal(error);
+                pairs.push(pair("file_preview", text(clip(&content, 500, "..."))));
+                return Err(pairs);
+            }
+        };
+        if let Some(error) = validate_content_size(&patched.text, label) {
+            return Err(refusal(error));
+        }
+        if file_path.is_none()
+            && let Err(error) = validate_frontmatter(&patched.text)
+        {
+            return Err(refusal(format!(
+                "Patch would break SKILL.md structure: {error}"
+            )));
+        }
+        self.guarded_write(&skill, &parts, &patched.text)?;
+        let plural = if patched.count > 1 { "s" } else { "" };
+        let mut result = vec![
+            pair("success", J::B(true)),
+            pair(
+                "message",
+                text(format!(
+                    "Patched {label} in skill '{name}' ({} replacement{plural}).",
+                    patched.count
+                )),
+            ),
+            pair(
+                "_change",
+                J::M(vec![
+                    pair("old", text(clip(old, 200, "…"))),
+                    pair("new", text(clip(new, 200, "…"))),
+                ]),
+            ),
+        ];
+        if let Some(note) = patched.note {
+            result.push(pair("note", text(note)));
+        }
+        Ok(result)
+    }
+
+    fn delete(&self, name: &str, absorbed_into: Option<&str>) -> Reply {
+        let rel = self.locate(name, "")?;
+        if name == "hermes-agent" {
+            return Err(refusal(format!(
+                "Skill '{name}' is essential to Hermes (the agent's own operating manual referenced by the system prompt) and cannot be deleted. Patches and edits are still allowed."
+            )));
+        }
+        if self.is_pinned(name) {
+            return Err(refusal(format!(
+                "Skill '{name}' is pinned and cannot be deleted by skill_manage. Ask the user to run `hermes curator unpin {name}` if they want to delete it. Patches and edits are allowed on pinned skills; only deletion is blocked."
+            )));
+        }
+        let absorbed = absorbed_into.map(str::trim).unwrap_or("");
+        if !absorbed.is_empty() {
+            if absorbed == name {
+                return Err(refusal(format!(
+                    "absorbed_into='{absorbed}' cannot equal the skill being deleted."
+                )));
+            }
+            if self.skills.find(absorbed).is_none() {
+                return Err(refusal(format!(
+                    "absorbed_into='{absorbed}' does not exist. Create or patch the umbrella skill first, then retry the delete."
+                )));
+            }
+        }
+        let parts = Self::rel_parts(&rel);
+        let root = self.root(false).map_err(refusal)?;
+        let parent = walk(&root, &parts[..parts.len() - 1], false).map_err(refusal)?;
+        let last = &parts[parts.len() - 1];
+        let shown = self.skills_dir().join(&rel);
+        match parent.symlink_metadata(OsStr::new(last)) {
+            Ok(meta) if meta.is_symlink() => {
+                return Err(refusal(format!(
+                    "Refusing to delete '{}': the skill directory is a symlink/junction. Remove the link target manually if intended.",
+                    shown.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(error) => return Err(refusal(io_text(&error))),
+        }
+        parent
+            .remove_dir_all(OsStr::new(last))
+            .map_err(|e| refusal(io_text(&e)))?;
+        rmdir_if_empty(&root, &parts[..parts.len() - 1]);
+        let note = if absorbed.is_empty() {
+            String::new()
+        } else {
+            format!(" Content absorbed into '{absorbed}'.")
+        };
+        Ok(vec![
+            pair("success", J::B(true)),
+            pair("message", text(format!("Skill '{name}' deleted.{note}"))),
+        ])
+    }
+
+    /// The usage sidecar's `pinned` flag; unreadable means not pinned, as upstream.
+    fn is_pinned(&self, name: &str) -> bool {
+        std::fs::read_to_string(self.skills_dir().join(".usage.json"))
+            .ok()
+            .and_then(|source| serde_json::from_str::<Value>(&source).ok())
+            .and_then(|usage| usage.get(name)?.get("pinned").map(truthy))
+            .unwrap_or(false)
+    }
+
+    fn write_file(&self, op: &Op) -> Reply {
+        let (name, file_path) = (op.name.as_str(), op.file_path.as_deref().unwrap_or(""));
+        let file_content = op.file_content.as_deref().unwrap_or("");
+        if let Some(error) = validate_file_path(file_path) {
+            return Err(refusal(error));
+        }
+        if file_content.len() > MAX_SKILL_FILE_BYTES {
+            return Err(refusal(format!(
+                "File content is {} bytes (limit: {} bytes / 1 MiB). Consider splitting into smaller files.",
+                commas(file_content.len()),
+                commas(MAX_SKILL_FILE_BYTES)
+            )));
+        }
+        if let Some(error) = validate_content_size(file_content, file_path) {
+            return Err(refusal(error));
+        }
+        let rel = self.locate(name, " Create it first with action='create'.")?;
+        let skill = self.open_skill(&rel).map_err(refusal)?;
+        let parts = Self::supporting_parts(file_path, &rel, name)?;
+        self.guarded_write(&skill, &parts, file_content)?;
+        Ok(vec![
+            pair("success", J::B(true)),
+            pair(
+                "message",
+                text(format!("File '{file_path}' written to skill '{name}'.")),
+            ),
+            pair(
+                "path",
+                text(
+                    self.skills_dir()
+                        .join(&rel)
+                        .join(parts.join("/"))
+                        .display()
+                        .to_string(),
+                ),
+            ),
+        ])
+    }
+
+    fn remove_file(&self, op: &Op) -> Reply {
+        let (name, file_path) = (op.name.as_str(), op.file_path.as_deref().unwrap_or(""));
+        if let Some(error) = validate_file_path(file_path) {
+            return Err(refusal(error));
+        }
+        let rel = self.locate(name, "")?;
+        let skill = self.open_skill(&rel).map_err(refusal)?;
+        let parts = Self::supporting_parts(file_path, &rel, name)?;
+        if parts == ["SKILL.md"] {
+            return Err(refusal(
+                "Cannot remove SKILL.md; use action='delete' to remove the whole skill.",
+            ));
+        }
+        let parent = match walk(&skill, &parts[..parts.len() - 1], false) {
+            Err(error) if error == SYMLINK_ESCAPE => return Err(refusal(error)),
+            other => other.ok(),
+        };
+        let exists = parent.as_ref().is_some_and(|dir| {
+            dir.symlink_metadata(OsStr::new(&parts[parts.len() - 1]))
+                .is_ok_and(|meta| meta.is_file())
+        });
+        let Some(parent) = parent.filter(|_| exists) else {
+            let mut available = Vec::new();
+            for subdir in ALLOWED_SUBDIRS {
+                if let Ok(dir) = skill.open_dir_nofollow(OsStr::new(subdir)) {
+                    list_files(&dir, &format!("{subdir}/"), 0, &mut available);
+                }
+            }
+            let mut pairs = refusal(format!("File '{file_path}' not found in skill '{name}'."));
+            pairs.push(pair(
+                "available_files",
+                if available.is_empty() {
+                    J::Null
+                } else {
+                    J::strings(&available)
+                },
+            ));
+            return Err(pairs);
+        };
+        parent
+            .remove_file(OsStr::new(&parts[parts.len() - 1]))
+            .map_err(|e| refusal(io_text(&e)))?;
+        rmdir_if_empty(&skill, &parts[..parts.len() - 1]);
+        Ok(vec![
+            pair("success", J::B(true)),
+            pair(
+                "message",
+                text(format!("File '{file_path}' removed from skill '{name}'.")),
+            ),
+        ])
+    }
+
+    /// Upstream `_skill_manage_batch`.
+    fn batch(&self, operations: &Value, default_name: Option<&str>, headless: bool) -> String {
+        let Some(list) = operations.as_array().filter(|list| !list.is_empty()) else {
+            return done(tool_error("operations must be a non-empty array."));
+        };
+        if list.len() > BATCH_MAX_OPS {
+            return done(tool_error(format!(
+                "operations is capped at {BATCH_MAX_OPS} ops per call."
+            )));
+        }
+        let is_delete = |op: &Value| op.get("action").and_then(Value::as_str) == Some("delete");
+        if list.iter().any(is_delete) {
+            if list.len() != 1 {
+                return done(tool_error(
+                    "delete must be the SOLE op in its call — it doesn't compose with other ops' rollback.",
+                ));
+            }
+            let op = Op::from_value(&list[0], default_name);
+            if op.name.is_empty() {
+                return done(tool_error("operations[0] (delete) needs a 'name'."));
+            }
+            return self.single(&op, headless);
+        }
+        let ops = match Self::validate_batch(list, default_name) {
+            Ok(ops) => ops,
+            Err(pairs) => return done(pairs),
+        };
+        let names: Vec<String> = ops.iter().map(|op| op.name.clone()).collect();
+        let actions: Vec<&str> = ops.iter().map(|op| op.action.as_str()).collect();
+        let summary = format!(
+            "batch({} ops: {}) on {}",
+            ops.len(),
+            actions.join(", "),
+            names
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let payload = json!({"action": "batch", "operations": operations});
+        if let Some(staged) = self.gate(&payload, &summary, &Op::default(), headless) {
+            return staged;
+        }
+        let _guard = lock();
+        let snapshots = match self.snapshots(&ops) {
+            Ok(snapshots) => snapshots,
+            Err(error) => return done(tool_error(error)),
+        };
+        let mut results: Vec<J> = Vec::new();
+        for (index, op) in ops.iter().enumerate() {
+            match self.execute(op) {
+                Ok(_) => results.push(J::M(vec![
+                    pair("name", text(&op.name)),
+                    pair("action", text(&op.action)),
+                    pair("file_path", op.file_path.as_deref().map_or(J::Null, text)),
+                    pair("success", J::B(true)),
+                ])),
+                Err(parsed) => {
+                    let note = self.rollback(&snapshots);
+                    let message = parsed
+                        .iter()
+                        .find_map(|(key, value)| match (key.as_str(), value) {
+                            ("error", J::S(message)) => Some(message.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| "unknown error".to_owned());
+                    let mut fail = vec![
+                        pair("success", J::B(false)),
+                        pair(
+                            "error",
+                            text(format!(
+                                "operations[{index}] ({} on '{}') failed: {message} — batch aborted, {note}.",
+                                op.action, op.name
+                            )),
+                        ),
+                        pair("failed_index", J::N(index.to_string())),
+                        pair("completed_before_failure", J::N(index.to_string())),
+                    ];
+                    fail.extend(parsed.into_iter().filter(|(key, value)| {
+                        !matches!(key.as_str(), "success" | "error") && !matches!(value, J::Null)
+                    }));
+                    return done(fail);
+                }
+            }
+        }
+        done(vec![
+            pair("success", J::B(true)),
+            pair("operations_applied", J::N(results.len().to_string())),
+            pair("results", J::A(results)),
+        ])
+    }
+
+    /// Shape checks with no side effects (upstream `_validate_batch_ops`).
+    fn validate_batch(list: &[Value], default_name: Option<&str>) -> Result<Vec<Op>, Pairs> {
+        let fail =
+            |index: usize, message: String| tool_error(format!("operations[{index}]{message}"));
+        let mut ops: Vec<Op> = Vec::new();
+        for (index, value) in list.iter().enumerate() {
+            let op = Op::from_value(value, default_name);
+            if !value.is_object() || op.action.is_empty() {
+                return Err(fail(index, " needs an 'action'.".to_owned()));
+            }
+            if !BATCH_ACTIONS.contains(&op.action.as_str()) {
+                return Err(fail(
+                    index,
+                    format!(
+                        ": unknown action '{}'. Batchable: {}; delete must be sole.",
+                        op.action,
+                        BATCH_ACTIONS.join(", ")
+                    ),
+                ));
+            }
+            if op.name.is_empty() {
+                return Err(fail(
+                    index,
+                    " needs a 'name' (the skill it targets).".to_owned(),
+                ));
+            }
+            if let Some(error) = op.shape_error() {
+                return Err(fail(
+                    index,
+                    format!(" ({} on '{}'): {error}", op.action, op.name),
+                ));
+            }
+            if op.action == "create"
+                && let Some(error) = validate_category(op.category.as_deref())
+            {
+                return Err(fail(
+                    index,
+                    format!(" ({} on '{}'): {error}", op.action, op.name),
+                ));
+            }
+            if op.action == "create" && ops.iter().any(|earlier| earlier.name == op.name) {
+                return Err(fail(
+                    index,
+                    format!(
+                        ": create for '{}' must precede that skill's other ops.",
+                        op.name
+                    ),
+                ));
+            }
+            ops.push(op);
+        }
+        let mut touched = std::collections::BTreeSet::new();
+        for (index, op) in ops.iter().enumerate() {
+            let full_rewrite = op.action == "patch" && Op::non_empty(&op.content);
+            let file_path = op.file_path.as_deref().unwrap_or("").trim();
+            let target = if op.action == "create" || full_rewrite || file_path.is_empty() {
+                "SKILL.md".to_owned()
+            } else {
+                normpath(file_path.trim_start_matches('/'))
+            };
+            let key = (op.name.clone(), target.clone());
+            let destructive = matches!(op.action.as_str(), "create" | "write_file" | "remove_file")
+                || full_rewrite;
+            if destructive && touched.contains(&key) {
+                return Err(fail(
+                    index,
+                    format!(
+                        ": {} on '{target}' of skill '{}' — an earlier op in this batch already touched that file, and this op would silently discard its work. One destructive op (write_file/remove_file/full rewrite) per file per batch; put it first, or fold the change in. Patch chains are fine.",
+                        op.action, op.name
+                    ),
+                ));
+            }
+            touched.insert(key);
+        }
+        Ok(ops)
+    }
+
+    fn snapshots(&self, ops: &[Op]) -> Result<Vec<Saved>, String> {
+        let mut saved: Vec<Saved> = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for op in ops {
+            if !seen.insert(op.name.clone()) {
+                continue;
+            }
+            let target = (op.action == "create").then(|| {
+                let category = op
+                    .category
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty());
+                let mut parts: Vec<String> = category.map(str::to_owned).into_iter().collect();
+                parts.push(op.name.clone());
+                parts.join("/")
+            });
+            let pre = self.skills.find(&op.name);
+            let files = match &pre {
+                Some(rel) => {
+                    let dir = self.open_skill(rel).map_err(|e| {
+                        format!("Could not snapshot '{}' for atomic batch: {e}", op.name)
+                    })?;
+                    let mut files = Vec::new();
+                    snapshot_dir(&dir, "", &mut files).map_err(|e| {
+                        format!("Could not snapshot '{}' for atomic batch: {e}", op.name)
+                    })?;
+                    Some(files)
+                }
+                None => None,
+            };
+            let adopted = pre.is_none()
+                && target
+                    .as_deref()
+                    .is_some_and(|t| self.open_skill(t).is_ok());
+            saved.push(Saved {
+                name: op.name.clone(),
+                pre,
+                files,
+                target,
+                adopted,
+            });
+        }
+        Ok(saved)
+    }
+
+    /// Restore every snapshot; the note says whether that worked.
+    fn rollback(&self, saved: &[Saved]) -> String {
+        let mut notes = Vec::new();
+        for item in saved {
+            if let Err(error) = self.restore(item) {
+                notes.push(format!("ROLLBACK FAILED for '{}' ({error})", item.name));
+            }
+        }
+        if notes.is_empty() {
+            "all touched skills rolled back".to_owned()
+        } else {
+            notes.join("; ")
+        }
+    }
+
+    fn restore(&self, item: &Saved) -> Result<(), String> {
+        if let (Some(rel), Some(files)) = (&item.pre, &item.files) {
+            let dir = self.open_skill(rel)?;
+            return restore_dir(&dir, files);
+        }
+        let Some(rel) = self.skills.find(&item.name).or_else(|| item.target.clone()) else {
+            return Ok(());
+        };
+        let parts = Self::rel_parts(&rel);
+        let root = self.root(false)?;
+        let Ok(dir) = walk(&root, &parts, false) else {
+            return Ok(());
+        };
+        if item.adopted {
+            return empty_dir(&dir);
+        }
+        drop(dir);
+        let parent = walk(&root, &parts[..parts.len() - 1], false)?;
+        parent
+            .remove_dir_all(OsStr::new(&parts[parts.len() - 1]))
+            .map_err(|e| io_text(&e))?;
+        rmdir_if_empty(&root, &parts[..parts.len() - 1]);
+        Ok(())
+    }
+}
+
+struct Saved {
+    name: String,
+    pre: Option<String>,
+    files: Option<Snapshot>,
+    target: Option<String>,
+    adopted: bool,
+}
+
+#[cfg(test)]
+mod tests;
