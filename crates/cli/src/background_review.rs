@@ -14,9 +14,8 @@
 //! and the API gateway spawn it after a committed turn; one-shot runs do not (their exit takes
 //! the review thread with it) and cron does not (`skip_background_review=True`).
 //!
-//! One review runs per session at a time. A review that comes due meanwhile is kept in a single
-//! pending slot (a later one replaces the snapshot and keeps both triggers) and runs when the
-//! current one ends. The reviewer reads its main route when it starts, so a `/model` switch
+//! One review runs per session at a time; a review that comes due meanwhile is dropped, as
+//! upstream's `prepare_background_review_run` does. The reviewer reads its main route when it starts, so a `/model` switch
 //! moves it ([`Reviewer::set_main`]). Its calls are recorded on the parent session under the
 //! `background_review` task, and `read_file` / `search_files` are dispatched when the parent
 //! offers them. The summary goes to stderr only; nothing is delivered to a chat.
@@ -741,7 +740,7 @@ impl Cadence {
     }
 }
 
-/// A review waiting for the running one to end.
+/// One review's snapshot.
 struct Pending {
     history: Vec<Message>,
     system_prompt: Option<String>,
@@ -750,27 +749,16 @@ struct Pending {
     parent: SessionId,
 }
 
-/// The one-at-a-time slot of a reviewer: whether a review task is live and the review that came
-/// due meanwhile. Upstream queues one review per session, newest snapshot winning
-/// (`ReviewIdleQueue`); both triggers are kept so a coalesced review loses neither.
-#[derive(Default)]
-struct Slot {
-    running: bool,
-    pending: Option<Pending>,
-}
-
 fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Frees the slot when the review task ends, even by a panic.
-struct SlotGuard(Arc<Mutex<Slot>>);
+struct SlotGuard(Arc<Mutex<bool>>);
 
 impl Drop for SlotGuard {
     fn drop(&mut self) {
-        let mut slot = locked(&self.0);
-        slot.running = false;
-        slot.pending = None;
+        *locked(&self.0) = false;
     }
 }
 
@@ -781,7 +769,8 @@ pub struct Reviewer {
     cadence: Cadence,
     /// Session rows already counted; `None` before the first turn.
     seen: Option<usize>,
-    slot: Arc<Mutex<Slot>>,
+    /// A review task is live (`prepare_background_review_run` admits one per session).
+    running: Arc<Mutex<bool>>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -792,7 +781,7 @@ impl Reviewer {
             main: Arc::new(Mutex::new(main)),
             cadence: Cadence::default(),
             seen: None,
-            slot: Arc::default(),
+            running: Arc::default(),
             task: None,
         }
     }
@@ -868,55 +857,34 @@ impl Reviewer {
             parent: parent.clone(),
         };
         {
-            let mut slot = locked(&self.slot);
-            if slot.running {
-                // One review at a time: keep this one for when the running one ends.
-                let job = match slot.pending.take() {
-                    Some(old) => Pending {
-                        due: Due {
-                            memory: old.due.memory || job.due.memory,
-                            skills: old.due.skills || job.due.skills,
-                        },
-                        ..job
-                    },
-                    None => job,
-                };
-                slot.pending = Some(job);
+            let mut running = locked(&self.running);
+            if *running {
+                // Upstream admits one run per session and drops a review that comes due
+                // meanwhile; the next due turn tries again.
                 return;
             }
-            slot.running = true;
+            *running = true;
         }
         let setup = Arc::clone(&self.setup);
         let main = Arc::clone(&self.main);
-        let slot = Arc::clone(&self.slot);
+        let running = Arc::clone(&self.running);
         self.task = Some(tokio::spawn(async move {
-            let guard = SlotGuard(slot);
-            let mut job = job;
-            loop {
-                let route = locked(&main).clone();
-                match run_review(&setup, &route, job).await {
-                    Ok(lines) if !lines.is_empty() => {
-                        eprintln!(
-                            "  \u{1F4BE} Self-improvement review: {}",
-                            lines.join(" \u{b7} ")
-                        );
-                    }
-                    Ok(_) => {}
-                    Err(error) => eprintln!("\u{26A0} background review failed: {error}"),
+            let _guard = SlotGuard(running);
+            let route = locked(&main).clone();
+            match run_review(&setup, &route, job).await {
+                Ok(lines) if !lines.is_empty() => {
+                    eprintln!(
+                        "  \u{1F4BE} Self-improvement review: {}",
+                        lines.join(" \u{b7} ")
+                    );
                 }
-                let mut slot = locked(&guard.0);
-                match slot.pending.take() {
-                    Some(next) => job = next,
-                    None => {
-                        slot.running = false;
-                        break;
-                    }
-                }
+                Ok(_) => {}
+                Err(error) => eprintln!("\u{26A0} background review failed: {error}"),
             }
         }));
     }
 
-    /// Wait (bounded) for a review still in flight or queued, so a closing session does not
+    /// Wait (bounded) for a review still in flight so a closing session does not
     /// lose it.
     pub async fn finish(&mut self) {
         if let Some(task) = self.task.take() {

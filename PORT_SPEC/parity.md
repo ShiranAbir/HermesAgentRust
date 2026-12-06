@@ -2502,7 +2502,7 @@ Compared with Python Hermes at `403e21026342e4fb5856fee10926213e10b9e678`.
 Source: `agent/background_review.py`, `agent/review_signals.py`, `agent/agent_init.py`, `agent/turn_context.py`
 (`_tick_memory_nudge`), `tools/memory_tool.py` (`_background_delete_gate`), `tools/skill_manager_guards.py`,
 `tools/skill_manager_scan.py`, `approval/write_approval.py`. Tests: `tests/background_review.rs`
-(loopback) and `tests/background_review_followups.rs` (gateway, queue, `/model`, usage, file tools),
+(loopback) and `tests/background_review_followups.rs` (gateway, drop, `/model`, usage, file tools),
 `hermes_config::review` and `background_review` unit tests.
 
 - Cadence: user turns since the last memory review (`memory.nudge_interval`) and tool-calling iterations
@@ -2512,10 +2512,7 @@ Source: `agent/background_review.py`, `agent/review_signals.py`, `agent/agent_in
   (upstream default on), and runs detached after an interactive chat turn and after a gateway turn (chat
   completions buffered and streamed, `/v1/runs`; one reviewer per session, kept in memory, at most 256
   sessions). One-shot runs and cron never review (upstream `skip_background_review`). The session waits up to
-  60 s for one in flight when it closes. Upstream drops a review that comes due while one runs, except the
-  managed-local idle queue (one slot per session, newest snapshot wins) and a bounded requeue of preempted
-  reviews; this port always keeps one pending slot, newest snapshot, with both triggers merged, and runs it
-  when the current one ends. The summary goes to stderr only; no outbound delivery.
+  60 s for one in flight when it closes. A review that comes due while one runs is dropped, as upstream's `prepare_background_review_run` does; the managed-local idle queue and the bounded requeue of preempted reviews are gaps (this port has no managed llama-server). The summary goes to stderr only; no outbound delivery.
 - Model: the main route (non-streaming, own tool set), or `auxiliary.background_review` when it names a
   provider and a model, through `auxiliary::resolve` (then the 24 most recent messages replay behind a
   digest of older turns); an unresolvable route warns and falls back to the main model. The main route is read

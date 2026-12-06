@@ -213,22 +213,20 @@ fn usage_rows(state: &Path) -> Vec<(String, String, i64, i64)> {
 }
 
 #[test]
-fn a_review_that_comes_due_while_one_runs_is_queued_not_dropped() {
+fn a_review_that_comes_due_while_one_runs_is_dropped_as_upstream_does() {
     let provider = memory_provider(700);
     let state = tempdir().unwrap();
     config(state.path(), provider.address, EVERY_TURN);
     chat(state.path(), &[], "first\nsecond\n");
-    let reviews = provider.reviews();
-    // Two reviews started: the second turn's, once the first review ended.
-    let starts: Vec<&Value> = reviews
-        .iter()
+    let starts = provider
+        .reviews()
+        .into_iter()
         .filter(|request| last_message(request)["role"] == "user")
-        .collect();
-    assert_eq!(starts.len(), 2, "{reviews:?}");
-    assert!(starts[1].to_string().contains("second"));
+        .count();
+    assert_eq!(starts, 1);
     let memory = memory_file(state.path());
     assert!(
-        memory.contains("fact-1") && memory.contains("fact-2"),
+        memory.contains("fact-1") && !memory.contains("fact-2"),
         "{memory}"
     );
 }

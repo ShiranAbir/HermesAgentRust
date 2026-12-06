@@ -277,7 +277,7 @@ Track the port against Nous Research Hermes Agent at
     read-before-write, background skill writes always scanned and re-scanned on approve, and the
     `Self-improvement review:` summary. Also ported: the API gateway (chat completions, streamed and
     buffered, and `/v1/runs`) reviews after a committed turn with one reviewer per session; a review
-    that comes due while one runs waits in one pending slot (newest snapshot, both triggers kept);
+    that comes due while one runs is dropped, as upstream does;
     `/model` (and a gateway turn on a changed profile) moves the reviewer's main route; the fork's
     calls are recorded on the parent session under task `background_review`; and the fork's
     dispatch whitelist admits `read_file`/`search_files` when the parent has the file toolset.
@@ -285,7 +285,7 @@ Track the port against Nous Research Hermes Agent at
     stays disabled (stderr only). Open: reading skill files through `read_file` does not count for
     the read-before-write guard (the workspace cannot reach profile state),
     `auxiliary.background_review.{max_input_tokens,extra_tools,reasoning_effort}`, the managed
-    local idle deferral and preempted-review requeue, the curator ownership/pin/lock delete
+    local idle deferral queue and preempted-review requeue (no managed llama-server here), the curator ownership/pin/lock delete
     guards (deletes are refused outright), `/refine`, `display.memory_notifications`.
   - [x] Persist each session's assembled system prompt, reuse it on resume across the
     CLI, gateway (chat completions, runs) and cron, and import it from Python snapshots.
