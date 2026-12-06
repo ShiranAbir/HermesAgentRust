@@ -67,6 +67,8 @@ pub struct SessionMetadata {
     pub display_name: Option<String>,
     /// JSON text exactly as stored by Python (validated to parse).
     pub origin_json: Option<String>,
+    /// JSON object text exactly as stored by Python (validated to parse).
+    pub model_config_json: Option<String>,
     /// The assembled system prompt Python persisted for the session.
     pub system_prompt: Option<String>,
 }
@@ -288,7 +290,7 @@ type ImportedSession = (
 );
 
 /// Columns added to `session_metadata` after the lineage slice: (name, SQL type).
-const EXTRA_METADATA_COLUMNS: [(&str, &str); 32] = [
+const EXTRA_METADATA_COLUMNS: [(&str, &str); 33] = [
     ("source", "TEXT"),
     ("title", "TEXT"),
     ("model", "TEXT"),
@@ -321,6 +323,7 @@ const EXTRA_METADATA_COLUMNS: [(&str, &str); 32] = [
     ("tool_call_count", "INTEGER"),
     ("memory_snapshot", "TEXT"),
     ("system_prompt", "TEXT"),
+    ("model_config", "TEXT"),
 ];
 
 /// Read the pinned Python Hermes SQLite session format without opening it for writes.
@@ -500,10 +503,11 @@ enum SessionColumn {
     Text,
     Real,
     Count,
+    JsonObject,
 }
 
 /// Python `sessions` columns read for import, in selection order.
-const PYTHON_SESSION_COLUMNS: [(&str, SessionColumn); 32] = [
+const PYTHON_SESSION_COLUMNS: [(&str, SessionColumn); 33] = [
     ("source", SessionColumn::Text),
     ("parent_session_id", SessionColumn::Text),
     ("started_at", SessionColumn::Real),
@@ -536,6 +540,7 @@ const PYTHON_SESSION_COLUMNS: [(&str, SessionColumn); 32] = [
     ("display_name", SessionColumn::Text),
     ("origin_json", SessionColumn::Text),
     ("system_prompt", SessionColumn::Text),
+    ("model_config", SessionColumn::JsonObject),
 ];
 
 fn python_session_metadata(
@@ -558,6 +563,15 @@ fn python_session_metadata(
             (SessionColumn::Text, Value::Text(value)) => {
                 text.insert(*name, value);
             }
+            (SessionColumn::JsonObject, Value::Text(value)) => {
+                let parsed = serde_json::from_str::<serde_json::Value>(&value)
+                    .map_err(|_| bad(name, "a JSON object"))?;
+                if !parsed.is_object() {
+                    return Err(bad(name, "a JSON object"));
+                }
+                text.insert(*name, value);
+            }
+            (SessionColumn::JsonObject, _) => return Err(bad(name, "a JSON object")),
             (SessionColumn::Text, _) => return Err(bad(name, "text")),
             (SessionColumn::Real, Value::Real(value)) if value.is_finite() => {
                 real.insert(*name, value);
@@ -617,6 +631,7 @@ fn python_session_metadata(
         display_name: text.remove("display_name"),
         origin_json: text.remove("origin_json"),
         system_prompt: text.remove("system_prompt"),
+        model_config_json: text.remove("model_config"),
     })
 }
 
@@ -960,9 +975,9 @@ fn import_python_sessions_impl(
              cost_status, cost_source, pricing_version, billing_provider, billing_base_url, \
              billing_mode, api_call_count, cwd, git_branch, git_repo_root, user_id, session_key, \
              chat_id, chat_type, thread_id, display_name, origin_json, message_count, \
-             tool_call_count, system_prompt) \
+             tool_call_count, system_prompt, model_config) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-             ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35)",
+             ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36)",
         )?;
         for (id, metadata, messages, _) in &sessions {
             let tool_calls: usize = messages
@@ -1008,6 +1023,7 @@ fn import_python_sessions_impl(
                 messages.len() as i64,
                 tool_calls as i64,
                 metadata.system_prompt.as_deref(),
+                metadata.model_config_json.as_deref(),
             ])?;
         }
     }

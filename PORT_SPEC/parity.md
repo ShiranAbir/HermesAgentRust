@@ -1521,7 +1521,13 @@ output, cache-read, cache-write, and reasoning token counters. Older schemas can
 omit these columns, and the destination table gains missing columns inside the
 import transaction. The pinned session-import comparison covers exact IDs,
 lineage, timestamp, title, model, end-reason, and counter preservation, and
-rollback. Imports also carry `estimated_cost_usd`, `actual_cost_usd`,
+rollback.
+
+Python session `model_config` is preserved as validated JSON object text in
+profile metadata. An absent column or NULL remains optional. It is available
+for migration fidelity without reconfiguring the active Rust model.
+
+Imports also carry `estimated_cost_usd`, `actual_cost_usd`,
 `cost_status`, `cost_source`, `pricing_version`, `billing_provider`,
 `billing_base_url`, `billing_mode` and `api_call_count` into the same columns
 the durable usage accounting writes, so later calls keep adding to imported

@@ -16,7 +16,7 @@ PARENT_SESSION = "20260102_030405_ef56ab"
 META_COLUMNS = (
     "source", "parent_session_id", "started_at", "ended_at", "title", "model",
     "end_reason", "input_tokens", "output_tokens", "cache_read_tokens",
-    "cache_write_tokens", "reasoning_tokens",
+    "cache_write_tokens", "reasoning_tokens", "model_config",
 )
 META_SQL = ", ".join(META_COLUMNS)
 
@@ -69,6 +69,15 @@ def create_python_snapshot(snapshot, live_db, upstream):
             database.end_session(SECONDARY_SESSION, "metadata-fixture")
             token_counts = {SESSION: (11, 22, 33, 44, 55), SECONDARY_SESSION: (1, 2, 3, 4, 5)}
             counter_connection = sqlite3.connect(live_db)
+            model_configs = {
+                SESSION: '{"_branched_from":"parent-δ","ui":{"theme":"dark"}}',
+                SECONDARY_SESSION: '{"reasoning_effort":"high"}',
+            }
+            for session_id, model_config in model_configs.items():
+                counter_connection.execute(
+                    "UPDATE sessions SET model_config = ? WHERE id = ?",
+                    (model_config, session_id),
+                )
             for session_id, counts in token_counts.items():
                 counter_connection.execute(
                     "UPDATE sessions SET input_tokens = ?, output_tokens = ?, cache_read_tokens = ?, "
@@ -445,7 +454,7 @@ def main():
         raise AssertionError("structured multimodal content was not clearly refused")
     if input_directory_state(source) != original_source_state:
         raise AssertionError("source snapshot directory entries or bytes changed during import")
-    print("Single and multi-session imports match pinned Python SessionDB; source labels, lineage, timestamps, title/model/end reason/token counters, exact IDs, tool arguments/order, resume, atomic message/metadata rollback, profile isolation, refusals, and unchanged source entries/bytes passed.")
+    print("Single and multi-session imports match pinned Python SessionDB; source labels, lineage, timestamps, title/model/end reason/token counters/model_config, exact IDs, tool arguments/order, resume, atomic message/metadata rollback, profile isolation, refusals, and unchanged source entries/bytes passed.")
 
 
 if __name__ == "__main__":

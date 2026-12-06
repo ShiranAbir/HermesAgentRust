@@ -651,6 +651,57 @@ fn import_preserves_title_model_end_reason_and_token_counters() {
 }
 
 #[test]
+fn import_preserves_valid_model_config_json_and_rejects_non_objects() {
+    let temp = TempDir::new().unwrap();
+    let source = temp.path().join("python-snapshot.sqlite3");
+    create_snapshot(&source, &[(12, "user", Some("message"))]);
+    let connection = Connection::open(&source).unwrap();
+    connection
+        .execute_batch(
+            "ALTER TABLE sessions ADD COLUMN model_config TEXT;
+             UPDATE sessions SET model_config = '{\"_branched_from\":\"parent-δ\",\"settings\":{\"temperature\":0.25}}';",
+        )
+        .unwrap();
+    drop(connection);
+    let id = SessionId::from_str("20260103_040506_ab12cd").unwrap();
+    let root = temp.path().join("rust-profile");
+    import_python_session(&source, &root, &id).unwrap();
+    let config: Option<String> = Connection::open(root.join("sessions.sqlite3"))
+        .unwrap()
+        .query_row(
+            "SELECT model_config FROM session_metadata WHERE session_id = ?1",
+            [id.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        config.as_deref(),
+        Some("{\"_branched_from\":\"parent-δ\",\"settings\":{\"temperature\":0.25}}")
+    );
+
+    for malformed in ["{broken", "[1]", "{\"temperature\":1e309}"] {
+        let temp = TempDir::new().unwrap();
+        let source = temp.path().join("python-snapshot.sqlite3");
+        create_snapshot(&source, &[(12, "user", Some("message"))]);
+        Connection::open(&source)
+            .unwrap()
+            .execute_batch(&format!(
+                "ALTER TABLE sessions ADD COLUMN model_config TEXT;
+                 UPDATE sessions SET model_config = '{malformed}';"
+            ))
+            .unwrap();
+        let root = temp.path().join("rust-profile");
+        let error = import_python_session(&source, &root, &id).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("model_config is not a JSON object")
+        );
+        assert!(!root.join("sessions.sqlite3").exists());
+    }
+}
+
+#[test]
 fn legacy_destination_table_gains_new_metadata_columns() {
     let temp = TempDir::new().unwrap();
     let source = temp.path().join("python-snapshot.sqlite3");
