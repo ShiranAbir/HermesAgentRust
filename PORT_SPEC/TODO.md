@@ -82,7 +82,7 @@ Track the port against Nous Research Hermes Agent at
       `approvals.cron_mode`; `approvals import-allowlist` imports
       `command_allowlist`.
     - [x] Consult imported grants at approval time: the `terminal` tool matches
-      `command_allowlist` entries and grants by pattern key and legacy alias (no command-text or glob matching, a deliberate divergence).
+      `command_allowlist` entries (exact text or glob, gated by the compound-command check) and grants by pattern key and legacy alias.
   - [x] Enforce selected toolset scope before approval and replay blocked
     calls as ordinary tool results.
   - [ ] Port path and backend execution scope and remaining toolsets.

@@ -18,6 +18,7 @@ use crate::profiles;
 use crate::write_file::{self, ApprovalContext};
 
 mod aliases;
+mod allowlist;
 mod exec;
 pub mod guard;
 
@@ -376,10 +377,20 @@ impl Terminal {
             }
         };
         let findings = guard::dangerous(command);
+        let flagged = findings.join("; ");
+        // Upstream checks the allowlist before any finding is weighed (`_allowlisted`).
+        if let Some(rule) = allowlist::allowlist_entry(command, &entries) {
+            return Verdict::Run {
+                note: (!findings.is_empty()).then(|| {
+                    format!(
+                        "Command was flagged ({flagged}) and auto-approved by the command_allowlist entry `{rule}` in config.yaml."
+                    )
+                }),
+            };
+        }
         if findings.is_empty() {
             return Verdict::Run { note: None };
         }
-        let flagged = findings.join("; ");
         let pending: Vec<&String> = findings
             .iter()
             .filter(|key| !guard::key_approved(key, &entries))

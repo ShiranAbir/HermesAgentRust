@@ -876,8 +876,7 @@ pub fn dangerous(command: &str) -> Vec<String> {
 const SCAN_INCOMPLETE: &str = "command too complex to scan fully; review before running";
 
 /// Whether `key` (or a legacy spelling of it, upstream's `_approval_key_aliases`) is among the
-/// permanent rules. Imported entries match only by pattern key, never as command text or a
-/// glob; this is deliberately narrower than upstream's `command_allowlist` command matching.
+/// permanent rules (`_is_permanently_approved`).
 pub fn key_approved(key: &str, rules: &[String]) -> bool {
     if key == SCAN_INCOMPLETE {
         return false;

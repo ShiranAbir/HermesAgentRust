@@ -167,10 +167,10 @@ fn import(fixture: &Fixture, yaml: &str) {
 #[test]
 fn imported_allowlist_entries_approve_by_pattern_key_and_legacy_alias_only() {
     let fixture = Fixture::new("{}\n");
-    // Command text and globs are inert; the canonical key and a legacy regex-derived key approve.
+    // The canonical key and a legacy regex-derived key approve (no command-text entries here).
     import(
         &fixture,
-        "command_allowlist:\n  - \"rm -rf build\"\n  - \"rm *\"\n  - \"*\"\n  - recursive delete\n  - 'chmod\\s+(-[^\\s]*\\s+)*(777|666|o\\+[rwx]*w|a\\+[rwx]*w)'\n",
+        "command_allowlist:\n  - recursive delete\n  - 'chmod\\s+(-[^\\s]*\\s+)*(777|666|o\\+[rwx]*w|a\\+[rwx]*w)'\n",
     );
     std::fs::create_dir(fixture.home.join("build")).unwrap();
     let result = fixture.run(json!({"command": "rm -rf build"}));
@@ -194,16 +194,58 @@ fn imported_allowlist_entries_approve_by_pattern_key_and_legacy_alias_only() {
 }
 
 #[test]
-fn glob_and_command_text_entries_do_not_approve() {
+fn allowlist_command_text_and_globs_follow_upstream() {
     let fixture = Fixture::new("{}\n");
     import(
         &fixture,
-        "command_allowlist:\n  - \"rm -rf build\"\n  - \"rm *\"\n  - \"*\"\n",
+        "command_allowlist:\n  - \"rm -rf build\"\n  - \"rm *\"\n  - \"echo *\"\n",
     );
     std::fs::create_dir(fixture.home.join("build")).unwrap();
+    std::fs::create_dir(fixture.home.join("x")).unwrap();
+    // A matching entry (exact text or glob) approves a flagged command and notes it.
     let result = fixture.run(json!({"command": "rm -rf build"}));
+    assert_eq!(result["exit_code"], 0, "{result}");
+    assert!(
+        result["approval"]
+            .as_str()
+            .unwrap()
+            .contains("command_allowlist entry `"),
+        "{result}"
+    );
+    // A glob approves a simple command; operator-bearing commands never match it.
+    let result = fixture.run(json!({"command": "rm -rf x"}));
+    assert_eq!(result["exit_code"], 0, "{result}");
+    assert!(
+        result["approval"].as_str().unwrap().contains("`rm *`"),
+        "{result}"
+    );
+    std::fs::create_dir(fixture.home.join("y")).unwrap();
+    for command in ["rm -rf y; echo", "rm -rf y && echo", "rm -rf $(echo y)"] {
+        let result = fixture.run(json!({"command": command}));
+        assert_eq!(result["status"], "blocked", "{command}: {result}");
+        assert!(fixture.home.join("y").exists(), "{command}");
+    }
+    // The hardline floor still wins over a matching glob.
+    let result = fixture.run(json!({"command": "rm -rf /"}));
+    assert!(
+        result["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("BLOCKED (hardline)"),
+        "{result}"
+    );
+}
+
+#[test]
+fn star_entry_approves_a_simple_non_hardline_command_as_upstream() {
+    let fixture = Fixture::new("{}\n");
+    import(&fixture, "command_allowlist:\n  - \"*\"\n");
+    std::fs::create_dir(fixture.home.join("build")).unwrap();
+    let result = fixture.run(json!({"command": "rm -rf build"}));
+    assert_eq!(result["exit_code"], 0, "{result}");
+    assert!(!fixture.home.join("build").exists());
+    let result = fixture.run(json!({"command": "rm -rf /"}));
     assert_eq!(result["status"], "blocked", "{result}");
-    assert!(fixture.home.join("build").exists());
 }
 
 #[test]
