@@ -2,9 +2,11 @@
 
 mod approval;
 mod cron_claims;
+mod run_idempotency;
 
 pub use approval::SqliteApprovalGrants;
 pub use cron_claims::{CronClaim, CronOutcome, SqliteCronClaims};
+pub use run_idempotency::{Lookup, RETENTION_SECONDS, Reservation, RunRecord, SqliteRunStore};
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};

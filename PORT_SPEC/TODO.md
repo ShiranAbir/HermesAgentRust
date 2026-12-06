@@ -69,9 +69,14 @@ Track the port against Nous Research Hermes Agent at
         terminal event; also drained before each model call that follows a tool
         result, as upstream's pre-API-call drain) and the authority-less
         `clarify` and `resolve-unknown` refusals.
-      - [ ] Port the rest of `/v1/runs` (durable run store and idempotency,
-        session authority behind clarify and resolve-unknown, cap on chat and
-        responses turns),
+      - [x] Port the durable `/v1/runs` idempotency store: keys, fingerprints
+        and run status persist in the profile's `sessions.sqlite3`
+        (`hermes_sqlite::SqliteRunStore`, 24 hour retention of terminal rows),
+        replay and status survive a restart, and a run whose gateway died
+        reads `interrupted`.
+      - [ ] Port the rest of `/v1/runs` (room-grant retention and
+        `acknowledged_at`, durable events, session authority behind clarify and
+        resolve-unknown, cap on chat and responses turns),
         `resolve_all`, and
         approvals on the Responses and session-chat surfaces.
     - [ ] Decide whether ordinary workspace writes should stay fail-closed.

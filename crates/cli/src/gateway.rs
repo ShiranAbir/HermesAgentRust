@@ -118,7 +118,7 @@ struct GatewayState {
     idempotency_scope: Arc<str>,
     /// Streamed turns that can be answered at `/v1/runs/{id}/approval`.
     approvals: Arc<ApprovalRegistry>,
-    /// Durable-in-memory `/v1/runs` status and event streams.
+    /// Live `/v1/runs` event streams, plus the SQLite-backed keys and statuses.
     runs: Arc<runs::RunRegistry>,
     /// Per process, in memory, as upstream's `_idem_cache`.
     idempotency: Arc<IdempotencyCache<CompletedTurn>>,
@@ -144,10 +144,13 @@ impl GatewayState {
         Ok(Self {
             api_key: Arc::from(api_key.trim()),
             model_name: Arc::from(model_name),
-            profile_root,
+            profile_root: profile_root.clone(),
             idempotency_scope: Arc::from(idempotency_scope),
             approvals: Arc::new(ApprovalRegistry::default()),
-            runs: Arc::new(runs::RunRegistry::with_limit(max_concurrent_runs)),
+            runs: Arc::new(
+                runs::RunRegistry::durable(max_concurrent_runs, profile_root.clone())
+                    .map_err(|error| anyhow::anyhow!("open the run store: {error}"))?,
+            ),
             idempotency: Arc::new(IdempotencyCache::new()),
         })
     }
@@ -167,7 +170,12 @@ fn resolve_model_name(profile_name: Option<&str>, explicit: Option<&str>) -> Str
 }
 
 pub async fn run(profile_name: Option<&str>, profile_root: PathBuf) -> Result<()> {
-    let state = GatewayState::from_environment(profile_name, profile_root)?;
+    // Opens SQLite and probes the process table: keep both off the executor.
+    let profile = profile_name.map(str::to_owned);
+    let state = tokio::task::spawn_blocking(move || {
+        GatewayState::from_environment(profile.as_deref(), profile_root)
+    })
+    .await??;
     let host = env::var("API_SERVER_HOST")
         .ok()
         .filter(|host| !host.trim().is_empty())
@@ -197,6 +205,12 @@ async fn serve<F>(listener: TcpListener, state: GatewayState, shutdown: F) -> Re
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    let runs = Arc::clone(&state.runs);
+    // Unfinished runs settle as `interrupted` (and persist so) before connections drain.
+    let shutdown = async move {
+        shutdown.await;
+        runs.interrupt_all().await;
+    };
     axum::serve(listener, router(state))
         .with_graceful_shutdown(shutdown)
         .await
