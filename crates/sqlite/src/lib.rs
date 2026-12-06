@@ -71,6 +71,187 @@ pub struct SessionMetadata {
     pub system_prompt: Option<String>,
 }
 
+/// Metadata-only row returned by the profile-local session inventory.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionListingEntry {
+    pub session_id: String,
+    pub title: Option<String>,
+    pub source: Option<String>,
+    pub message_count: u64,
+    pub last_active: f64,
+}
+
+/// List bounded session metadata from an existing Rust profile database without loading message
+/// content or creating a profile/database. SQLite sidecars are rejected so a read cannot trigger
+/// journal recovery or observe a partial WAL snapshot.
+pub fn list_sessions(
+    root: &Path,
+    limit: u32,
+    show_all: bool,
+    source_filter: Option<&str>,
+) -> Result<Vec<SessionListingEntry>, AdapterError> {
+    if !(1..=200).contains(&limit) {
+        return Err(io::Error::other("session list limit must be between 1 and 200").into());
+    }
+    let root = match root.canonicalize() {
+        Ok(path) => path,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    if !root.is_dir() {
+        return Err(io::Error::other("profile path must be a directory").into());
+    }
+    let db_path = root.join("sessions.sqlite3");
+    match fs::symlink_metadata(&db_path) {
+        Ok(metadata) if metadata.file_type().is_file() => {}
+        Ok(_) => {
+            return Err(io::Error::other("profile session database must be a regular file").into());
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    }
+    check_local_file(&db_path)?;
+    for suffix in ["-journal", "-wal", "-shm"] {
+        match fs::symlink_metadata(sqlite_sidecar(&db_path, suffix)) {
+            Ok(_) => return Err(io::Error::other(format!("session database has an active SQLite {suffix} sidecar; listing requires a clean snapshot")).into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let connection = Connection::open_with_flags(
+        &db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    let has_table = |name: &str| -> rusqlite::Result<bool> {
+        connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            [name],
+            |row| row.get(0),
+        )
+    };
+    let has_messages = has_table("messages")?;
+    let has_metadata = has_table("session_metadata")?;
+    if !has_messages && !has_metadata {
+        return Ok(Vec::new());
+    }
+    let columns = |table: &str| -> rusqlite::Result<std::collections::HashSet<String>> {
+        let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+        statement
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect()
+    };
+    let message_columns = if has_messages {
+        columns("messages")?
+    } else {
+        Default::default()
+    };
+    let metadata_columns = if has_metadata {
+        columns("session_metadata")?
+    } else {
+        Default::default()
+    };
+    if has_messages && !message_columns.contains("session_id") {
+        return Err(io::Error::other(
+            "unsupported session database: messages.session_id is missing",
+        )
+        .into());
+    }
+    if has_metadata && !metadata_columns.contains("session_id") {
+        return Err(io::Error::other(
+            "unsupported session database: session_metadata.session_id is missing",
+        )
+        .into());
+    }
+    let title = if metadata_columns.contains("title") {
+        "sm.title"
+    } else {
+        "NULL"
+    };
+    let source = if metadata_columns.contains("source") {
+        "sm.source"
+    } else {
+        "NULL"
+    };
+    let persisted_count = if metadata_columns.contains("message_count") {
+        "sm.message_count"
+    } else {
+        "NULL"
+    };
+    let started = if metadata_columns.contains("started_at") {
+        "sm.started_at"
+    } else {
+        "NULL"
+    };
+    let ended = if metadata_columns.contains("ended_at") {
+        "sm.ended_at"
+    } else {
+        "NULL"
+    };
+    let message_stats = if has_messages {
+        let timestamp = if message_columns.contains("timestamp") {
+            "MAX(timestamp)"
+        } else {
+            "NULL"
+        };
+        let sequence = if message_columns.contains("sequence") {
+            "MAX(sequence)"
+        } else {
+            "NULL"
+        };
+        format!(
+            "SELECT session_id, COUNT(*) AS actual_count, {timestamp} AS message_time, {sequence} AS message_sequence FROM messages GROUP BY session_id"
+        )
+    } else {
+        "SELECT NULL AS session_id, 0 AS actual_count, NULL AS message_time, NULL AS message_sequence WHERE 0".to_owned()
+    };
+    let message_ids = "SELECT session_id FROM message_stats";
+    let metadata_ids = if has_metadata {
+        "SELECT session_id FROM session_metadata"
+    } else {
+        "SELECT session_id FROM message_stats WHERE 0"
+    };
+    let count_expr = "COALESCE(mc.actual_count, 0)";
+    let last_msg = "mc.message_time";
+    let sequence = "mc.message_sequence";
+    let metadata_join = if has_metadata {
+        "LEFT JOIN session_metadata sm ON sm.session_id = ids.session_id"
+    } else {
+        ""
+    };
+    let messages_join = "LEFT JOIN message_stats mc ON mc.session_id = ids.session_id";
+    let count_floor = if show_all || source_filter.is_some() {
+        "0"
+    } else {
+        "1"
+    };
+    let sql = format!(
+        "WITH message_stats AS ({message_stats}) \
+         SELECT ids.session_id, {title}, {source}, COALESCE({persisted_count}, {count_expr}, 0), \
+         COALESCE({last_msg}, {ended}, {started}, 0) \
+         FROM (SELECT session_id FROM ({message_ids}) UNION SELECT session_id FROM ({metadata_ids})) ids \
+         {metadata_join} {messages_join} \
+         WHERE (?2 OR COALESCE({source}, '') NOT IN ('cron','webhook','push','kanban','tool','oneshot')) \
+         AND (?3 IS NULL OR {source} = ?3) \
+         GROUP BY ids.session_id \
+         HAVING COALESCE({persisted_count}, {count_expr}, 0) >= {count_floor} \
+         ORDER BY COALESCE({last_msg}, {sequence}, {ended}, {started}, 0) DESC, ids.session_id ASC LIMIT ?1"
+    );
+    let mut statement = connection.prepare(&sql)?;
+    let rows = statement.query_map(
+        params![limit, show_all || source_filter.is_some(), source_filter],
+        |row| {
+            Ok(SessionListingEntry {
+                session_id: row.get(0)?,
+                title: row.get(1)?,
+                source: row.get(2)?,
+                message_count: row.get::<_, i64>(3)?.max(0) as u64,
+                last_active: row.get(4)?,
+            })
+        },
+    )?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
 /// Message-level columns preserved from a Python snapshot. Every field is optional.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MessageMetadata {
