@@ -2,7 +2,7 @@ use std::env;
 use std::io;
 
 use anyhow::{Context, Result, ensure};
-use hermes_config::model::CacheTtl;
+use hermes_config::model::{CacheTtl, CacheTtlCeilings};
 use hermes_contracts::{Message, ModelReply, ToolCall};
 use hermes_runtime::compaction::FailureKind;
 use hermes_runtime::{AdapterError, SummaryRoute, TextOutput};
@@ -88,7 +88,8 @@ impl Messages {
                 })
             })
             .collect();
-        let cache = cache::Plan::resolve(CacheTtl::default(), &endpoint, &model);
+        let cache =
+            cache::Plan::resolve(CacheTtl::default(), &endpoint, &model, &Default::default());
         let thinking = ThinkingReplay::resolve(&endpoint, &model);
         Ok(Self {
             cache,
@@ -131,8 +132,12 @@ impl Messages {
 
     /// Apply `prompt_caching.cache_ttl` from the profile; the default is `auto`.
     #[must_use]
-    pub fn with_prompt_caching(mut self, setting: CacheTtl) -> Self {
-        self.cache = cache::Plan::resolve(setting, &self.endpoint, &self.model);
+    pub fn with_prompt_caching(
+        mut self,
+        setting: CacheTtl,
+        route_ceilings: &CacheTtlCeilings,
+    ) -> Self {
+        self.cache = cache::Plan::resolve(setting, &self.endpoint, &self.model, route_ceilings);
         self
     }
 
@@ -533,7 +538,7 @@ fn output_limit(model: &str) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{CacheTtl, Messages, is_official_api_endpoint};
+    use super::{CacheTtl, CacheTtlCeilings, Messages, is_official_api_endpoint};
     use hermes_contracts::{Message, ToolCall};
     use reqwest::Url;
     use serde_json::{Value, json};
@@ -548,7 +553,7 @@ mod tests {
     fn model(base: &str, name: &str, tools: Vec<Value>, ttl: CacheTtl) -> Messages {
         Messages::with_system_prompt(base, name.to_owned(), false, tools, Some("SOUL".to_owned()))
             .unwrap()
-            .with_prompt_caching(ttl)
+            .with_prompt_caching(ttl, &CacheTtlCeilings::default())
     }
 
     fn user(text: &str) -> Message {
@@ -793,6 +798,45 @@ mod tests {
         assert_eq!(
             body["system"][0]["cache_control"],
             json!({"type": "ephemeral"})
+        );
+    }
+
+    #[test]
+    fn route_ttl_ceiling_caps_explicit_one_hour_cache_markers() {
+        let history = [user("a")];
+        let mut ceilings = CacheTtlCeilings::default();
+        ceilings.insert("anthropic".into(), Some(CacheTtl::FiveMinutes));
+        let body = Messages::with_system_prompt(
+            "https://api.anthropic.com",
+            "claude-sonnet-4-6".into(),
+            false,
+            Vec::new(),
+            Some("SOUL".into()),
+        )
+        .unwrap()
+        .with_prompt_caching(CacheTtl::OneHour, &ceilings)
+        .request_body(&history)
+        .unwrap();
+        assert_eq!(
+            body["system"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+
+        ceilings.insert("anthropic".into(), Some(CacheTtl::OneHour));
+        let body = Messages::with_system_prompt(
+            "https://api.anthropic.com",
+            "claude-sonnet-4-6".into(),
+            false,
+            Vec::new(),
+            Some("SOUL".into()),
+        )
+        .unwrap()
+        .with_prompt_caching(CacheTtl::OneHour, &ceilings)
+        .request_body(&history)
+        .unwrap();
+        assert_eq!(
+            body["system"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
         );
     }
 

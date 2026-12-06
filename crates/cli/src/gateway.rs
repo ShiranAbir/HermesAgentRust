@@ -852,7 +852,7 @@ async fn prepare_gateway_turn(
                 definitions,
                 system_prompt,
             )?
-            .with_prompt_caching(config.cache_ttl),
+            .with_prompt_caching(config.cache_ttl, &config.route_ttl_ceilings),
         ),
         ApiMode::CodexResponses => ChatModel::Responses(
             Responses::with_system_prompt(

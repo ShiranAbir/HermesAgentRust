@@ -447,6 +447,7 @@ async fn main() -> Result<()> {
                 .unwrap_or(32);
             let reasoning = profile_config.reasoning.clone();
             let cache_ttl = profile_config.cache_ttl;
+            let route_ttl_ceilings = profile_config.route_ttl_ceilings.clone();
             let compaction = Some(compaction::policy(&profile_config));
             let mut model = match fixture {
                 Some(path) => ChatModel::Fixture(FixtureModel::open(&path)?),
@@ -484,7 +485,7 @@ async fn main() -> Result<()> {
                                 definitions,
                                 system_prompt,
                             )?
-                            .with_prompt_caching(cache_ttl),
+                            .with_prompt_caching(cache_ttl, &route_ttl_ceilings),
                         ),
                         ApiMode::CodexResponses => ChatModel::Responses(
                             Responses::with_system_prompt(

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::io;
 
 use saphyr::{Scalar, Yaml};
@@ -41,10 +42,16 @@ pub enum CacheTtl {
     Disabled,
 }
 
+/// A declared maximum prompt-cache TTL for a route. An invalid configured value is retained as
+/// `None`, matching upstream's rule that a matching but invalid override suppresses profile data.
+pub type CacheTtlCeilings = BTreeMap<String, Option<CacheTtl>>;
+
 #[derive(Default)]
 pub struct ModelConfig {
     /// `prompt_caching.cache_ttl`.
     pub cache_ttl: CacheTtl,
+    /// `prompt_caching.route_ttl_ceilings`, keyed by provider name or route hostname.
+    pub route_ttl_ceilings: CacheTtlCeilings,
     pub model: Option<String>,
     pub base_url: Option<String>,
     pub api_mode: Option<String>,
@@ -151,6 +158,7 @@ impl ModelConfig {
             .or_else(|| model_setting("api_base"));
         Ok(Self {
             cache_ttl: parse_cache_ttl(&root),
+            route_ttl_ceilings: parse_route_ttl_ceilings(&root),
             model: model_name,
             base_url,
             api_mode: model_setting("api_mode"),
@@ -166,6 +174,30 @@ impl ModelConfig {
                 .and_then(positive),
         })
     }
+}
+
+fn parse_route_ttl_ceilings(root: &Yaml<'_>) -> CacheTtlCeilings {
+    let Some(section) = field(root, "prompt_caching") else {
+        return CacheTtlCeilings::new();
+    };
+    let Some(mapping) = field(section, "route_ttl_ceilings").and_then(Yaml::as_mapping) else {
+        return CacheTtlCeilings::new();
+    };
+    mapping
+        .iter()
+        .filter_map(|(key, value)| {
+            let key = text(key)?.trim().to_ascii_lowercase();
+            if key.is_empty() {
+                return None;
+            }
+            let ttl = match text(value).as_deref() {
+                Some("5m") => Some(CacheTtl::FiveMinutes),
+                Some("1h") => Some(CacheTtl::OneHour),
+                _ => None,
+            };
+            Some((key, ttl))
+        })
+        .collect()
 }
 
 /// Mirrors `agent_init`: a missing or non-mapping section is `auto`; a present key with a
@@ -289,6 +321,23 @@ mod tests {
         let legacy = ModelConfig::parse("model: legacy\nbase_url: https://root.example").unwrap();
         assert_eq!(legacy.model.as_deref(), Some("legacy"));
         assert_eq!(legacy.base_url.as_deref(), Some("https://root.example"));
+    }
+
+    #[test]
+    fn parses_prompt_cache_route_ttl_ceilings_case_insensitively_and_keeps_invalid_values() {
+        let config = ModelConfig::parse(
+            "prompt_caching:\n  route_ttl_ceilings:\n    Anthropic: 5m\n    gateway: 1h\n    broken: 30m\n    malformed: false\n",
+        ).unwrap();
+        assert_eq!(
+            config.route_ttl_ceilings.get("anthropic"),
+            Some(&Some(CacheTtl::FiveMinutes))
+        );
+        assert_eq!(
+            config.route_ttl_ceilings.get("gateway"),
+            Some(&Some(CacheTtl::OneHour))
+        );
+        assert_eq!(config.route_ttl_ceilings.get("broken"), Some(&None));
+        assert_eq!(config.route_ttl_ceilings.get("malformed"), Some(&None));
     }
 
     #[test]
