@@ -29,6 +29,7 @@ pub struct Messages {
     thinking: ThinkingReplay,
     pub(super) summary_model: Option<String>,
     pub(super) auxiliary: Option<Box<super::Auxiliary>>,
+    pub(super) api_note: Option<String>,
 }
 
 impl Messages {
@@ -102,6 +103,7 @@ impl Messages {
             stream,
             system_prompt,
             summary_model: None,
+            api_note: None,
             auxiliary: None,
         })
     }

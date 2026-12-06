@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 mod reasoning;
 
-use super::truncation::content_policy_reply;
+use super::truncation::{content_policy_reply, runaway_stop_copy, terminal_notice};
 use super::{UsageMode, model_endpoint, read_response, report_normalized_usage, response_events};
 
 pub struct Responses {
@@ -30,6 +30,7 @@ pub struct Responses {
     pub(super) reasoning: Option<ReasoningConfig>,
     pub(super) summary_model: Option<String>,
     pub(super) auxiliary: Option<Box<super::Auxiliary>>,
+    pub(super) api_note: Option<String>,
 }
 
 impl Responses {
@@ -92,6 +93,7 @@ impl Responses {
             base_url: base_url.to_owned(),
             reasoning: None,
             summary_model: None,
+            api_note: None,
             auxiliary: None,
         })
     }
@@ -234,7 +236,13 @@ impl Responses {
             match self.attempt(history, output, hint, &extra).await? {
                 Attempt::Reply(reply, thinking_only) => match nudges.next() {
                     Some(next) if thinking_only => hint = Some(next),
-                    _ => return Ok(self.stitch(reply, &partials)),
+                    _ => {
+                        let reply = self.stitch(reply, &partials);
+                        return match runaway_stop_copy(&reply) {
+                            Some(copy) => Ok(terminal_notice(self.stream, copy, output).await?),
+                            None => Ok(reply),
+                        };
+                    }
                 },
                 Attempt::Truncated(text) => {
                     continuations += 1;

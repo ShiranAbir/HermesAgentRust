@@ -26,7 +26,7 @@ for every verified row.
 | TUI, dashboard, desktop, and accessibility | `ui-tui/`, `web/`, `apps/` | Interaction flows, keyboard and terminal handling, shared session state | Planned |
 | Packaging, releases, documentation and evals | `scripts/`, `docker/`, `nix/`, `website/`, `evals/` | Target install, upgrade, repair, rollback, distributions and benchmark evidence | Planned |
 
-Chat-completions and Anthropic Messages truncation (`agent/turn_truncation.py`, `turn_response_check.py`) is shared in `model/truncation.rs`: text truncation continues with the output-limit nudge (up to 4 truncations, then the stitched partial or the no-visible-text copy; `length_continuation::{text_truncation_is_continued_with_the_output_limit_nudge,reasoning_only_truncation_continues_with_just_the_nudge,the_fourth_truncation_keeps_the_stitched_partial,a_ceiling_with_no_visible_text_explains_itself}`), thinking-tag-only truncation is not continued (`thinking_that_ate_the_budget_is_not_continued`), truncated tool calls retry 4 times with the boosted cap and then refuse (`truncated_tool_calls_retry_with_a_boosted_cap_then_refuse`), content_filter and Anthropic `refusal` return the safety-filter reply (`refusals_become_a_policy_reply`), and `model_context_window_exceeded` counts as truncation (`anthropic_context_window_stop_counts_as_truncation`). Streamed fragments are not re-joined, so the seam newline is emitted before the next attempt. Repetition guard (`agent/repetition_guard.py`, `model/repetition.rs`): a repetition-dominated truncated fragment aborts before continuation, a runaway completed reply (16,000+ chars) is discarded and the chat-completions stream is cut mid-loop, all with upstream's `Repetition Detected` copy (`length_continuation::{repetition_dominated_truncation_aborts_before_any_continuation,short_repetitive_truncation_is_still_continued,runaway_completed_reply_is_discarded_at_stop_scale,live_chat_stream_loop_is_cut}` and `model::repetition` unit tests); upstream has no identical-tool-call guard. Gaps: Anthropic/Responses stream watch, interrupt-checkpoint loop replacement, window-filled notice, Ollama/GLM stop rewrite, fallback chain on content filter, reasoning-off retry, refused turn kept in history, text already streamed before a cut tool call stays visible.
+Chat-completions and Anthropic Messages truncation (`agent/turn_truncation.py`, `turn_response_check.py`) is shared in `model/truncation.rs`: text truncation continues with the output-limit nudge (up to 4 truncations, then the stitched partial or the no-visible-text copy; `length_continuation::{text_truncation_is_continued_with_the_output_limit_nudge,reasoning_only_truncation_continues_with_just_the_nudge,the_fourth_truncation_keeps_the_stitched_partial,a_ceiling_with_no_visible_text_explains_itself}`), thinking-tag-only truncation is not continued (`thinking_that_ate_the_budget_is_not_continued`), truncated tool calls retry 4 times with the boosted cap and then refuse (`truncated_tool_calls_retry_with_a_boosted_cap_then_refuse`), content_filter and Anthropic `refusal` return the safety-filter reply (`refusals_become_a_policy_reply`), and `model_context_window_exceeded` counts as truncation (`anthropic_context_window_stop_counts_as_truncation`). Streamed fragments are not re-joined, so the seam newline is emitted before the next attempt. Repetition guard (`agent/repetition_guard.py`, `model/repetition.rs`): a repetition-dominated truncated fragment aborts before continuation, a runaway completed reply (16,000+ chars) is discarded and the chat-completions stream is cut mid-loop, all with upstream's `Repetition Detected` copy (`length_continuation::{repetition_dominated_truncation_aborts_before_any_continuation,short_repetitive_truncation_is_still_continued,runaway_completed_reply_is_discarded_at_stop_scale,live_chat_stream_loop_is_cut,live_anthropic_stream_loop_is_cut,live_chat_reasoning_loop_is_cut,runaway_responses_reply_is_discarded_at_stop_scale}` and `model::repetition` unit tests; Responses has the stop-path discard only, as upstream watches no Responses stream and aborts no Codex incomplete continuation); upstream has no identical-tool-call guard. Gaps: Anthropic thinking / chat reasoning_details watch, failure_reason stamping, interrupt-checkpoint loop replacement, window-filled notice, Ollama/GLM stop rewrite, fallback chain on content filter, reasoning-off retry, refused turn kept in history, text already streamed before a cut tool call stays visible.
 
 
 Record comparison failures and unavailable live credentials as open items.
@@ -515,25 +515,29 @@ gateway-only notice match `process_command`. Ported, with upstream strings from
   outcomes. Fewer than 4 messages or no turn yet prints the upstream notices.
 - `/model` (no arguments) prints the configured model name. `/model <name>`
   switches the model name on the current route; `--provider <slug>` (custom
-  `providers:` / `custom_providers:` entries only) rebuilds the client on that entry's
+  `providers:` / `custom_providers:` entries, then the built-ins `openrouter` and
+  `anthropic` with upstream's aliases `openai` (legacy alias of openrouter), `claude`,
+  `claude-code`; the key comes from `OPENROUTER_API_KEY` / `ANTHROPIC_API_KEY`, a missing
+  one is refused, `OPENROUTER_BASE_URL` overrides the endpoint) rebuilds the client on that entry's
   endpoint, key, headers and api mode (`--provider` alone uses the entry's `model`);
   `reset` rebuilds on config.yaml's `model.default` / `model.provider` (a no-op notice
   when already there); `--once` restores the displaced route after the next turn;
   `--session` is explicit session scope; `--global` persists `model.default` and
-  `model.provider` through `profiles::set_config_value`, which re-reads the edit with the
+  `model.provider` through `profiles::set_config_value` (a rebuilt route also writes
+  `model.base_url` / `model.api_mode`, replacing the old provider's, and a built-in target drops a
+  stale inline `api_key` / `key_env` / `api_key_env`, as `model_selection_config_updates`), which re-reads the edit with the
   real parser before writing (a failure keeps the switch session-only and says so).
-  A first switch with no configured `model.default` / `model.provider` persists, as
-  `resolve_persist_behavior` does. Output is `Model switched`, the `Provider:` line and
+  A first switch with no configured `model.default` / `model.provider`, or
+  `model.persist_switch_by_default: true`, persists, as `resolve_persist_behavior` does. Output is `Model switched`, the `Provider:` line and
   the scope line; a non-`--once` switch records the model and route (`provider`,
   `base_url`, `api_mode`, never a key) in the session row's `model` and `model_config`
   (both the nested `gateway_runtime` and top-level shapes), and the next user message
-  carries upstream's `[Note: model was just switched from A to B via P. ...]` prefix.
-  The system prompt is not rebuilt (upstream keeps it across a switch). Gaps: the note is
-  stored in the transcript with the user message (upstream keeps it API-local),
-  `--reasoning`, `--refresh`, `--runtime`, the picker, built-in provider slugs and
-  aliases, `model.persist_switch_by_default`, the context/capability summary lines,
-  the expensive-model confirmation, and clearing a stale `model.base_url` / `api_mode`
-  on `--global` are open. `ChatModel::set_name` keeps the endpoint and key of the current
+  carries upstream's `[Note: model was just switched from A to B via P. ...]` prefix,
+  API-local: `ChatModel::set_api_note` prefixes the newest user message in each request of
+  that turn only and the stored transcript never holds it.
+  The system prompt is not rebuilt (upstream keeps it across a switch). Gaps: `--reasoning`,
+  `--refresh`, `--runtime`, the picker, provider slugs beyond openrouter/anthropic, the
+  context/capability summary lines and the expensive-model confirmation are open. `ChatModel::set_name` keeps the endpoint and key of the current
   route.
 - `/approvals` prints `Approval mode: <mode> (persistent profile setting).`;
   `/approvals manual|smart|off` persists `approvals.mode` in the profile
@@ -1843,7 +1847,7 @@ record. Record ids must be plain file names. `approval on|off` persists `skills.
 `set_config_value`, re-reads it to verify, and replies `skills.write_approval set to 'on'.` /
 `Failed to set skills.write_approval: ...`; the `skill_manage` gate reads the config per call, so it
 takes effect in the running session (CLI and gateway share the handler). Deviations: other `/skills`
-subcommands answer `not supported by this port yet`; the gateway `/skills` review answers a buffered (non-stream) chat message starting `/skills` before any model turn (gate-off notice unless writes are staged, unknown-subcommand reply, `diff` cut at 3000 chars with the pending-file pointer; the API key is the only identity so upstream's per-sender slash gate, off without `allow_admin_from`, does not apply; streaming and messaging platforms are not ported); the `[auto]` tag renders for
+subcommands answer `not supported by this port yet`; the gateway `/skills` review answers a buffered (non-stream) chat message starting `/skills` before any model turn (gate-off notice unless writes are staged, unknown-subcommand reply, `diff` cut at 3000 chars with the pending-file pointer; the API key is the only identity so upstream's per-sender slash gate, off without `allow_admin_from`, does not apply; streaming and messaging platforms are not ported); the gateway `/memory` answers the same way through the shared memory review (no gate-off notice or diff upstream; `approval on|off` is persisted to `memory.write_approval` and read back); the `[auto]` tag renders for
 `background_review` records but the port has no background reviewer that writes them; upstream has no `hermes skills`
 pending subcommands, so none were added.
 
