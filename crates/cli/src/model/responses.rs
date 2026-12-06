@@ -15,7 +15,9 @@ use serde_json::{Value, json};
 
 mod reasoning;
 
-use super::truncation::{content_policy_reply, runaway_stop_copy, terminal_notice};
+use super::truncation::{
+    EmptyLadder, INCOMPLETE_NUDGE, content_policy_reply, runaway_stop_copy, terminal_notice,
+};
 use super::{UsageMode, model_endpoint, read_response, report_normalized_usage, response_events};
 
 pub struct Responses {
@@ -222,21 +224,20 @@ impl Responses {
         history: &[Message],
         output: &mut TextOutput<'_>,
     ) -> Result<ModelReply, AdapterError> {
-        let mut nudges = Vec::new();
-        if matches!(history.last(), Some(Message::Tool { .. })) {
-            nudges.push(EMPTY_TOOL_NUDGE);
-        }
-        nudges.extend([INCOMPLETE_NUDGE; 2]);
-        let mut nudges = nudges.into_iter();
+        let after_tool = matches!(history.last(), Some(Message::Tool { .. }));
+        let mut ladder = EmptyLadder::default();
         let mut hint = None;
         let mut partials: Vec<String> = Vec::new();
         let mut continuations = 0;
         loop {
             let extra = continuation_items(&partials);
             match self.attempt(history, output, hint, &extra).await? {
-                Attempt::Reply(reply, thinking_only) => match nudges.next() {
-                    Some(next) if thinking_only => hint = Some(next),
-                    _ => {
+                Attempt::Reply(reply, thinking_only) => match thinking_only
+                    .then(|| ladder.next(after_tool, true, false))
+                    .flatten()
+                {
+                    Some(next) => hint = Some(next),
+                    None => {
                         let reply = self.stitch(reply, &partials);
                         return match runaway_stop_copy(&reply) {
                             Some(copy) => Ok(terminal_notice(self.stream, copy, output).await?),
@@ -810,9 +811,6 @@ fn stream_incomplete(
     )
     .map_err(Into::into)
 }
-
-const INCOMPLETE_NUDGE: &str = "[System: Your previous response contained only internal reasoning and never produced a visible answer or tool call. Do not keep thinking. Produce your final answer as plain text now (or make the tool call you were planning).]";
-const EMPTY_TOOL_NUDGE: &str = "You just executed tool calls but returned an empty response. Please process the tool results above and continue with the task.";
 
 /// `add_empty_response_retry_hint`: suffix only the outgoing tail.
 fn append_hint(input: &mut [Value], hint: &str) {

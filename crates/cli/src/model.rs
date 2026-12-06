@@ -245,7 +245,7 @@ impl Completions {
             let attempt = self
                 .attempt(&recovery.history(history), output, recovery.max_tokens())
                 .await?;
-            match recovery.handle(attempt, output).await? {
+            match recovery.handle(attempt, history, output).await? {
                 Step::Retry => {}
                 Step::Done(reply) => return Ok(reply),
             }
@@ -367,10 +367,17 @@ impl Completions {
                 io::Error::other("model did not return a completed supported reply").into(),
             );
         }
-        let content = message
-            .content
-            .ok_or_else(|| io::Error::other("model returned no text"))?;
+        let content = message.content.unwrap_or_default();
         report_normalized_usage(output, usage.as_ref(), UsageMode::Chat).await?;
+        if truncation::strip_think_blocks(&content).trim().is_empty() {
+            let thinking = [&message.reasoning_content, &message.reasoning]
+                .into_iter()
+                .any(|r| r.as_deref().is_some_and(|r| !r.trim().is_empty()));
+            return Ok(Attempt::Blank {
+                thinking,
+                inline: !content.trim().is_empty(),
+            });
+        }
         Ok(Attempt::Reply(ModelReply::Text {
             reasoning: Vec::new(),
             chunks: vec![content],
@@ -669,6 +676,11 @@ struct Reply {
     tool_calls: Option<Vec<WireCall>>,
     function_call: Option<serde_json::Value>,
     content: Option<String>,
+    /// Reasoning text carriers (`reasoning_content` / `reasoning`), for thinking-only detection.
+    #[serde(default)]
+    reasoning_content: Option<String>,
+    #[serde(default)]
+    reasoning: Option<String>,
 }
 
 impl ChatModel {
@@ -1007,6 +1019,7 @@ async fn read_stream(
     let mut usage = None;
     let mut watch = repetition::RunawayStreamWatch::new();
     let mut reasoning_watch = repetition::RunawayStreamWatch::new();
+    let mut saw_reasoning = false;
     while let Some(event) = events.next().await {
         let event = event?;
         if event.event == "error" {
@@ -1053,10 +1066,11 @@ async fn read_stream(
                     }
                 }
             }
-            if let Some(reasoning) = delta.reasoning_content.or(delta.reasoning)
-                && reasoning_watch.feed(&reasoning)
-            {
-                return Ok(Attempt::Runaway);
+            if let Some(reasoning) = delta.reasoning_content.or(delta.reasoning) {
+                saw_reasoning |= !reasoning.trim().is_empty();
+                if reasoning_watch.feed(&reasoning) {
+                    return Ok(Attempt::Runaway);
+                }
             }
             if let Some(content) = delta.content {
                 text.push_str(&content);
@@ -1082,6 +1096,13 @@ async fn read_stream(
             return Ok(Attempt::Refused(text));
         }
         Some(reason) if reason.eq_ignore_ascii_case("stop") && calls.is_empty() => {
+            if truncation::strip_think_blocks(&text).trim().is_empty() {
+                report_normalized_usage(output, usage.as_ref(), UsageMode::Chat).await?;
+                return Ok(Attempt::Blank {
+                    thinking: saw_reasoning,
+                    inline: !text.trim().is_empty(),
+                });
+            }
             ModelReply::Text {
                 reasoning: Vec::new(),
                 chunks: Vec::new(),
