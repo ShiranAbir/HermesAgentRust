@@ -973,3 +973,36 @@ async fn clarify_and_resolve_unknown_answer_the_authorityless_refusal() {
     assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
     gateway.provider.await.unwrap();
 }
+
+#[tokio::test]
+async fn a_steer_during_the_final_no_tool_call_is_handed_back_not_injected() {
+    let (last, gate) = held(stream_text("Done"));
+    let gateway = gateway_with(
+        vec![
+            stream_tool_call("call_1", "read_file", &json!({"path": "missing.txt"})),
+            last,
+        ],
+        "",
+    )
+    .await;
+    let base = &gateway.base;
+    let run_id = start(base, &json!({"input": "Read it"})).await;
+    running(base, &run_id).await;
+    // The first call and its tool batch finish quickly; the second reply is held, so the
+    // pre-call drain has already run when the steer lands.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (code, _) = post(
+        base,
+        &format!("/v1/runs/{run_id}/steer"),
+        json!({"text": "too late"}),
+    )
+    .await;
+    assert_eq!(code, reqwest::StatusCode::OK);
+    gate.notify_one();
+    let record = settled(base, &run_id).await;
+    assert_eq!(record["status"], "completed");
+    assert_eq!(record["pending_steer"], "too late");
+    let requests = gateway.provider.await.unwrap();
+    let body = requests[1].to_string();
+    assert!(!body.contains("OUT-OF-BAND"), "{body}");
+}
