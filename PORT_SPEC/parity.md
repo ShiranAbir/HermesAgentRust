@@ -1282,8 +1282,41 @@ columns or NULL values stay NULL. A non-numeric timestamp, a negative or
 non-integer token count, a non-text finish reason or reasoning field, or
 reasoning details that are not valid JSON rejects the whole import with an
 error naming the row and field, and nothing is written. The preserved values
-are stored beside the message payload and are not yet replayed into model
-requests. Codex reasoning and message items remain open.
+are stored beside the message payload. The optional `codex_reasoning_items`
+column is imported the same way (it must hold a JSON array).
+
+Imported assistant turns carry one private `hermes.imported_reasoning` item
+(the three text/JSON columns) plus the stored Responses reasoning items in the
+existing `reasoning` list, and each adapter replays what its wire reads, as
+upstream does at the pinned commit. Chat Completions follows
+`reasoning_replay_route` / `apply_reasoning_content_policy`, keyed on the
+endpoint host and model (the provider id is not known to the adapter): strict
+hosts (Mistral, Groq, Cerebras, SambaNova) get no reasoning key; Fireworks gets
+`reasoning_content`; OpenRouter-style gateways get `reasoning_content`,
+`reasoning` and `reasoning_details`; Novita/MiniMax-style vendors get
+`reasoning_content` plus details; local, LAN and Ollama/Upstage hosts get
+`reasoning_content` and `reasoning`; other hosts get `reasoning_content` only.
+A non-blank `reasoning_content` wins over `reasoning`, private
+`*.native_assistant` details are filtered, and must-echo routes (Kimi, DeepSeek,
+MiMo hosts or models) pad a missing value with a single space on every
+assistant turn unless the route is strict. Messages replays the
+`thinking`/`redacted_thinking` entries of `reasoning_details` before the turn's
+text and tool calls, else (must-echo routes) a thinking block built from
+`reasoning_content` with the legacy pad, then applies
+`_manage_thinking_signatures` per route: Kimi as-is, DeepSeek unsigned only,
+native Anthropic and MiniMax signed blocks (unsigned readable thinking demoted
+to text; history before the in-flight tool loop kept only for models that
+preserve prior thinking), and unknown relays strip all thinking. Responses
+replays the encrypted items from `codex_reasoning_items` exactly as live
+captured items and ignores the text columns. Tests:
+`crates/cli/tests/import_reasoning_replay.rs` (import, resume and assert the
+outgoing body per adapter), unit tests in
+`crates/cli/src/model/reasoning_replay.rs`, and the sqlite import tests. Open:
+provider-id-keyed routes and runtime field-rejection learning, `model.reasoning_echo`
+opt-in, `anthropic_content_blocks` and `codex_message_items` sidecars, Bedrock
+and Vertex/Azure platform endpoints, Gemini and profile-declared carriers,
+Bedrock issuer stamps, rejected-signature suppression, and `reasoning_details`
+string sanitization.
 
 ## Read-only cron listing
 

@@ -10,6 +10,7 @@ use reqwest::{Client, Url};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::reasoning_replay::ThinkingReplay;
 use super::{UsageMode, model_endpoint, read_response, report_normalized_usage};
 
 mod cache;
@@ -24,6 +25,7 @@ pub struct Messages {
     tools: Vec<Value>,
     stream: bool,
     system_prompt: Option<String>,
+    thinking: ThinkingReplay,
 }
 
 impl Messages {
@@ -85,8 +87,10 @@ impl Messages {
             })
             .collect();
         let cache = cache::Plan::resolve(CacheTtl::default(), &endpoint, &model);
+        let thinking = ThinkingReplay::resolve(&endpoint, &model);
         Ok(Self {
             cache,
+            thinking,
             client,
             endpoint,
             model,
@@ -107,7 +111,7 @@ impl Messages {
     /// The request body for a turn, with the prompt-cache breakpoints placed.
     pub fn request_body(&self, history: &[Message]) -> io::Result<Value> {
         let tools_enabled = !self.tools.is_empty();
-        let (messages, carriers) = messages_with_carriers(history, tools_enabled)?;
+        let (messages, carriers) = messages_with_carriers(history, tools_enabled, &self.thinking)?;
         let mut body = json!({
             "model": self.model,
             "messages": messages,
@@ -134,7 +138,7 @@ impl Messages {
         let (system, history) = super::summary_history(&tool_history_as_text(wire))?;
         let mut body = json!({
             "model": self.model,
-            "messages": messages(&history, true)?,
+            "messages": messages(&history, true, &self.thinking)?,
             "max_tokens": output_limit(&self.model),
         });
         if let Some(system) = system.filter(|system| !system.is_empty()) {
@@ -259,8 +263,12 @@ fn is_official_api_endpoint(endpoint: &Url) -> bool {
         && endpoint.port_or_known_default() == Some(443)
 }
 
-fn messages(history: &[Message], tools_enabled: bool) -> io::Result<Vec<Value>> {
-    messages_with_carriers(history, tools_enabled).map(|(messages, _)| messages)
+fn messages(
+    history: &[Message],
+    tools_enabled: bool,
+    thinking: &ThinkingReplay,
+) -> io::Result<Vec<Value>> {
+    messages_with_carriers(history, tools_enabled, thinking).map(|(messages, _)| messages)
 }
 
 /// The converted messages and, per history message, the block that carries its cache
@@ -269,6 +277,7 @@ fn messages(history: &[Message], tools_enabled: bool) -> io::Result<Vec<Value>> 
 fn messages_with_carriers(
     history: &[Message],
     tools_enabled: bool,
+    thinking: &ThinkingReplay,
 ) -> io::Result<(Vec<Value>, Vec<cache::Carrier>)> {
     let mut messages: Vec<Value> = Vec::new();
     let mut carriers = Vec::with_capacity(history.len());
@@ -276,21 +285,31 @@ fn messages_with_carriers(
         let mut carrier_block = 0;
         let (role, content) = match message {
             Message::User { content } => ("user", json!(nonblank(content, "(empty message)"))),
-            Message::Assistant { content, .. } => (
-                "assistant",
-                json!([text_block(nonblank(content, "(empty message)"))]),
-            ),
-            Message::AssistantToolCalls { calls, content, .. } if tools_enabled => {
-                let mut blocks = Vec::with_capacity(calls.len() + usize::from(content.is_some()));
+            Message::Assistant { content, reasoning } => {
+                let mut blocks = thinking.blocks(reasoning, false);
+                blocks.push(text_block(nonblank(content, "(empty message)")));
+                carrier_block = blocks.len() - 1;
+                ("assistant", Value::Array(blocks))
+            }
+            Message::AssistantToolCalls {
+                calls,
+                content,
+                reasoning,
+            } if tools_enabled => {
+                let mut blocks = thinking.blocks(reasoning, true);
+                let leading = blocks.len();
+                blocks.reserve(calls.len() + usize::from(content.is_some()));
                 if let Some(content) = content {
                     blocks.push(text_block(content.as_str()));
                 }
                 blocks.extend(calls.iter().map(|call| json!({
                     "type": "tool_use", "id": call.id, "name": call.name, "input": call.arguments,
                 })));
-                if content.as_deref().is_none_or(|text| text.trim().is_empty()) {
-                    carrier_block = blocks.len() - 1;
-                }
+                carrier_block = if content.as_deref().is_none_or(|text| text.trim().is_empty()) {
+                    blocks.len() - 1
+                } else {
+                    leading
+                };
                 ("assistant", Value::Array(blocks))
             }
             Message::Tool {
@@ -330,6 +349,14 @@ fn messages_with_carriers(
             });
             messages.push(json!({"role": role, "content": content}));
         }
+    }
+    let kept = thinking.manage(&mut messages);
+    for carrier in &mut carriers {
+        let surviving = &kept[carrier.message];
+        carrier.block = surviving
+            .iter()
+            .position(|old| *old == carrier.block)
+            .unwrap_or(0);
     }
     Ok((messages, carriers))
 }
