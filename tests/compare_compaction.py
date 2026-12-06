@@ -96,6 +96,41 @@ def generic_old_tool_result():
     return messages
 
 
+def specialized_old_tool_results():
+    """Old results of every tool the Rust port has, kept in the protected head so the retained
+    window shows each pruned stub."""
+    pad = "padding to clear the prune floor. " * 12
+    lines = "\n".join(f"line {n}" for n in range(40))
+    cases = [
+        ("terminal", {"command": "cargo test --all"},
+         json.dumps({"output": lines, "exit_code": 0})),
+        ("terminal", {"command": "make\n  all"},
+         json.dumps({"output": lines + "\n  error: boom  \n\n", "exit_code": 2})),
+        ("terminal", {"command": "rm -rf build"},
+         json.dumps({"status": "blocked", "error": "BLOCKED: the user NOT consented", "pad": pad})),
+        ("read_file", {"path": "src/lib.rs", "offset": 10}, "1|fn main() {}\n" * 40),
+        ("read_file", {"path": "missing.rs"}, json.dumps({"error": "File not found", "pad": pad})),
+        ("search_files", {"pattern": "TODO", "target": "files", "path": "src"},
+         json.dumps({"total_count": 7, "matches": [f"src/f{n}.rs" for n in range(30)]})),
+        ("write_file", {"path": "a.txt", "content": "x\ny\nz"}, json.dumps({"bytes_written": 5, "pad": pad})),
+        ("write_file", {"path": "b.txt", "content": "x"}, json.dumps({"error": "stale write", "pad": pad})),
+        ("patch", {"path": "a.rs", "old_string": "a", "new_string": "b"}, "--- a/a.rs\n+++ b/a.rs\n" + pad),
+        ("patch", {"patch": "*** Begin Patch\n*** End Patch"}, json.dumps({"success": False, "error": "bad", "pad": pad})),
+        ("memory", {"action": "add", "target": "user"}, json.dumps({"success": False, "error": "full", "pad": pad})),
+        ("todo_list", {"todos": [{"id": "1", "content": "a", "status": "pending"}]}, json.dumps({"todos": [], "pad": pad})),
+        ("process_manage", {"action": "poll", "session_id": "p_1"},
+         json.dumps({"status": "exited", "exit_code": 3, "pad": pad})),
+        ("process_manage", {"action": "kill", "session_id": "p_2"},
+         json.dumps({"exit_code": 137, "completion_reason": "killed", "pad": pad})),
+    ]
+    messages = [user("start working")]
+    for index, (name, args, content) in enumerate(cases):
+        messages.append(call_message(f"step {index}", [(f"spec_{index}", name, args)]))
+        messages.append(tool(f"spec_{index}", content))
+    messages.extend(chat(50, 10))
+    return messages
+
+
 def oversized_previous_summary():
     return [
         user("[CONTEXT SUMMARY]: " + ("Earlier work retained as background. " * 5_500)),
@@ -169,6 +204,8 @@ SCENARIOS = [
     ("gateway reply context", gateway_reply_context(), {"context_length": 20000}),
     ("issue anchor index", issue_anchor_scenario(), {"context_length": 20000}),
     ("generic old tool result", generic_old_tool_result(), {"context_length": 20000}),
+    ("specialized old tool results", specialized_old_tool_results(),
+     {"context_length": 20000, "protect_first_n": 30}),
     ("trailing tool round", trailing_tool_round(22, 18), {"context_length": 20000}),
     ("unicode and quoting", unicode_chat(), {"context_length": 20000}),
     ("no user turns", no_user_session(), {"context_length": 20000}),
@@ -341,7 +378,7 @@ def compare(name, messages, settings, module, binary, directory, summary_body):
     rs = run_rust(binary, directory, messages, settings)
     for key in ("threshold_tokens", "tail_token_budget", "estimated_tokens", "should_compact"):
         assert py[key] == rs[key], f"{name}: {key} Python {py[key]} != Rust {rs[key]}"
-    if name == "generic old tool result":
+    if name in ("generic old tool result", "specialized old tool results"):
         assert py["pruned_tool_results"] > 0, f"{name}: did not exercise old tool-result pruning"
     else:
         assert py["pruned_tool_results"] == 0, f"{name}: unexpected tool-result pruning"

@@ -220,9 +220,16 @@ Track the port against Nous Research Hermes Agent at
     terminal failures, and persist the summary-failure cooldown and anti-thrash strikes per session.
   - [x] Port the remaining lean anchor categories (commits, branches, files, errors, handles, URLs)
     with upstream ordering, caps, noise filter and budget cut-off.
-  - [ ] Finish context compaction: remaining tool-result pruning, typed skill-scaffold anchor text, the
-    main-model retry, structural no-op backoff, fallback-streak and feasibility skips, and
-    status-code failure classification.
+  - [x] Summarize old results of the terminal, read_file, search_files, write_file, patch, memory,
+    todo_list and process_manage tools with the upstream per-tool stubs, refused-call and `FAILED`
+    outcomes (including generic tools), and rebuild and persist the session system prompt at the
+    compaction commit boundary.
+  - [x] Read skill-scaffold user turns (`/skill`, bundle, auto-load) as typed in the anchor index,
+    task snapshot, focus hint and fallback summary.
+  - [ ] Finish context compaction: stubs for tools the port lacks (browser, web, delegate, execute_code,
+    skill, vision, clarify, cronjob), duplicate-result back-references, image stripping, archive
+    pointers, the main-model retry, structural no-op backoff, fallback-streak and feasibility
+    skips, and status-code failure classification.
   - [x] Send compaction summary requests through the Anthropic Messages and
     Responses adapters (upstream request body per api_mode, tool history as
     text on Messages) and compact gateway turns with the profile's

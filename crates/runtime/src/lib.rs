@@ -46,6 +46,10 @@ pub trait Model: Send {
         Ok((self.summarize(messages).await?, None))
     }
 
+    /// Swap the stored system prompt this model sends: `previous` is the prompt it was built
+    /// with and `rebuilt` replaces it, keeping any request-level text layered after it.
+    fn replace_system_prompt(&mut self, _previous: &str, _rebuilt: &str) {}
+
     /// The route used to price this model's calls. Models without one record counters only.
     fn billing_route(&self) -> Option<pricing::BillingRoute> {
         None
@@ -148,6 +152,13 @@ pub trait ToolDispatcher: Sync {
     }
 
     async fn invoke(&self, call: &ToolCall, history: &[Message]) -> Result<String, AdapterError>;
+
+    /// Rebuild the session system prompt after a compaction commits, as upstream's
+    /// `_rebuild_system_prompt_at_boundary` does: memory blocks and persona are read afresh.
+    /// `None` keeps the stored prompt.
+    fn rebuild_system_prompt(&self) -> Option<String> {
+        None
+    }
 }
 
 /// A store provides one active writer lease per session.
@@ -166,6 +177,14 @@ pub trait Session: Send + Sync {
         _compaction: &compaction::Compaction,
     ) -> Result<(), AdapterError> {
         Ok(())
+    }
+    /// Store `prompt` as the session's system prompt and return the one it replaces, or
+    /// `None` when the store keeps no prompt. Runs after a compaction commits.
+    async fn replace_system_prompt(
+        &mut self,
+        _prompt: &str,
+    ) -> Result<Option<String>, AdapterError> {
+        Ok(None)
     }
     /// The durable summary-failure cooldown and anti-thrash state of this session.
     async fn compaction_guard(&self) -> Result<Option<compaction::CompactionGuard>, AdapterError> {
@@ -515,6 +534,17 @@ pub async fn run_turn_steered(
                         stored_base = covered;
                         view_base = transcript.len();
                         guard.record_completed(used_fallback);
+                        // The prompt cache is already broken at this boundary: rebuild the
+                        // prompt so memory and persona changes reach a long session.
+                        if let Some(rebuilt) = tools.rebuild_system_prompt()
+                            && let Some(previous) = session
+                                .replace_system_prompt(&rebuilt)
+                                .await
+                                .map_err(adapter("save rebuilt system prompt"))?
+                            && previous != rebuilt
+                        {
+                            model.replace_system_prompt(&previous, &rebuilt);
+                        }
                     }
                 }
                 persist_guard(session, &guard, &mut saved_guard).await?;

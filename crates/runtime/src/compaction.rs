@@ -10,6 +10,8 @@ use serde_json::{Value, json};
 
 mod fallback;
 pub mod guard;
+mod scaffold;
+mod summarize;
 
 pub use fallback::build_static_fallback_summary;
 pub use guard::CompactionGuard;
@@ -648,7 +650,7 @@ fn derive_auto_focus(messages: &[Message]) -> Option<String> {
         if !matches!(message, Message::User { .. }) || is_summary(message) {
             continue;
         }
-        let text = text_of(message)
+        let text = scaffold::typed_user_text(text_of(message))
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
@@ -775,9 +777,9 @@ pub fn plan_window(messages: &[Message], policy: &CompactionPolicy) -> Option<Wi
     (!window.turns.is_empty()).then_some(window)
 }
 
-/// Compact only old, plain-text tool results before selecting the window. This deliberately
-/// implements the upstream generic tool-result summary path; specialized per-tool summaries and
-/// multimodal payloads remain untouched until their parity is ported.
+/// Compact only old, plain-text tool results before selecting the window with the upstream
+/// one-line summaries (see `summarize`). Results of tools whose summarizer is not ported and
+/// multimodal payloads stay untouched.
 fn prune_old_tool_results(messages: &mut [Message], policy: &CompactionPolicy) {
     if messages.is_empty() {
         return;
@@ -826,94 +828,15 @@ fn prune_old_tool_results(messages: &mut [Message], policy: &CompactionPolicy) {
         let (name, arguments) = call.map_or(("unknown", None), |call| {
             (call.name.as_str(), Some(&call.arguments))
         });
-        if is_specialized_tool(name) || result_has_outcome(content) {
-            continue;
+        if let Some(summary) = summarize::summarize_tool_result(name, arguments, content) {
+            replacements.push((index, summary));
         }
-        let preview: String = match arguments {
-            None => String::new(),
-            Some(Value::Object(values)) if values.len() <= 1 => {
-                if let Some((key, value)) = values.iter().next() {
-                    let Some(value) = python_scalar(value) else {
-                        continue;
-                    };
-                    let preview = format!(" {key}={value}");
-                    preview.chars().take(120).collect()
-                } else {
-                    String::new()
-                }
-            }
-            // serde_json's Value does not preserve Python dict insertion order or Python repr for
-            // nested values; keep these intact until that boundary can be ported exactly.
-            _ => continue,
-        };
-        replacements.push((
-            index,
-            format!("[{name}]{preview} ({} chars result)", thousands(char_count)),
-        ));
     }
     for (index, content) in replacements {
         if let Message::Tool { content: old, .. } = &mut messages[index] {
             *old = content;
         }
     }
-}
-
-fn python_scalar(value: &Value) -> Option<String> {
-    match value {
-        Value::String(value) => Some(value.clone()),
-        Value::Number(value) => Some(value.to_string()),
-        Value::Bool(true) => Some("True".into()),
-        Value::Bool(false) => Some("False".into()),
-        Value::Null => Some("None".into()),
-        Value::Array(_) | Value::Object(_) => None,
-    }
-}
-
-fn is_specialized_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "terminal"
-            | "read_file"
-            | "write_file"
-            | "search_files"
-            | "patch"
-            | "browser_navigate"
-            | "browser_click"
-            | "browser_snapshot"
-            | "browser_type"
-            | "browser_scroll"
-            | "browser_vision"
-            | "web_search"
-            | "web_extract"
-            | "delegate_task"
-            | "execute_code"
-            | "skill_view"
-            | "skills_list"
-            | "skill_manage"
-            | "vision_analyze"
-            | "memory"
-            | "todo_list"
-            | "clarify"
-            | "text_to_speech"
-            | "cronjob_manage"
-            | "process_manage"
-    )
-}
-
-fn result_has_outcome(content: &str) -> bool {
-    if content.trim_start().starts_with("BLOCKED") {
-        return true;
-    }
-    let Ok(Value::Object(payload)) = serde_json::from_str::<Value>(content) else {
-        return false;
-    };
-    matches!(
-        payload.get("status").and_then(Value::as_str),
-        Some("blocked" | "pending_approval")
-    ) || payload
-        .get("error")
-        .is_some_and(|error| !error.is_null() && error.as_str() != Some(""))
-        || payload.get("success") == Some(&Value::Bool(false))
 }
 
 #[cfg(test)]
@@ -980,20 +903,29 @@ mod pruning_tests {
     }
 
     #[test]
-    fn large_refused_or_failed_results_keep_their_outcome_text() {
+    fn large_refused_or_failed_results_keep_their_outcome_in_the_stub() {
         let policy = CompactionPolicy {
             protect_last_n: 1,
             ..CompactionPolicy::default()
         };
-        for content in [
-            format!(
-                "{{\"status\":\"pending_approval\",\"detail\":\"{}\"}}",
-                "x".repeat(260)
+        let pending = format!(
+            "{{\"status\":\"pending_approval\",\"detail\":\"{}\"}}",
+            "x".repeat(260)
+        );
+        let denied = format!(
+            "{{\"error\":\"denied\",\"detail\":\"{}\"}}",
+            "x".repeat(260)
+        );
+        let denied_stub = format!(
+            "[lookup] query=call-a ({} chars result) FAILED: denied",
+            denied.len()
+        );
+        for (content, expected) in [
+            (
+                pending,
+                "[lookup] awaiting the user's approval, not run".to_owned(),
             ),
-            format!(
-                "{{\"error\":\"denied\",\"detail\":\"{}\"}}",
-                "x".repeat(260)
-            ),
+            (denied, denied_stub),
         ] {
             let mut messages = vec![
                 Message::AssistantToolCalls {
@@ -1007,7 +939,7 @@ mod pruning_tests {
                 },
                 Message::Tool {
                     tool_call_id: "call-a".into(),
-                    content: content.clone(),
+                    content,
                     effect_disposition: None,
                 },
                 Message::User {
@@ -1015,7 +947,69 @@ mod pruning_tests {
                 },
             ];
             prune_old_tool_results(&mut messages, &policy);
-            assert_eq!(text_of(&messages[1]), content);
+            assert_eq!(text_of(&messages[1]), expected);
+        }
+    }
+
+    #[test]
+    fn old_results_of_ported_tools_take_their_specialized_stub() {
+        let policy = CompactionPolicy {
+            protect_last_n: 1,
+            ..CompactionPolicy::default()
+        };
+        let output = (0..100)
+            .map(|n| format!("row {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let cases = [
+            (
+                "terminal",
+                json!({"command": "ls -la"}),
+                json!({"output": output, "exit_code": 0}).to_string(),
+                "[terminal] ran `ls -la` -> exit 0, 100 lines output",
+            ),
+            (
+                "read_file",
+                json!({"path": "a.rs", "offset": 3}),
+                "r".repeat(500),
+                "[read_file] read a.rs from line 3 (500 chars)",
+            ),
+            (
+                "todo_list",
+                json!({}),
+                "t".repeat(500),
+                "[todo] updated task list",
+            ),
+            ("browser_click", json!({"ref": "e1"}), "b".repeat(500), ""),
+        ];
+        for (name, arguments, content, expected) in cases {
+            let original = content.clone();
+            let mut messages = vec![
+                Message::AssistantToolCalls {
+                    calls: vec![ToolCall {
+                        id: "call-a".into(),
+                        name: name.into(),
+                        arguments,
+                    }],
+                    content: None,
+                    reasoning: Vec::new(),
+                },
+                Message::Tool {
+                    tool_call_id: "call-a".into(),
+                    content,
+                    effect_disposition: None,
+                },
+                Message::User {
+                    content: "y".repeat(50_000),
+                },
+            ];
+            prune_old_tool_results(&mut messages, &policy);
+            let want = if expected.is_empty() {
+                original
+            } else {
+                expected.to_owned()
+            };
+            assert_eq!(text_of(&messages[1]), want, "{name}");
         }
     }
 
@@ -1150,6 +1144,27 @@ mod pruning_tests {
         let out = append_anchor_index("s", &[Message::User { content }], str::to_owned);
         assert!(out.contains("PRs/issues: #1234") && !out.contains("files: "));
         assert!(!out.contains("urls: "));
+    }
+
+    #[test]
+    fn skill_scaffold_turns_are_read_in_their_typed_form() {
+        let scaffold: String =
+            "[IMPORTANT: The user has invoked the \"work\" skill, indicating they want you to follow its instructions. The full skill content is loaded below.]\n\nSee PR #999 and https://example.com/skill-body-link\n\nThe user has provided the following instruction alongside the skill invocation: fix issue #1234 now"
+                .to_owned();
+        let turns = vec![Message::User { content: scaffold }];
+        let out = append_anchor_index("s", &turns, str::to_owned);
+        assert!(out.contains("#1234"), "{out}");
+        assert!(!out.contains("#999"), "{out}");
+        assert!(!out.contains("skill-body-link"), "{out}");
+        let snapshot = latest_user_task_snapshot(&turns, &str::to_owned).expect("snapshot");
+        assert!(
+            snapshot.contains("'/work fix issue #1234 now'"),
+            "{snapshot}"
+        );
+        assert_eq!(
+            derive_auto_focus(&turns).as_deref(),
+            Some("Recent user focus:\n- /work fix issue #1234 now")
+        );
     }
 
     #[test]
@@ -2070,7 +2085,7 @@ fn latest_user_task_snapshot(turns: &[Message], redact: &dyn Fn(&str) -> String)
     let Message::User { content } = user else {
         return None;
     };
-    let mut text = redact(content.trim());
+    let mut text = redact(scaffold::typed_user_text(content).trim());
     if text.trim().is_empty() {
         return None;
     }
@@ -2209,7 +2224,10 @@ fn py_space(character: char) -> bool {
 fn anchor_lines(turns: &[Message]) -> Vec<String> {
     let text = turns
         .iter()
-        .map(text_of)
+        .map(|message| match message {
+            Message::User { content } => scaffold::typed_user_text(content),
+            other => text_of(other).to_owned(),
+        })
         .filter(|content| !content.is_empty())
         .collect::<Vec<_>>()
         .join("\n");
@@ -2264,8 +2282,8 @@ fn anchor_lines(turns: &[Message]) -> Vec<String> {
 
 /// Append the lean mechanical anchor index (`_build_anchor_index`): exact PR/issue numbers, commit
 /// SHAs, branches, file paths, error strings, handles and URLs found in the turns being compacted.
-/// The summary and source transcript remain untouched. Skill-scaffold user turns are not rewritten
-/// to their typed form first (`_typed_user_text`).
+/// The summary and source transcript remain untouched. Skill-scaffold user turns are read in
+/// their typed form (`_typed_user_text`).
 pub fn append_anchor_index(summary: &str, turns: &[Message], redact: fn(&str) -> String) -> String {
     if summary.contains(ANCHOR_INDEX_HEADING) {
         return summary.to_owned();

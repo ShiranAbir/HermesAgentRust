@@ -472,8 +472,31 @@ impl ChatModel {
     }
 }
 
+/// Swap the stored prompt inside `current`, keeping request-level text layered after it.
+fn swap_stored_prompt(current: &mut Option<String>, previous: &str, rebuilt: &str) {
+    let next = match current.as_deref() {
+        Some(text) if !previous.is_empty() => match text.strip_prefix(previous) {
+            Some(rest) => format!("{rebuilt}{rest}"),
+            None => return,
+        },
+        Some(text) => format!("{rebuilt}\n\n{text}"),
+        None => rebuilt.to_owned(),
+    };
+    *current = Some(next);
+}
+
 #[async_trait]
 impl Model for ChatModel {
+    fn replace_system_prompt(&mut self, previous: &str, rebuilt: &str) {
+        let slot = match self {
+            Self::Fixture(_) => return,
+            Self::Completions(model) => &mut model.system_prompt,
+            Self::Messages(model) => &mut model.system_prompt,
+            Self::Responses(model) => &mut model.system_prompt,
+        };
+        swap_stored_prompt(slot, previous, rebuilt);
+    }
+
     async fn reply(
         &mut self,
         messages: &[Message],
