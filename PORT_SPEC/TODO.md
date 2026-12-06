@@ -66,6 +66,7 @@ Track the port against Nous Research Hermes Agent at
         switching, `/approvals <mode>`, `/yolo`, `/memory`, `/status`,
         `/context`, `/save`, title/picker/number resume selection, and
         `/compress here|focus|--preview`.
+      - [x] Report the native Rust package version and target with `/version` (`/v`).
       - [x] Port `/title`: show the active session ID and title, sanitize and
         queue titles before the first turn, save after its first message, and
         reject duplicate titles.
