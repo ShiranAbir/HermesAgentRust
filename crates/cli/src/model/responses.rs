@@ -30,6 +30,7 @@ pub struct Responses {
     pub(super) reasoning: Option<ReasoningConfig>,
     pub(super) summary_model: Option<String>,
     pub(super) auxiliary: Option<Box<super::Auxiliary>>,
+    pub(super) api_note: Option<String>,
 }
 
 impl Responses {
@@ -92,6 +93,7 @@ impl Responses {
             base_url: base_url.to_owned(),
             reasoning: None,
             summary_model: None,
+            api_note: None,
             auxiliary: None,
         })
     }
