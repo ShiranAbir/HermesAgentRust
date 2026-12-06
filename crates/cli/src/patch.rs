@@ -175,6 +175,7 @@ fn apply(
     } = changed;
     write_file::validate_text(&changed)?;
     write_file::validate_syntax(&edit.path, &changed)?;
+    let pre = crate::lint::wants_pre_content(&edit.path).then(|| content.to_owned());
     let result = workspace.replace_snapshot(
         &edit.path,
         &snapshot,
@@ -192,6 +193,7 @@ fn apply(
         "diff": diff(content, &changed, &path),
         "files_modified": [path],
         "resolved_path": path,
+        "lint": write_file::lint_result(&path, pre.as_deref(), Some(&changed)),
     });
     if let Some(note) = combined_note(
         gutter_stripped,

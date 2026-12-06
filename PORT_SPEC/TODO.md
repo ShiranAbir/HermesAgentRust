@@ -174,9 +174,10 @@ Track the port against Nous Research Hermes Agent at
       the last read or write, partial-read notice; never-read files stay silent).
     - [x] Port V4A deleting files above the read limit (no content needed, `# Deleted:` diff)
       and the per-file `lint` result field for added and updated files.
-    - [ ] V4A and single-file `patch` gaps: `lsp_diagnostics`, running the Python and shell
-      linters (`.py`, `.js`, `.ts`, `.go`, `.rs` report upstream's skipped shape), the
-      lint-delta text, and the `lint` field on single-file `patch`.
+    - [x] Run the real linters (`node`, `npx tsc`, `go vet`, `rustfmt`, Python parse) when
+      present, with the lint-delta text, and add `lint` to `write_file` and single-file `patch`.
+    - [ ] `lsp_diagnostics` and the LSP-dependent lint tiers (LSP skip, trusted-workspace
+      skip, managed Node).
     - [ ] Port document reads, redaction and read tracking, writes,
       search, and backend-specific file behavior.
 - [ ] **Profiles, configuration, and migration.** Port config precedence,
