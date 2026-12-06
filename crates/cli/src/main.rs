@@ -448,6 +448,11 @@ async fn main() -> Result<()> {
             let cache_ttl = profile_config.cache_ttl;
             let route_ttl_ceilings = profile_config.route_ttl_ceilings.clone();
             let compaction = Some(compaction::policy(&profile_config));
+            let reasoning_model = model
+                .as_deref()
+                .or(profile_config.model.as_deref())
+                .unwrap_or("");
+            let reasoning = profile_config.reasoning_for_model(reasoning_model);
             let mut model = match fixture {
                 Some(path) => ChatModel::Fixture(FixtureModel::open(&path)?),
                 None => {
@@ -462,7 +467,6 @@ async fn main() -> Result<()> {
                     let model = model
                         .or(config.model.clone())
                         .context("set --model or model.default in the selected profile")?;
-                    let reasoning = config.reasoning_for_model(&model);
                     let api_mode =
                         ApiMode::resolve(api_mode, config.api_mode.as_deref(), &base_url)?;
                     let definitions = tools.definitions()?;
