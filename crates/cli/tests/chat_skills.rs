@@ -11,12 +11,7 @@ use tempfile::TempDir;
 const SKILL: &str =
     "---\nname: demo\ndescription: Use when demoing. Shows things.\n---\n# Demo\nStep one.\n";
 
-fn run(
-    config: Option<&str>,
-    replies: Value,
-    extra: &[&str],
-    input: &[u8],
-) -> (TempDir, Vec<Value>) {
+fn run(config: Option<&str>, replies: Value, extra: &[&str]) -> (TempDir, Vec<Value>) {
     let dir = TempDir::new().unwrap();
     let state = dir.path().join("state");
     std::fs::create_dir(&state).unwrap();
