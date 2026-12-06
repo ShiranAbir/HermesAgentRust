@@ -1030,6 +1030,8 @@ async fn a_named_run_session_reuses_its_stored_system_prompt() {
     assert_eq!(system(0), "Original persona\n\nFirst ask");
     // The persona is the stored one; only the request-level text follows it afresh.
     assert_eq!(system(1), "Original persona\n\nSecond ask");
+}
+
 /// A keyed POST with a fixed key, so a replay needs only the input text.
 async fn keyed(base: &str, input: &str) -> reqwest::Response {
     auth(client().post(format!("{base}/v1/runs")))
