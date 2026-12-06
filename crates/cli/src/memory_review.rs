@@ -1,7 +1,7 @@
 //! `/memory`: the write-approval review surface (`hermes_cli/write_approval_commands.py`
 //! with `subsystem == "memory"`). Pending records are the files under
-//! `<profile>/pending/memory/*.json`; this port's memory tool writes directly, so the
-//! list only shows records staged by another Hermes build.
+//! `<profile>/pending/memory/*.json`; the memory tool stages here when
+//! `memory.write_approval` is on, and `/memory approve` replays the payload.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -122,17 +122,26 @@ fn approve(root: &Path, rest: &[&str]) -> String {
             None => return format!("No pending memory write with id '{target}'."),
         }
     };
-    // Replaying a staged payload (`apply_memory_pending`) is not ported: nothing is applied
-    // and every record stays pending, which is upstream's own "store unavailable" outcome.
-    let mut out = vec![
-        "Approved 0 memory write(s).".to_owned(),
-        "Failed:".to_owned(),
-    ];
+    let config = crate::profiles::read_config(root)
+        .ok()
+        .and_then(|source| hermes_config::memory::MemoryConfig::parse(&source).ok())
+        .unwrap_or_default();
+    let mut store = crate::memory_tool::MemoryStore::load(root.join("memories"), config);
+    let (mut applied, mut failed) = (0, Vec::new());
     for record in targets {
-        out.push(format!(
-            "  {}: memory store unavailable",
-            text(&record["id"])
-        ));
+        let id = text(&record["id"]);
+        match store.apply_pending(&record["payload"]) {
+            Ok(()) => {
+                discard(root, &id);
+                applied += 1;
+            }
+            Err(error) => failed.push(format!("  {id}: {error}")),
+        }
+    }
+    let mut out = vec![format!("Approved {applied} memory write(s).")];
+    if !failed.is_empty() {
+        out.push("Failed:".to_owned());
+        out.extend(failed);
     }
     out.join("\n")
 }

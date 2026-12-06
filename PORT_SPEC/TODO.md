@@ -72,8 +72,8 @@ Track the port against Nous Research Hermes Agent at
       - [x] Port `/yolo` (per-session approval bypass, locked by a profile `.env` or
         process `HERMES_YOLO_MODE`, cleared by `/new` and `/resume`) and `/memory`
         (`pending`, `approve`, `reject`, `approval <on|off>` over `memory.write_approval`
-        and `<profile>/pending/memory`). Open: staging memory writes, replaying them on
-        `/memory approve`, persisting `/yolo` in session metadata, ANSI state colors.
+        and `<profile>/pending/memory`). Memory writes stage when `memory.write_approval` is on and replay on
+        `/memory approve`. Open: persisting `/yolo` in session metadata, ANSI state colors.
       - [x] Report the native Rust package version and target with `/version` (`/v`).
       - [x] Resolve `/resume` targets by exact title or unique ID prefix.
       - [x] Port `/title`: show the active session ID and title, sanitize and

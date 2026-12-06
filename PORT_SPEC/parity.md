@@ -536,9 +536,12 @@ gateway-only notice match `process_command`. Ported, with upstream strings from
   memory: the `memory.write_approval = on|off` state plus pending list, `reject <id|all>`
   deleting `<profile>/pending/memory/<id>.json`, `approval <on|off>` persisting
   `memory.write_approval` in `config.yaml` (comment-preserving edit), and the usage and
-  unknown-subcommand lines. Gaps: this port's memory tool never stages writes, so the
-  list shows only records staged by another build, and `approve` replays nothing (every
-  record stays pending under `memory store unavailable`).
+  unknown-subcommand lines. With `memory.write_approval` on (read when the store loads),
+  the memory tool stages every well-formed write to `<profile>/pending/memory/<id>.json`
+  and `approve <id|all>` replays the payload (`apply_memory_pending`) then deletes the
+  record. Gaps: staging happens before any content validation (upstream validates the
+  write first, so a bad write errors at call time here only on approval), and toggling
+  `/memory approval` does not affect the already-running session's tool.
 - `/version` and `/v` display the Rust package version and build target.
   Python release channel, install type, and Git metadata remain open.
 - `/title [name]` prints the active session ID and title, or sanitizes and saves

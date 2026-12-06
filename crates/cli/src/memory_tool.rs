@@ -975,6 +975,66 @@ impl MemoryStore {
 
     /// The `memory` tool entry point: returns the JSON result string.
     pub fn call(&mut self, args: &Value) -> String {
+        self.run(args, self.config.write_approval)
+    }
+
+    /// Replay a staged payload with the approval gate bypassed (`apply_memory_pending`).
+    /// `Err` carries the tool's own error text; the store files are written on success.
+    pub fn apply_pending(&mut self, payload: &Value) -> Result<(), String> {
+        let reply = self.run(payload, false);
+        let parsed: Value = serde_json::from_str(&reply).unwrap_or(Value::Null);
+        if parsed.get("success").and_then(Value::as_bool) == Some(true) {
+            Ok(())
+        } else {
+            Err(parsed
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("memory write failed")
+                .to_owned())
+        }
+    }
+
+    /// Write the record under `<profile>/pending/memory` and return its id.
+    fn stage(&self, args: &Value, summary: &str) -> String {
+        use sha2::{Digest, Sha256};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let digest = Sha256::digest(
+            format!(
+                "{}:{}:{}",
+                nanos.as_nanos(),
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            )
+            .as_bytes(),
+        );
+        let id: String = digest.iter().take(4).map(|b| format!("{b:02x}")).collect();
+        let record = serde_json::json!({
+            "id": id,
+            "subsystem": "memory",
+            "action": args.get("action").cloned().unwrap_or(Value::from("batch")),
+            "summary": summary,
+            "origin": "foreground",
+            "created_at": nanos.as_secs_f64(),
+            "payload": args,
+        });
+        if let Some(profile) = self.dir.parent() {
+            let directory = profile.join("pending").join("memory");
+            // Best effort, like upstream: a failed stage loses the write, the safe side.
+            if std::fs::create_dir_all(&directory).is_ok() {
+                let temp = directory.join(format!(".{id}.tmp"));
+                if std::fs::write(&temp, record.to_string()).is_ok() {
+                    let _ = std::fs::rename(&temp, directory.join(format!("{id}.json")));
+                }
+            }
+        }
+        id
+    }
+
+    fn run(&mut self, args: &Value, stage: bool) -> String {
         let string = |key: &str| args.get(key).and_then(Value::as_str).map(str::to_owned);
         let action = string("action").unwrap_or_default();
         let mut content = string("content").unwrap_or_default();
@@ -1000,6 +1060,10 @@ impl MemoryStore {
                 .any(|op| op.get("action").and_then(Value::as_str) == Some("replace"));
             if replace {
                 return tool_error(REPLACE_REMOVED);
+            }
+            if stage {
+                let summary = format!("{} operation(s) on {}", list.len(), target.filename());
+                return self.staged_doc(args, &summary);
             }
             return to_json(&self.apply_batch(target, list));
         }
@@ -1038,12 +1102,36 @@ impl MemoryStore {
                 "content (the new text for the old_text span) is required for 'patch' action. {PATCH_DROP_HINT}"
             ));
         }
+        if stage {
+            let detail = if action == "remove" {
+                &old_text
+            } else {
+                &content
+            };
+            let summary = format!("{action} {}: {}", target.filename(), cut_80(detail));
+            return self.staged_doc(args, &summary);
+        }
         let doc = match action.as_str() {
             "add" => self.add(target, &content),
             "patch" => self.patch(target, &old_text, &content),
             _ => self.remove(target, &old_text),
         };
         to_json(&doc)
+    }
+
+    fn staged_doc(&self, args: &Value, summary: &str) -> String {
+        let id = self.stage(args, summary);
+        to_json(&vec![
+            pair("success", J::B(true)),
+            pair("staged", J::B(true)),
+            pair("pending_id", s(id)),
+            pair(
+                "message",
+                s(
+                    "Staged for approval (memory.write_approval is on). Not yet saved \u{2014} review with /memory pending.",
+                ),
+            ),
+        ])
     }
 
     fn check_target(&self, target: Option<&Value>, operations: &Value) -> Result<Target, Doc> {
@@ -1207,6 +1295,28 @@ mod tests {
 
     fn file(dir: &Path, name: &str) -> String {
         fs::read_to_string(dir.join("memories").join(name)).unwrap_or_default()
+    }
+
+    #[test]
+    fn write_approval_stages_then_apply_pending_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = MemoryConfig {
+            write_approval: true,
+            ..MemoryConfig::default()
+        };
+        let mut store = MemoryStore::load(dir.path().join("memories"), config);
+        let args = json!({"target": "memory", "action": "add", "content": "Likes tea"});
+        let result = run(&mut store, args.clone());
+        assert_eq!(result["staged"], true);
+        assert_eq!(file(dir.path(), "MEMORY.md"), "");
+        let id = result["pending_id"].as_str().unwrap();
+        let record: Value = serde_json::from_str(
+            &fs::read_to_string(dir.path().join(format!("pending/memory/{id}.json"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(record["payload"], args);
+        store.apply_pending(&record["payload"]).unwrap();
+        assert!(file(dir.path(), "MEMORY.md").contains("Likes tea"));
     }
 
     #[test]
