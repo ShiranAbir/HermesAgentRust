@@ -235,7 +235,8 @@ pub fn build(args: Build<'_>) -> Result<ChatModel> {
         )?),
         ApiMode::AnthropicMessages => ChatModel::Messages(
             Messages::with_system_prompt(base_url, model, stream, definitions, system_prompt)?
-                .with_prompt_caching(cache_ttl, route_ttl_ceilings),
+                .with_prompt_caching(cache_ttl, route_ttl_ceilings)
+                .with_reasoning(reasoning.clone()),
         ),
         ApiMode::CodexResponses => ChatModel::Responses(
             Responses::with_system_prompt(base_url, model, stream, definitions, system_prompt)?

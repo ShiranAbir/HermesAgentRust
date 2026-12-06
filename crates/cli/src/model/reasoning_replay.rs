@@ -201,7 +201,7 @@ fn is_thinking(block: &Value) -> bool {
         .is_some_and(|kind| THINKING_TYPES.contains(&kind.trim().to_lowercase().as_str()))
 }
 
-fn kimi_model(model: &str) -> bool {
+pub(super) fn kimi_model(model: &str) -> bool {
     let name = model.trim().to_lowercase();
     let name = name.rsplit('/').next().unwrap_or_default();
     name == "k3"
@@ -246,6 +246,17 @@ static FAMILY_VERSION: LazyLock<Regex> = LazyLock::new(|| {
 });
 static LAST_TURN_ONLY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)claude[-_.]?3(?:[^0-9]|$)").expect("static regex"));
+
+/// `claude_family_version`: the family and `(major, minor)` of a Claude id.
+pub(super) fn claude_family_version(model: &str) -> Option<(String, (u64, u64))> {
+    let caps = FAMILY_VERSION.captures(model.trim())?;
+    let major = caps[2].parse().unwrap_or(0);
+    let minor = caps
+        .get(3)
+        .and_then(|m| m.as_str().parse().ok())
+        .unwrap_or(0);
+    Some((caps[1].to_lowercase(), (major, minor)))
+}
 
 /// `model_preserves_prior_thinking`.
 fn model_preserves_prior_thinking(model: &str) -> bool {
@@ -337,6 +348,39 @@ impl ThinkingReplay {
         vec![json!({"type": "thinking", "thinking": text})]
     }
 
+    /// `assistant_replay_carrier` for a turn with the ordered sidecar: the stored block list
+    /// sanitised for request input, with each `tool_use` input re-sourced from the turn's calls.
+    /// `None` when the turn has no sidecar or nothing survives, so the caller falls back to
+    /// `blocks`.
+    pub(super) fn ordered_blocks(
+        &self,
+        reasoning: &[Value],
+        calls: &[hermes_contracts::ToolCall],
+    ) -> Option<Vec<Value>> {
+        let stored = carrier(reasoning)?
+            .get(ORDERED_KEY)?
+            .as_array()
+            .filter(|blocks| !blocks.is_empty())?;
+        let mut out = Vec::with_capacity(stored.len());
+        let mut dropped_text = false;
+        for block in stored {
+            let Some(mut clean) = sanitize_replay_block(block) else {
+                dropped_text |= block["type"] == "text";
+                continue;
+            };
+            if clean["type"] == "tool_use"
+                && let Some(call) = calls.iter().find(|call| clean["id"] == call.id.as_str())
+            {
+                clean["input"] = call.arguments.clone();
+            }
+            out.push(clean);
+        }
+        if dropped_text && out.iter().all(is_thinking) {
+            out.push(json!({"type": "text", "text": "(empty)"}));
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
     /// `_manage_thinking_signatures`: strip, demote or keep thinking per route. Returns, for
     /// each message, the old block indexes that survive, so callers can remap cache carriers.
     pub(super) fn manage(&self, messages: &mut [Value]) -> Vec<Vec<usize>> {
@@ -415,6 +459,69 @@ impl ThinkingReplay {
         }
         kept_all
     }
+}
+
+/// The carrier key holding a live turn's verbatim, ordered content blocks
+/// (`anthropic_content_blocks`), kept only for signed thinking interleaved with `tool_use`.
+const ORDERED_KEY: &str = "anthropic_content_blocks";
+
+/// `_sanitize_replay_block`: whitelist a stored block for request input; unknown types and
+/// blank text drop.
+pub(super) fn sanitize_replay_block(block: &Value) -> Option<Value> {
+    match block.get("type")?.as_str()? {
+        "text" => {
+            let text = block.get("text")?.as_str()?;
+            (!text.trim().is_empty()).then(|| json!({"type": "text", "text": text}))
+        }
+        "thinking" => {
+            let mut out = json!({
+                "type": "thinking",
+                "thinking": block.get("thinking").cloned().unwrap_or_else(|| json!("")),
+            });
+            if let Some(signature) = block.get("signature").filter(|s| truthy(s)) {
+                out["signature"] = signature.clone();
+            }
+            Some(out)
+        }
+        "redacted_thinking" => block
+            .get("data")
+            .filter(|data| truthy(data))
+            .map(|data| json!({"type": "redacted_thinking", "data": data})),
+        "tool_use" => Some(json!({
+            "type": "tool_use",
+            "id": block.get("id").cloned().unwrap_or_else(|| json!("")),
+            "name": block.get("name").cloned().unwrap_or_else(|| json!("")),
+            "input": block.get("input").cloned().unwrap_or_else(|| json!({})),
+        })),
+        _ => None,
+    }
+}
+
+/// The `reasoning` items of a completed live turn (`AnthropicTransport.normalize_response`):
+/// one carrier with the joined thinking text and the sanitised thinking blocks as
+/// `reasoning_details`, plus the ordered block list when signed thinking interleaves with
+/// `tool_use`. Empty when the turn has no thinking.
+pub(super) fn live_reasoning(ordered: &[Value]) -> Vec<Value> {
+    let details: Vec<&Value> = ordered.iter().filter(|b| is_thinking(b)).collect();
+    if details.is_empty() {
+        return Vec::new();
+    }
+    let text: Vec<&str> = details
+        .iter()
+        .filter(|b| b["type"] == "thinking")
+        .filter_map(|b| b["thinking"].as_str())
+        .collect();
+    let mut carrier = json!({"type": IMPORTED_REASONING_TYPE, "reasoning_details": details});
+    if !text.is_empty() {
+        carrier["reasoning"] = json!(text.join("\n\n"));
+    }
+    let signed = details
+        .iter()
+        .any(|b| b.get("signature").is_some_and(truthy) || b.get("data").is_some_and(truthy));
+    if signed && ordered.iter().any(|b| b["type"] == "tool_use") {
+        carrier[ORDERED_KEY] = json!(ordered);
+    }
+    vec![carrier]
 }
 
 fn truthy(value: &Value) -> bool {
