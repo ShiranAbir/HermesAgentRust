@@ -273,6 +273,10 @@ struct Repl {
     restore: Option<Restore>,
     /// `_pending_model_switch_note`, prepended to the next user message.
     pending_note: Option<String>,
+    /// The post-turn background review; its main route follows `/model`.
+    reviewer: Option<crate::background_review::Reviewer>,
+    /// `/model --once`: the reviewer's main route to put back with `restore`.
+    review_restore: Option<crate::background_review::MainRoute>,
 }
 
 enum Restore {
@@ -1418,6 +1422,7 @@ impl Repl {
                 .or(configured_provider);
             if target == old_name && provider_name == self.provider {
                 self.restore = None;
+                self.review_restore = None;
                 say(
                     self.json,
                     &format!("  Already on the configured default: {target}"),
@@ -1457,6 +1462,7 @@ impl Repl {
         let rebuild = reset || request.provider.is_some();
         let mut base_url: Option<String> = None;
         let mut api_mode: Option<&'static str> = None;
+        let mut new_main: Option<crate::background_review::MainRoute> = None;
         let displaced = if rebuild {
             let base = custom
                 .as_ref()
@@ -1491,6 +1497,15 @@ impl Repl {
                 &config.compression,
                 &config.custom_providers,
             );
+            new_main = Some(crate::background_review::MainRoute {
+                base_url: base.clone(),
+                model: target.clone(),
+                mode,
+                cache_ttl: config.cache_ttl,
+                route_ttl_ceilings: config.route_ttl_ceilings.clone(),
+                reasoning: config.reasoning_for_model(&target),
+                custom: custom.map(std::sync::Arc::new),
+            });
             base_url = Some(base);
             api_mode = Some(mode.wire_name());
             Some(std::mem::replace(&mut self.model, built))
@@ -1500,6 +1515,17 @@ impl Repl {
             }
             None
         };
+        // The reviewer's main route moves with the switch (upstream resolves it from the live
+        // agent); a `--once` override puts the previous one back with the model.
+        if let Some(reviewer) = &self.reviewer {
+            if request.once && self.restore.is_none() {
+                self.review_restore = Some(reviewer.main());
+            }
+            match new_main {
+                Some(main) => reviewer.set_main(main),
+                None => reviewer.set_main_model(&target, config.reasoning_for_model(&target)),
+            }
+        }
         if request.once {
             // A second `--once` before the turn restores to the route before the first.
             if self.restore.is_none() {
@@ -1510,6 +1536,7 @@ impl Repl {
             }
         } else {
             self.restore = None;
+            self.review_restore = None;
         }
         self.provider = provider_name.clone();
 
@@ -1601,6 +1628,9 @@ impl Repl {
 
     /// After a turn, put back the route a `/model --once` displaced.
     fn restore_once(&mut self) {
+        if let (Some(reviewer), Some(main)) = (&self.reviewer, self.review_restore.take()) {
+            reviewer.set_main(main);
+        }
         match self.restore.take() {
             None => {}
             Some(Restore::Model(old, provider)) => {
@@ -1878,7 +1908,6 @@ pub async fn run(setup: Setup) -> Result<()> {
         stream,
         reviewer,
     } = setup;
-    let mut reviewer = reviewer;
     let timeout = crate::write_file::prompt_timeout(root.clone()).await;
     let grants = Arc::new(
         SqliteApprovalGrants::open(root.clone())
@@ -1921,6 +1950,8 @@ pub async fn run(setup: Setup) -> Result<()> {
         stream,
         restore: None,
         pending_note: None,
+        reviewer,
+        review_restore: None,
     };
     let tty = io::stdin().is_terminal();
     let mut delete = false;
@@ -1987,10 +2018,14 @@ pub async fn run(setup: Setup) -> Result<()> {
         .await;
         if let Err(error) = result {
             eprintln!("Error: {error:#}");
-        } else if let Some(reviewer) = reviewer.as_mut()
+        } else if let Some(reviewer) = repl.reviewer.as_mut()
             && let Ok(messages) = repl.session.load().await
         {
-            reviewer.after_turn(&messages, repl.model.system_prompt().map(str::to_owned));
+            reviewer.after_turn(
+                &messages,
+                repl.model.system_prompt().map(str::to_owned),
+                repl.session.id(),
+            );
         }
         repl.model.set_api_note(None);
         repl.restore_once();
@@ -2017,7 +2052,7 @@ pub async fn run(setup: Setup) -> Result<()> {
             }
         }
     }
-    if let Some(reviewer) = reviewer.as_mut() {
+    if let Some(reviewer) = repl.reviewer.as_mut() {
         reviewer.finish().await;
     }
     if delete {

@@ -2502,24 +2502,36 @@ Compared with Python Hermes at `403e21026342e4fb5856fee10926213e10b9e678`.
 Source: `agent/background_review.py`, `agent/review_signals.py`, `agent/agent_init.py`, `agent/turn_context.py`
 (`_tick_memory_nudge`), `tools/memory_tool.py` (`_background_delete_gate`), `tools/skill_manager_guards.py`,
 `tools/skill_manager_scan.py`, `approval/write_approval.py`. Tests: `tests/background_review.rs`
-(loopback), `hermes_config::review` and `background_review` unit tests.
+(loopback) and `tests/background_review_followups.rs` (gateway, queue, `/model`, usage, file tools),
+`hermes_config::review` and `background_review` unit tests.
 
 - Cadence: user turns since the last memory review (`memory.nudge_interval`) and tool-calling iterations
   since the last skill review (`skills.creation_nudge_interval`), default 10, `0` off; a `memory` or
   `skill_manage` call in the turn resets its counter; a resumed session starts at prior user turns
   modulo the interval. The review is on unless `auxiliary.background_review.enabled` is false
-  (upstream default on), and runs only after an interactive chat turn, detached; the session waits up to
-  60 s for one in flight when it closes. A due review while one runs is dropped (upstream queues it).
+  (upstream default on), and runs detached after an interactive chat turn and after a gateway turn (chat
+  completions buffered and streamed, `/v1/runs`; one reviewer per session, kept in memory, at most 256
+  sessions). One-shot runs and cron never review (upstream `skip_background_review`). The session waits up to
+  60 s for one in flight when it closes. Upstream drops a review that comes due while one runs, except the
+  managed-local idle queue (one slot per session, newest snapshot wins) and a bounded requeue of preempted
+  reviews; this port always keeps one pending slot, newest snapshot, with both triggers merged, and runs it
+  when the current one ends. The summary goes to stderr only; no outbound delivery.
 - Model: the main route (non-streaming, own tool set), or `auxiliary.background_review` when it names a
   provider and a model, through `auxiliary::resolve` (then the 24 most recent messages replay behind a
-  digest of older turns); an unresolvable route warns and falls back to the main model.
+  digest of older turns); an unresolvable route warns and falls back to the main model. The main route is read
+  when a review starts: `/model` (including `--once` and its restore) and each gateway turn move it; a running
+  review keeps its own.
+- Usage: every model call of the fork is recorded on the parent session as a `session_model_usage` row under
+  task `background_review` (never its counters or transcript), also when the review fails part-way.
 - Prompts: upstream's memory, skill and combined prompts verbatim (memory-only trigger, skill-only, both).
-- Tool surface: `memory` (only on a memory-triggered review), `skill_manage`, `skills_list`, `skill_view`;
-  anything else is blocked with upstream's denial wording. 16 model calls, 300 s.
+- Tool surface: `memory` (only on a memory-triggered review), `skill_manage`, `skills_list`, `skill_view`,
+  plus `read_file` / `search_files` when the parent session has them (a workspace of the fork's own, so its
+  reads leave the parent's repeat-read state alone; the workspace cannot reach profile skills, so these reads
+  do not satisfy the skill read-before-write guard); anything else is blocked with upstream's denial wording. 16 model calls, 300 s.
 - Writes: staged with origin `background_review` under `memory.write_approval` / `skills.write_approval`;
   memory `patch`/`remove`/`replace` is staged even with the gate off (the proposal message is printed);
   `skill_manage delete` is refused (no agent-ownership ledger to verify), and `edit`/`patch`/`write_file` over
   an existing file/`remove_file` need a `skill_view` of that file in the same review. Skill writes are always
   scanned (only introduced findings block) and the scan runs again when the staged record is approved.
-- Gaps: see the TODO item (gateway/cron, `max_input_tokens`, `extra_tools`, reasoning effort, usage
-  attribution, curator pin/lock/ownership guards, `/refine`, notification modes).
+- Gaps: see the TODO item (`max_input_tokens`, `extra_tools`, reasoning effort, idle deferral and preempt
+  requeue, curator pin/lock/ownership guards, `/refine`, notification modes).

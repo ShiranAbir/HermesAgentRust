@@ -1707,6 +1707,38 @@ pub struct SessionRoute {
     pub api_mode: Option<String>,
 }
 
+/// `record_auxiliary_usage` for a session this process does not hold open (a background review
+/// fork records on its parent while the parent's handle owns the session lock): one
+/// `session_model_usage` delta under `task`, the session's own counters and route untouched.
+pub async fn record_auxiliary_usage(
+    root: PathBuf,
+    id: SessionId,
+    task: String,
+    record: UsageRecord,
+) -> Result<(), AdapterError> {
+    if task.is_empty() {
+        return Ok(());
+    }
+    tokio::task::spawn_blocking(move || {
+        let (root, _) = prepare_profile_layout(&root)?;
+        let mut record = record;
+        // Upstream's auxiliary recorder takes no billing mode.
+        record.billing_mode = None;
+        let mut connection = connect(&root.join("sessions.sqlite3"))?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        initialize_session_schema(&transaction)?;
+        transaction.execute(
+            "INSERT INTO session_metadata(session_id) VALUES (?1) \
+             ON CONFLICT(session_id) DO NOTHING",
+            [id.as_str()],
+        )?;
+        record_model_usage(&transaction, id.as_str(), &task, &record, 1)?;
+        transaction.commit()?;
+        Ok(())
+    })
+    .await?
+}
+
 /// `_persist_model_switch_to_session`: write the session row's `model` column and the route
 /// in both `model_config` shapes (nested `gateway_runtime` and top-level). Absent values delete
 /// stale keys. Credentials are never stored.
