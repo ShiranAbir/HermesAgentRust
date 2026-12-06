@@ -122,6 +122,20 @@ pub fn set_approval_mode(root: &Path, mode: &str) -> Result<()> {
 pub fn set_config_value(root: &Path, section: &str, key: &str, mode: &str) -> Result<()> {
     let text = read_config(root)?;
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    // A document that is just an empty flow mapping (`{}`) is an empty config; block
+    // sections appended after it would leave a mapping root followed by stray keys.
+    let meaningful = |line: &String| !line.trim().is_empty() && !line.trim_start().starts_with('#');
+    if lines.iter().filter(|line| meaningful(line)).count() == 1
+        && let Some(at) = lines.iter().position(meaningful)
+        && lines[at].trim() == "{}"
+    {
+        lines.remove(at);
+    }
+    ensure!(
+        !lines.iter().any(|line| line.trim_start().starts_with('{')
+            && line.len() == line.trim_start().len()),
+        "config.yaml has a flow-style root mapping that cannot be edited safely"
+    );
     let header = lines.iter().position(|line| {
         line.strip_prefix(&format!("{section}:")[..])
             .is_some_and(|rest| rest.trim().is_empty() || rest.trim_start().starts_with('#'))
@@ -156,7 +170,30 @@ pub fn set_config_value(root: &Path, section: &str, key: &str, mode: &str) -> Re
     } else {
         edit_block(&mut lines, header, (section, key, mode))?;
     }
+    verify(&lines.join("\n"), section, key, mode)?;
     write_config(root, &lines)
+}
+
+/// Re-read the edited text with the real parser; a differing effective value is an error
+/// and nothing is written.
+fn verify(text: &str, section: &str, key: &str, value: &str) -> Result<()> {
+    let effective = match (section, key) {
+        ("memory", "write_approval") => hermes_config::memory::MemoryConfig::parse(text)
+            .ok()
+            .map(|config| config.write_approval.to_string()),
+        ("approvals", "mode") => hermes_config::approval::ApprovalPolicy::parse(text)
+            .ok()
+            .map(|policy| format!("{:?}", policy.mode).to_lowercase()),
+        _ => return Ok(()),
+    };
+    ensure!(
+        effective.as_deref() == Some(value),
+        format!(
+            "{section}.{key} would read back as {} after the edit; config.yaml left unchanged",
+            effective.as_deref().unwrap_or("unparseable")
+        )
+    );
+    Ok(())
 }
 
 fn edit_block(

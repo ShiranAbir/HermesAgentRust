@@ -278,3 +278,67 @@ fn approval_toggled_mid_session_stages_then_approve_applies() {
     );
     assert!(!record.exists());
 }
+
+#[test]
+fn approval_toggle_takes_effect_from_empty_flow_empty_and_missing_configs() {
+    for start in [Some("{}\n"), Some(""), None] {
+        let fixture = Fixture::new("");
+        let config = fixture.root().join("state/config.yaml");
+        match start {
+            Some(text) => std::fs::write(&config, text).unwrap(),
+            None => std::fs::remove_file(&config).unwrap(),
+        }
+        let replies = [
+            json!({"reply":{"type":"tool_calls","calls":[{"id":"m","name":"memory","arguments":
+                {"target":"memory","action":"add","content":"Likes tea"}}]}}),
+            text("ok"),
+        ];
+        let output = fixture.run_with(
+            "memory",
+            &[],
+            &replies,
+            "/memory approval on\n/approvals off\nremember tea\n/memory pending\n",
+        );
+        let shown = out(&output);
+        assert!(
+            shown.contains("write_approval set to 'on'"),
+            "{start:?} {shown}"
+        );
+        assert!(
+            shown.contains("Pending memory writes (1)"),
+            "{start:?} {shown}"
+        );
+        let memory = fixture.root().join("state/memories/MEMORY.md");
+        assert!(
+            std::fs::read_to_string(memory)
+                .unwrap_or_default()
+                .is_empty()
+        );
+        let source = std::fs::read_to_string(&config).unwrap();
+        assert!(
+            hermes_config::memory::MemoryConfig::parse(&source)
+                .unwrap()
+                .write_approval,
+            "{source}"
+        );
+        assert!(
+            hermes_config::approval::ApprovalPolicy::parse(&source)
+                .unwrap()
+                .mode
+                == hermes_config::approval::ApprovalMode::Off,
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn unsafe_flow_root_reports_an_error_instead_of_success() {
+    let fixture = Fixture::new("{memory: {write_approval: false}}\n");
+    let output = fixture.run(&[], &[], "/memory approval on\n");
+    let shown = out(&output);
+    assert!(
+        shown.contains("Failed to set memory.write_approval"),
+        "{shown}"
+    );
+    assert!(!shown.contains("set to 'on'"), "{shown}");
+}
