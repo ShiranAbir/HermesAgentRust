@@ -57,6 +57,8 @@ pub struct ModelConfig {
     pub api_mode: Option<String>,
     /// Profile wall-clock timezone used by cron schedules, when explicitly configured.
     pub timezone: Option<String>,
+    /// `cron.catch_up_missed`; `None` keeps upstream's default of `true`.
+    pub cron_catch_up_missed: Option<bool>,
     /// Selected-profile turn budget, where `usize::MAX` represents unlimited.
     pub max_turns: Option<usize>,
     /// `None` keeps the transport default (enabled, medium).
@@ -163,6 +165,13 @@ impl ModelConfig {
             base_url,
             api_mode: model_setting("api_mode"),
             timezone: field(&root, "timezone").and_then(text),
+            cron_catch_up_missed: field(&root, "cron")
+                .and_then(|section| field(section, "catch_up_missed"))
+                .and_then(scalar)
+                .and_then(|value| match value {
+                    Scalar::Boolean(value) => Some(value),
+                    _ => None,
+                }),
             max_turns,
             reasoning,
             compression: parse_compression(&root),
