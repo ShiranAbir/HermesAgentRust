@@ -2,7 +2,9 @@
 
 Track the port against Nous Research Hermes Agent at
 `403e21026342e4fb5856fee10926213e10b9e678`. Keep the
-[parity ledger](parity.md) as the record of behavioral evidence.
+[parity ledger](parity.md) as the record of behavioral evidence. The
+[upstream inventory](inventory.md) (data in `inventory/*.tsv`) lists every
+upstream tool, command, route and key with its port status.
 
 ## Workflow
 

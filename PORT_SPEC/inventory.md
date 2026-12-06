@@ -145,11 +145,61 @@ Install/update/repair/uninstall, bootstrap, launchers, startup watchdog,
 logging (`hermes_logging`), backups, docker/nix packaging, evals, batch runner,
 trajectory compressor: **none**.
 
+## Machine-checked inventory
+
+The inventory is data in [`inventory/*.tsv`](inventory/), generated from the
+pinned upstream by `scripts/inventory/generate.py` (Python 3 stdlib only; it
+parses with `ast`/text and never executes upstream code). Columns:
+`id`, `kind`, `upstream_source`, `status`, `port_ref`, `notes`. Status is one of
+`done`, `partial`, `gap`, `none`, `out_of_scope`; `port_ref` is a Rust path or
+TODO item and must be set for `done`. Initial statuses come from inspecting
+`crates/`: `done` only with tested Rust behavior (none yet), `partial` where
+code exists, `none` otherwise. Rows marked `partial` by name matching (env vars,
+config keys) say so in `notes` and need verification. Nothing is `out_of_scope`;
+scope decisions belong to humans.
+
+```sh
+# regenerate (preserves hand-edited status/port_ref/notes, merged by id)
+python3 -I scripts/inventory/generate.py /path/to/hermes-agent-upstream
+# fail when the pinned upstream has ids missing from the TSVs (needs the checkout)
+python3 -I scripts/inventory/generate.py /path/to/hermes-agent-upstream --check
+```
+
+`cargo test -p hermes-contracts --test inventory` validates every TSV (valid
+status, unique ids, `done` rows have a `port_ref`) without the upstream
+checkout. Counts at generation:
+
+| File | Rows | done | partial | gap | none | out_of_scope |
+| --- | --- | --- | --- | --- | --- | --- |
+| `cli_subcommands.tsv` | 322 | 0 | 20 | 0 | 302 | 0 |
+| `config_keys.tsv` | 227 | 0 | 36 | 0 | 191 | 0 |
+| `env_vars.tsv` | 618 | 0 | 22 | 0 | 596 | 0 |
+| `gateway_routes.tsv` | 386 | 0 | 12 | 0 | 374 | 0 |
+| `platforms.tsv` | 24 | 0 | 1 | 0 | 23 | 0 |
+| `plugins.tsv` | 102 | 0 | 0 | 0 | 102 | 0 |
+| `providers.tsv` | 103 | 0 | 4 | 0 | 99 | 0 |
+| `rpc_methods.tsv` | 148 | 0 | 0 | 0 | 148 | 0 |
+| `slash_commands.tsv` | 106 | 0 | 21 | 0 | 85 | 0 |
+| `tools.tsv` | 63 | 0 | 13 | 0 | 50 | 0 |
+| `toolsets.tsv` | 674 | 0 | 19 | 0 | 655 | 0 |
+
+Row kinds: `tools.tsv` registry registrations, schema dicts and tools named by
+toolsets (kanban and `message_agent` register dynamically); `toolsets.tsv`
+toolsets, `toolset-tool:`/`toolset-include:` membership and batch
+distributions; `cli_subcommands.tsv` nested parsers and aliases;
+`slash_commands.tsv` `CommandDef` entries and aliases; `config_keys.tsv`
+uncommented and commented-example keys of `cli-config.yaml.example`;
+`env_vars.tsv` names read via `os.environ`/`getenv`/`get_env_value` plus
+`.env.example`; `providers.tsv` provider plugins, profiles and `hermes_cli/auth*`
+flows; `platforms.tsv` platform plugins and gateway adapters;
+`gateway_routes.tsv` aiohttp/FastAPI routes; `rpc_methods.tsv` `@method(...)`
+in `tui_gateway`; `plugins.tsv` every bundled `plugin.yaml`.
+
 ## Structural problems found
 
 1. **No inventory-driven spec.** Items were added as the turn loop grew, so
-   absent subsystems never surfaced. Fix: this file plus a generated
-   inventory (below) that CI keeps in sync with the pinned tree.
+   absent subsystems never surfaced. Fix: this file plus the generated
+   inventory (above); `--check` keeps it in sync with the pinned tree.
 2. **Everything lives in the `cli` binary crate** (44k of 57k lines): provider
    adapters, tools, gateway, cron, review. Gateway, TUI gateway, ACP, desktop
    and platforms cannot reuse them, contrary to `architecture.md`.
