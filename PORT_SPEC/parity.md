@@ -1630,6 +1630,21 @@ and regular-file presence for `.env` and `SOUL.md`. It does not open those
 two files. The pinned comparison checks the shared output fields. Provider
 labels, service status, skills, aliases, and distributions remain open.
 
+## Profile credentials and environment
+
+The selected profile's `.env` is read (regular, non-link file up to 1 MiB; BOM and latin-1
+fallback) with python-dotenv syntax: `export`, comments, quoted multi-line values, bare keys
+ignored, malformed lines skipped. As upstream `load_hermes_dotenv`, a non-blank `.env` value
+beats the process environment; a blank or absent one falls through. `HERMES_HOME`,
+`HERMES_MANAGED_DIR`, `GATEWAY_STATUS_REPORT_URL` and `HERMES_INSTALL_STATE_DIR` are launch-only
+and never read from `.env`. Non-ASCII is stripped from `*_API_KEY`/`_TOKEN`/`_SECRET`/`_KEY`
+values. The process environment is never mutated; no other profile's file is opened. All three
+provider adapters, the Firecrawl settings, the gateway `API_SERVER_*` settings and
+`HERMES_YOLO_MODE` resolve through this one resolver; the ambient Anthropic and OpenAI key host
+scoping is unchanged. `profile show` still never opens `.env`. Open gaps: `${VAR}` interpolation,
+project-directory `.env`, `.op.env`, external secret sources, managed `.env`, and credentials
+stored in `config.yaml`.
+
 ## Profile persona prompt
 
 Buffered and streamed Chat Completions CLI turns load a bounded UTF-8
@@ -2185,7 +2200,7 @@ masking, invalid items, the five-URL cap, toolset wiring, and SSRF unit cases.
 Open gaps: other backends (Tavily, Exa, Parallel, Perplexity, Keenable,
 SearXNG, Brave free, DDGS, xAI, the Nous Tool Gateway) and `web.backend`,
 `web.search_backend`, `web.extract_backend` selection and autodetect; config
-and `.env` credential lookup (only process environment is read); the
+values for credentials (the selected profile `.env` and process environment are read); the
 `security.website_blocklist` policy and `security.allow_private_urls` /
 `fake_ip_ranges` config; the keyless rescue ring and keyless Firecrawl cloud;
 search memo, bucketed limits, and the extract disk cache; storing the full text

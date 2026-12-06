@@ -92,12 +92,7 @@ pub struct Settings {
 
 impl Settings {
     pub fn from_env() -> Self {
-        let read = |name: &str| {
-            std::env::var(name)
-                .ok()
-                .map(|value| value.trim().to_owned())
-                .filter(|value| !value.is_empty())
-        };
+        let read = |name: &str| crate::credentials::secret(name);
         Self {
             api_key: read("FIRECRAWL_API_KEY"),
             api_url: read("FIRECRAWL_API_URL"),

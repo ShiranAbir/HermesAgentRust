@@ -129,14 +129,14 @@ struct GatewayState {
 
 impl GatewayState {
     fn from_environment(profile_name: Option<&str>, profile_root: PathBuf) -> Result<Self> {
-        let api_key = env::var("API_SERVER_KEY").unwrap_or_default();
+        let api_key = crate::credentials::get("API_SERVER_KEY").unwrap_or_default();
         ensure!(
             has_usable_api_key(&api_key),
             "API_SERVER_KEY is required and must be a non-placeholder secret of at least 16 characters"
         );
         let model_name = resolve_model_name(
             profile_name,
-            env::var("API_SERVER_MODEL_NAME").ok().as_deref(),
+            crate::credentials::get("API_SERVER_MODEL_NAME").as_deref(),
         );
         let idempotency_scope = idempotency::scope(profile_name, api_key.trim());
         // Unreadable config keeps upstream's default cap, as `_resolve_api_server_int` does.
@@ -180,12 +180,10 @@ pub async fn run(profile_name: Option<&str>, profile_root: PathBuf) -> Result<()
         GatewayState::from_environment(profile.as_deref(), profile_root)
     })
     .await??;
-    let host = env::var("API_SERVER_HOST")
-        .ok()
+    let host = crate::credentials::get("API_SERVER_HOST")
         .filter(|host| !host.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_HOST.to_owned());
-    let port = env::var("API_SERVER_PORT")
-        .ok()
+    let port = crate::credentials::get("API_SERVER_PORT")
         .and_then(|port| port.parse::<u16>().ok())
         .unwrap_or(DEFAULT_PORT);
     let listener = TcpListener::bind((host.as_str(), port))

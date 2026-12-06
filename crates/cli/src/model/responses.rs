@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, HashSet},
-    env, io,
+    io,
 };
 
 use anyhow::{Result, ensure};
@@ -59,14 +59,11 @@ impl Responses {
             .map_err(|()| anyhow::anyhow!("invalid model base path"))?
             .pop_if_empty()
             .push("responses");
-        let key = env::var("HERMES_RESPONSES_API_KEY")
-            .ok()
+        let key = crate::credentials::get("HERMES_RESPONSES_API_KEY")
             .filter(|key| !key.is_empty())
             .or_else(|| {
                 if official_openai_api_host(base_url) {
-                    env::var("OPENAI_API_KEY")
-                        .ok()
-                        .filter(|key| !key.is_empty())
+                    crate::credentials::get("OPENAI_API_KEY").filter(|key| !key.is_empty())
                 } else {
                     None
                 }

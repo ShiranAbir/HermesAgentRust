@@ -157,10 +157,13 @@ impl Profiles {
     }
 
     pub fn select(&self, explicit: Option<&str>) -> Result<PathBuf> {
-        if let Some(name) = explicit.or(self.pinned.as_deref()) {
-            return self.resolve(&normalize(name)?);
-        }
-        self.resolve(&self.active()?)
+        let root = if let Some(name) = explicit.or(self.pinned.as_deref()) {
+            self.resolve(&normalize(name)?)?
+        } else {
+            self.resolve(&self.active()?)?
+        };
+        crate::credentials::activate(&root);
+        Ok(root)
     }
 
     pub fn show_details(&self, name: &str) -> Result<ProfileShowDetails> {

@@ -182,6 +182,8 @@ Track the port against Nous Research Hermes Agent at
   - [x] Require a standalone snapshot, read it through an immutable SQLite URI, and verify source directory entries and bytes stay unchanged.
   - [x] Import multiple selected Python sessions in one destination transaction.
   - [x] Show profile path, configured model, and file presence without exposing credentials.
+  - [x] Resolve credentials and env through the selected profile `.env` (python-dotenv syntax, `.env` beats process env, launch-only keys, profile isolation, no process-env mutation) for all three provider adapters, Firecrawl, the gateway API settings and yolo mode.
+  - [ ] Credential gaps: `${VAR}` interpolation, project `.env`, `.op.env`/external secret sources, managed `.env`, credentials in `config.yaml`, remaining raw env reads (terminal timeout, proxies, skills platform).
   - [x] Preserve session parent IDs and timestamps in atomic imports.
   - [x] Preserve Python session source labels during atomic imports.
   - [x] Preserve Python session title, model, end reason, and token counters during atomic imports.

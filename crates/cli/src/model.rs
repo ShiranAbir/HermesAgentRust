@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::env;
 use std::io;
 use std::net::IpAddr;
 
@@ -85,8 +84,7 @@ impl Completions {
             .pop_if_empty()
             .push("chat")
             .push("completions");
-        let key = env::var("HERMES_CHAT_COMPLETIONS_API_KEY")
-            .ok()
+        let key = crate::credentials::get("HERMES_CHAT_COMPLETIONS_API_KEY")
             .filter(|key| !key.is_empty());
         let reasoning_route = reasoning_replay::ChatRoute::resolve(&endpoint, &model);
         Ok(Self {
