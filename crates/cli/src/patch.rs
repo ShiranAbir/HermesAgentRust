@@ -108,16 +108,27 @@ pub async fn invoke(workspace: Arc<Workspace>, arguments: &Value) -> Result<Stri
     let cancel = CancellationToken::new();
     let _cancel_on_drop = cancel.clone().drop_guard();
     let outcome = tokio::task::spawn_blocking(move || {
+        let warning = match shape(&arguments) {
+            Some(Shape::Replace) => Replacement::from_arguments(&arguments)
+                .ok()
+                .and_then(|replacement| workspace.stale_warning(&replacement.path)),
+            Some(Shape::V4a) => v4a::stale_warning(&workspace, &arguments),
+            None => None,
+        };
         let result = match shape(&arguments) {
             None => Err(io::Error::other(SHAPE_ERROR)),
             Some(Shape::V4a) => v4a::apply(&workspace, &arguments, &cancel),
             Some(Shape::Replace) => Replacement::from_arguments(&arguments)
                 .and_then(|replacement| apply(&workspace, replacement, &cancel)),
         };
-        match result {
+        let mut result = match result {
             Ok(result) => result,
             Err(error) => json!({"success": false, "error": error.to_string()}),
+        };
+        if let Some(warning) = warning {
+            result["_warning"] = json!(warning);
         }
+        result
     })
     .await?;
     Ok(outcome.to_string())
@@ -2314,5 +2325,88 @@ mod tests {
         );
         let result = run_patch("one\ntwo\n", "two", "2", false).unwrap();
         assert!(result.get("note").is_none());
+    }
+
+    #[tokio::test]
+    async fn patches_carry_the_stale_edit_warning() {
+        use super::{Arc, MAX_FILE_BYTES, Value, Workspace, WorkspaceRead, invoke, json};
+        use std::path::Path;
+        let temporary = tempfile::tempdir().unwrap();
+        let project = temporary.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let file = project.join("a.txt");
+        std::fs::write(&file, "alpha\nbeta\n").unwrap();
+        let workspace =
+            Arc::new(Workspace::open(&project, &temporary.path().join("state")).unwrap());
+        let edit =
+            |old: &str, new: &str| json!({"path": "a.txt", "old_string": old, "new_string": new});
+        // Never read: no warning.
+        let out: Value = serde_json::from_str(
+            &invoke(workspace.clone(), &edit("alpha", "gamma"))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(out["success"], true);
+        assert!(out.get("_warning").is_none());
+        // Fresh read, then an external edit: warning, on a targeted patch.
+        let WorkspaceRead::File(snapshot) =
+            workspace.read(Path::new("a.txt"), MAX_FILE_BYTES).unwrap()
+        else {
+            panic!("file");
+        };
+        workspace.record_read(Path::new("a.txt"), snapshot.version().unwrap(), 0..2, 2);
+        let out: Value = serde_json::from_str(
+            &invoke(workspace.clone(), &edit("gamma", "delta"))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(out.get("_warning").is_none());
+        std::fs::write(&file, "delta\nbeta\n").unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        let out: Value = serde_json::from_str(
+            &invoke(workspace.clone(), &edit("beta", "eps"))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            out["_warning"]
+                .as_str()
+                .unwrap()
+                .contains("was modified since you last read it")
+        );
+        // The successful patch refreshed the stamp.
+        let out: Value = serde_json::from_str(
+            &invoke(workspace.clone(), &edit("eps", "zeta"))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(out.get("_warning").is_none());
+        // V4A: external edit again, warning on the header path.
+        std::fs::write(&file, "delta\nzeta\n").unwrap();
+        let later = later + std::time::Duration::from_secs(5);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        let v4a = json!({"patch": "*** Begin Patch\n*** Update File: a.txt\n@@\n-zeta\n+eta\n*** End Patch"});
+        let out: Value = serde_json::from_str(&invoke(workspace, &v4a).await.unwrap()).unwrap();
+        assert!(
+            out["_warning"]
+                .as_str()
+                .unwrap()
+                .contains("was modified since you last read it")
+        );
     }
 }

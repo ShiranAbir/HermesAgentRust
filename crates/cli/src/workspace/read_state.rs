@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use super::FileVersion;
 
@@ -11,6 +12,10 @@ const MAX_RANGES: usize = 128;
 pub(super) struct ReadState {
     coverage: VecDeque<(PathBuf, Coverage)>,
     pages: VecDeque<SeenPage>,
+    /// Upstream `file_state` read stamps: the mtime this task last saw for a
+    /// path and whether that view was partial. Refreshed by reads and by
+    /// successful writes (a write is an implicit full read).
+    seen: VecDeque<(PathBuf, SystemTime, bool)>,
 }
 
 struct SeenPage {
@@ -72,10 +77,28 @@ impl ReadState {
                 coverage.ranges = merged;
             }
         }
+        let partial = !coverage.complete;
+        let modified = coverage.version.stamp.modified.into_std();
         if self.coverage.len() == MAX_PATHS {
             self.coverage.pop_front();
         }
+        self.note_seen(&path, modified, partial);
         self.coverage.push_back((path, coverage));
+    }
+
+    pub(super) fn note_seen(&mut self, path: &Path, modified: SystemTime, partial: bool) {
+        if let Some(index) = self.seen.iter().position(|(seen, ..)| seen == path) {
+            self.seen.remove(index);
+        } else if self.seen.len() == MAX_PATHS {
+            self.seen.pop_front();
+        }
+        self.seen.push_back((path.to_owned(), modified, partial));
+    }
+
+    pub(super) fn seen(&self, path: &Path) -> Option<(SystemTime, bool)> {
+        self.seen
+            .iter()
+            .find_map(|(seen, modified, partial)| (seen == path).then_some((*modified, *partial)))
     }
 
     pub(super) fn baseline(&self, path: &Path) -> Option<&FileVersion> {

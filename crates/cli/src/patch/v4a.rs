@@ -807,6 +807,17 @@ fn apply_op(
     }
 }
 
+/// Upstream `_edit_warnings` for a V4A patch: one stale warning per header
+/// path, joined with ` | `.
+pub(super) fn stale_warning(workspace: &Workspace, arguments: &Value) -> Option<String> {
+    let headers = header_paths(body(arguments).ok()?).ok()?;
+    let warnings: Vec<String> = headers
+        .iter()
+        .filter_map(|(rel, _)| workspace.stale_warning(rel))
+        .collect();
+    (!warnings.is_empty()).then(|| warnings.join(" | "))
+}
+
 pub(super) fn apply(
     workspace: &Workspace,
     arguments: &Value,
