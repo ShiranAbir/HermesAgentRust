@@ -90,6 +90,8 @@ pub struct ModelConfig {
     pub max_tokens: Option<u64>,
     /// `model.provider`, trimmed; `None` when unset.
     pub provider: Option<String>,
+    /// `model.persist_switch_by_default`: a `/model` switch persists without `--global`.
+    pub persist_switch_by_default: bool,
     /// `providers:` / `custom_providers:` entries a provider name may select.
     pub custom_providers: crate::providers::CustomProviders,
 }
@@ -250,6 +252,10 @@ impl ModelConfig {
                 .and_then(|model| field(model, "max_tokens"))
                 .and_then(positive),
             provider: model_setting("provider"),
+            persist_switch_by_default: model
+                .and_then(|model| field(model, "persist_switch_by_default"))
+                .and_then(scalar)
+                .is_some_and(|value| matches!(value, Scalar::Boolean(true))),
             custom_providers: crate::providers::parse(&root),
         })
     }

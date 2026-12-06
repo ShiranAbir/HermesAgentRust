@@ -14,7 +14,7 @@ use crate::credentials;
 use crate::model::{ChatModel, Completions, Messages, Responses};
 
 /// Direct-API providers with a known endpoint: (name, base URL, key variable).
-const NAMED_PROVIDERS: [(&str, &str, &str); 3] = [
+pub(crate) const NAMED_PROVIDERS: [(&str, &str, &str); 3] = [
     ("openai", "https://api.openai.com/v1", "OPENAI_API_KEY"),
     (
         "anthropic",

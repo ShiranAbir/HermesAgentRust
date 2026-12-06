@@ -59,7 +59,7 @@ Track the port against Nous Research Hermes Agent at
         prompt, timeout, and persisted `always` grants.
       - [x] Port the classic-CLI slash commands the Rust port can back: `/help`,
         `/new` (`/reset`), `/clear`, `/history`, `/usage`, `/compress`
-        (`/compact`), `/model` (show, `<name>`, `--provider` custom entries, `--global`, `--session`, `--once`, `reset`), `/approvals [mode]`
+        (`/compact`), `/model` (show, `<name>`, `--provider` custom entries and the openrouter/anthropic built-ins with aliases, `--global` (rewrites stale base_url/api_mode), `model.persist_switch_by_default`, API-local switch note,, `--session`, `--once`, `reset`), `/approvals [mode]`
         (show and persist), `/status`, `/resume <exact-id>`, `/quit --delete`,
         plus the registry, prefix expansion and unknown-command hints.
       - [x] Port `/retry` and `/undo [N]` over a durable soft-delete session rewind

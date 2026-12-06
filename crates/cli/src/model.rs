@@ -106,6 +106,7 @@ pub struct Completions {
     reasoning_route: reasoning_replay::ChatRoute,
     summary_model: Option<String>,
     pub(super) auxiliary: Option<Box<Auxiliary>>,
+    pub(super) api_note: Option<String>,
 }
 
 impl Completions {
@@ -145,6 +146,7 @@ impl Completions {
             system_prompt,
             reasoning_route,
             summary_model: None,
+            api_note: None,
             auxiliary: None,
         })
     }
@@ -725,6 +727,26 @@ impl ChatModel {
         *slot = prompt;
     }
 
+    /// Set (or clear) the note prefixed to the newest user message in each request. It is
+    /// API-local: the stored transcript never carries it.
+    pub fn set_api_note(&mut self, note: Option<String>) {
+        match self {
+            Self::Fixture(_) => {}
+            Self::Completions(model) => model.api_note = note,
+            Self::Messages(model) => model.api_note = note,
+            Self::Responses(model) => model.api_note = note,
+        }
+    }
+
+    fn api_note(&self) -> Option<&str> {
+        match self {
+            Self::Fixture(_) => None,
+            Self::Completions(model) => model.api_note.as_deref(),
+            Self::Messages(model) => model.api_note.as_deref(),
+            Self::Responses(model) => model.api_note.as_deref(),
+        }
+    }
+
     /// The configured model name; a scripted fixture has none.
     pub fn name(&self) -> Option<&str> {
         match self {
@@ -753,6 +775,22 @@ impl Model for ChatModel {
         messages: &[Message],
         output: &mut TextOutput<'_>,
     ) -> Result<ModelReply, AdapterError> {
+        let noted;
+        let messages = match self.api_note() {
+            Some(note) => {
+                let mut copy = messages.to_vec();
+                if let Some(Message::User { content }) = copy
+                    .iter_mut()
+                    .rev()
+                    .find(|message| matches!(message, Message::User { .. }))
+                {
+                    *content = format!("{note}\n\n{content}");
+                }
+                noted = copy;
+                &noted[..]
+            }
+            None => messages,
+        };
         match self {
             Self::Fixture(model) => model.reply(messages, output).await,
             Self::Completions(model) => model.complete(messages, output).await,
