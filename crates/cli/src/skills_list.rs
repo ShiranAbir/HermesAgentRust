@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::io;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Component, Path};
 
 use anyhow::{Context, Result, ensure};
 #[cfg(unix)]
@@ -20,6 +20,8 @@ const MAX_SKILL_BYTES: u64 = 256 * 1024;
 const MAX_SKILL_PARSE_CHARS: usize = 4000;
 const MAX_NAME_CHARS: usize = 64;
 const MAX_DESCRIPTION_CHARS: usize = 1024;
+const MAX_PREVIEW_CHARS: usize = 16 * 1024;
+const MAX_PREVIEW_LINES: usize = 50;
 const SKILL_FILE: &str = "SKILL.md";
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -29,6 +31,13 @@ struct SkillMetadata {
     category: Option<String>,
     path: String,
     enabled: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct SkillDetails {
+    #[serde(flatten)]
+    metadata: SkillMetadata,
+    skill_md_preview: String,
 }
 
 /// List profile-local skills without invoking, installing, or modifying skill files.
@@ -72,6 +81,112 @@ pub fn list(profile_root: &Path, source: &str, enabled_only: bool, json: bool) -
         );
     }
     Ok(())
+}
+
+/// Inspect one installed profile-local skill and show at most the first 50 lines / 16K chars.
+/// This never resolves registry identifiers, runs skill code, or modifies the profile.
+pub fn inspect(profile_root: &Path, identifier: &str, json: bool) -> Result<()> {
+    let config = crate::profiles::read_config(profile_root)?;
+    let disabled = disabled_skill_names(&config, selected_platform().as_deref());
+    let skills = read_profile_skills(profile_root, "all", false, &disabled)?;
+    let matching = skills
+        .iter()
+        .filter(|skill| {
+            skill.name.eq_ignore_ascii_case(identifier)
+                || skill.path.eq_ignore_ascii_case(identifier)
+        })
+        .collect::<Vec<_>>();
+    ensure!(
+        !matching.is_empty(),
+        "no profile-local skill named or located at '{identifier}'"
+    );
+    ensure!(
+        matching.len() == 1,
+        "skill identifier '{identifier}' is ambiguous; use one of: {}",
+        matching
+            .iter()
+            .map(|skill| skill.path.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let metadata = matching[0];
+    let preview = read_skill_preview(profile_root, &metadata.path)?;
+    let details = SkillDetails {
+        metadata: SkillMetadata {
+            name: metadata.name.clone(),
+            description: metadata.description.clone(),
+            category: metadata.category.clone(),
+            path: metadata.path.clone(),
+            enabled: metadata.enabled,
+        },
+        skill_md_preview: preview,
+    };
+    if json {
+        println!("{}", serde_json::to_string(&details)?);
+    } else {
+        println!(
+            "Skill: {}{}\nPath: {}\nStatus: {}\nDescription: {}\n\nSKILL.md preview:\n{}",
+            details.metadata.name.escape_debug(),
+            details
+                .metadata
+                .category
+                .as_ref()
+                .map(|category| format!(" [{}]", category.escape_debug()))
+                .unwrap_or_default(),
+            details.metadata.path.escape_debug(),
+            if details.metadata.enabled {
+                "enabled"
+            } else {
+                "disabled"
+            },
+            details.metadata.description.escape_debug(),
+            details.skill_md_preview.escape_debug(),
+        );
+    }
+    Ok(())
+}
+
+fn read_skill_preview(profile_root: &Path, relative: &str) -> Result<String> {
+    let profile = Dir::open_ambient_dir(profile_root, ambient_authority())
+        .context("open selected profile directory")?;
+    let mut directory = profile
+        .open_dir_nofollow(OsStr::new("skills"))
+        .context("open profile skills directory without following links")?;
+    for component in Path::new(relative).components() {
+        let Component::Normal(name) = component else {
+            anyhow::bail!("invalid profile skill path");
+        };
+        directory = directory
+            .open_dir_nofollow(name)
+            .context("open profile skill directory without following links")?;
+    }
+    let bytes = read_skill_bytes(&directory)?;
+    let content = String::from_utf8_lossy(&bytes);
+    let content = content.trim_start_matches('\u{feff}');
+    let mut preview = String::new();
+    let mut preview_chars = 0;
+    let mut lines = 0;
+    for line in content.lines().take(MAX_PREVIEW_LINES) {
+        if preview_chars >= MAX_PREVIEW_CHARS {
+            break;
+        }
+        if lines > 0 {
+            preview.push('\n');
+            preview_chars += 1;
+            if preview_chars >= MAX_PREVIEW_CHARS {
+                break;
+            }
+        }
+        let remaining = MAX_PREVIEW_CHARS.saturating_sub(preview_chars);
+        let piece = line.chars().take(remaining).collect::<String>();
+        preview_chars += piece.chars().count();
+        preview.push_str(&piece);
+        lines += 1;
+    }
+    if content.lines().count() > MAX_PREVIEW_LINES || content.chars().count() > MAX_PREVIEW_CHARS {
+        preview.push_str("\n... (preview truncated)");
+    }
+    Ok(preview)
 }
 
 fn profile_name(profile_root: &Path) -> &str {

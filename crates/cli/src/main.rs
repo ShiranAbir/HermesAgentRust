@@ -281,6 +281,15 @@ enum SkillsAction {
         #[arg(long)]
         json: bool,
     },
+    /// Show a bounded preview of an installed profile-local skill without loading it.
+    #[command(alias = "show", alias = "info")]
+    Inspect {
+        /// Installed skill name or profile-relative path.
+        identifier: String,
+        /// Print stable JSON metadata and the bounded SKILL.md preview.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -803,6 +812,10 @@ async fn main() -> Result<()> {
             } => {
                 let root = profiles.select(cli.profile.as_deref())?;
                 skills_list::list(&root, &source, enabled_only, json)?;
+            }
+            SkillsAction::Inspect { identifier, json } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                skills_list::inspect(&root, &identifier, json)?;
             }
         },
     }
