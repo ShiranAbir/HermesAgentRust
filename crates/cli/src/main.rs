@@ -625,8 +625,8 @@ async fn main() -> Result<()> {
                 println!("No sessions found.");
             } else {
                 println!(
-                    "{:<34} {:>7}  {:<12} {:<13} {}",
-                    "ID", "Messages", "Source", "Last Active", "Title"
+                    "{:<34} {:>7}  {:<12} {:<13} Title",
+                    "ID", "Messages", "Source", "Last Active"
                 );
                 println!("{}", "─".repeat(110));
                 for entry in entries {
