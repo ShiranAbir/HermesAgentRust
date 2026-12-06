@@ -1839,10 +1839,12 @@ on-disk file for edit, patch and write_file (a patch is folded through the same 
 runs, else `(patch would fail: ...)`), and per-op sections for a staged batch that diff against
 earlier ops. Approval replays the payload through `skill_manage` itself with only the staging gate
 bypassed, so validation, size limits and no-follow handling apply; a failed replay keeps its
-record. Record ids must be plain file names. Deviations: `approval on|off` only prints the
-`hermes config set skills.write_approval` command (upstream's no-setter fallback); other `/skills`
-subcommands answer `not supported by this port yet`; the gateway `/skills` review answers a buffered (non-stream) chat message starting `/skills` before any model turn (gate-off notice unless writes are staged, unknown-subcommand reply, `diff` cut at 3000 chars with the pending-file pointer; the API key is the only identity so upstream's per-sender slash gate, off without `allow_admin_from`, does not apply; streaming and messaging platforms are not ported); `/memory`
-review and the `[auto]` background-review origin are not ported; upstream has no `hermes skills`
+record. Record ids must be plain file names. `approval on|off` persists `skills.write_approval` via
+`set_config_value`, re-reads it to verify, and replies `skills.write_approval set to 'on'.` /
+`Failed to set skills.write_approval: ...`; the `skill_manage` gate reads the config per call, so it
+takes effect in the running session (CLI and gateway share the handler). Deviations: other `/skills`
+subcommands answer `not supported by this port yet`; the gateway `/skills` review answers a buffered (non-stream) chat message starting `/skills` before any model turn (gate-off notice unless writes are staged, unknown-subcommand reply, `diff` cut at 3000 chars with the pending-file pointer; the API key is the only identity so upstream's per-sender slash gate, off without `allow_admin_from`, does not apply; streaming and messaging platforms are not ported); the `[auto]` tag renders for
+`background_review` records but the port has no background reviewer that writes them; upstream has no `hermes skills`
 pending subcommands, so none were added.
 
 Interactive `chat` without `--toolset` offers the toolsets named by the profile's

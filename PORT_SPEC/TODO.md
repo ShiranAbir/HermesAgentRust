@@ -334,8 +334,10 @@ Track the port against Nous Research Hermes Agent at
   - [x] Review staged skill writes in the interactive CLI: `/skills pending|approve|reject|diff|approval`
     (aliases apply, deny, drop, mode; `all` targets). Approval replays through the validated,
     symlink-safe `skill_manage` path. The gateway answers the same review for a buffered chat message
-    `/skills ...` (gate-off notice, unknown-subcommand reply, 3000-char diff truncation). Open: `/memory` review, persisting `approval on|off` in-session, `[auto]` background
-    origin, `hermes skills` hub subcommands (upstream has no pending CLI subcommands).
+    `/skills ...` (gate-off notice, unknown-subcommand reply, 3000-char diff truncation).
+    `/skills approval on|off` (CLI and gateway) persists `skills.write_approval` (verified after
+    write) and gates the running session live. Open: `/memory` gateway review, `[auto]` background
+    origin (tag renders; no background reviewer yet), `hermes skills` hub subcommands (upstream has no pending CLI subcommands).
   - [x] Offer the profile's `platform_toolsets.cli` (default todo, memory, skills) in interactive `chat`
     when no `--toolset` flag is given. Open: file, terminal and web stay behind explicit flags.
   - [x] Filter the local catalog by source and profile skill enablement.
