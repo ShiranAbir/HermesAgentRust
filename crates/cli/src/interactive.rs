@@ -169,6 +169,10 @@ impl ToolDispatcher for InteractiveTools {
         decision
     }
 
+    fn rebuild_system_prompt(&self) -> Option<String> {
+        self.inner.rebuild_system_prompt()
+    }
+
     async fn invoke(&self, call: &ToolCall, history: &[Message]) -> Result<String, AdapterError> {
         self.inner.invoke(call, history).await
     }
