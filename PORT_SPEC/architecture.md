@@ -34,10 +34,20 @@ commands over the appropriate transport.
   implements `Platform` yet. It also temporarily hosts agent-side helpers shared with
   the CLI (`background_review`, `session_prompt`, `compaction::policy`) that await an
   agent crate. `cli` only wires `hermes gateway` to `api_server::run`.
+- `hermes-exec` (`crates/exec`) owns command execution, modelled on upstream
+  `terminal_backends/`: the `ExecBackend` trait (run with timeout, background
+  spawn, signal, stdin, cwd mapping, cleanup; env passthrough via
+  `CommandSpec`), a `BackendRegistry`/`resolve` keyed by `terminal.backend`
+  (default `local`; upstream-known but unported names fail with an explicit
+  error, unknown names with upstream's `Unknown environment type`), the
+  `LocalBackend` (process groups, cfg-gated for Windows), bounded output
+  capture, and the background process registry behind `process_manage`. It has
+  no policy: the tools crate supplies credential redaction and approvals.
+  `hermes-tools` calls it; remote backends are added as new `ExecBackend`s.
 - `hermes-tools` (`crates/tools`) owns the model-facing tools and no CLI
   rendering, argument parsing or gateway HTTP: `read_file`, `write_file`,
-  `patch` (+V4A), `search_files`, `terminal`/`process` (local execution stays
-  here until a later exec-crate split), `todo`, `memory_tool` and the memory
+  `patch` (+V4A), `search_files`, `terminal`/`process` (policy, guard and result
+  envelopes; execution lives in `hermes-exec`), `todo`, `memory_tool` and the memory
   review core, the skills tools and skill review core, `web` (backends, policy,
   cache, safety), plus `lint`, `threat_scan`, `redact`, `workspace`,
   `directory`, the profile config/SOUL file helpers (`profile_config`) and the
