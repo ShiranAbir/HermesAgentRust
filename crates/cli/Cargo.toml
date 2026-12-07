@@ -12,39 +12,27 @@ workspace = true
 anyhow.workspace = true
 axum = "0.8"
 async-trait.workspace = true
-cap-fs-ext = "4.0.3"
-cap-std = "4.0.3"
-cap-tempfile = "4.0.3"
 chrono.workspace = true
 chrono-tz.workspace = true
 clap.workspace = true
-eventsource-stream = "0.2"
 futures-util = "0.3"
-globset = "0.4"
-regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 hermes-contracts.workspace = true
 hermes-config.workspace = true
 hermes-providers.workspace = true
 hermes-runtime.workspace = true
 hermes-sqlite.workspace = true
+hermes-tools.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 saphyr = { version = "0.4.1", default-features = false }
 saphyr-parser = "0.4.1"
 sha2.workspace = true
 subtle = "2.6"
-similar = "2.7"
-toml = { version = "0.8.23", default-features = false, features = ["parse"] }
 tempfile.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
-unicode-normalization = "0.1"
 uuid.workspace = true
-
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
-rustix = { version = "1", default-features = false, features = ["process", "std"] }
 
 [dev-dependencies]
 rusqlite.workspace = true

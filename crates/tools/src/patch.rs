@@ -1909,6 +1909,24 @@ fn redact(text: &str) -> String {
     output
 }
 
+/// The tool's model-facing schema.
+pub fn definition() -> serde_json::Value {
+    serde_json::json!({
+        "name": "patch",
+        "description": "Replace text in an existing UTF-8 workspace file, matching exact text first, then line-trimmed, collapsed spaces/tabs, escaped control sequences, or hard-wrapped ASCII whitespace. Returns a unified diff. Use replace_all to edit every matching location. For multi-file or bulk edits, send only `patch` instead: a V4A patch that can update, add, delete and move files, validated in full before any file changes. Requires approval.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "File path relative to the workspace"},
+                "old_string": {"type": "string", "description": "Exact existing text to replace"},
+                "new_string": {"type": "string", "description": "Replacement text. An empty string deletes the match."},
+                "replace_all": {"type": "boolean", "default": false},
+                "patch": {"type": "string", "description": "V4A patch, sent instead of path, old_string and new_string. Format:\n*** Begin Patch\n*** Update File: path/to/file\n@@ context hint @@\n context line\n-removed line\n+added line\n*** End Patch"}
+            }
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::io;

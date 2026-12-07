@@ -9,7 +9,7 @@ use serde::de::IgnoredAny;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use crate::profiles;
+use crate::profile_config;
 use crate::read_file::{MAX_FILE_BYTES, UNCHANGED_MESSAGE};
 use crate::workspace::{Workspace, WorkspaceRead, WorkspaceWrite};
 
@@ -214,7 +214,7 @@ pub async fn bypasses_prompt(profile: PathBuf) -> bool {
 
 async fn policy(profile: PathBuf) -> Option<ApprovalPolicy> {
     tokio::task::spawn_blocking(move || {
-        profiles::read_config(&profile)
+        profile_config::read_config(&profile)
             .ok()
             .and_then(|source| ApprovalPolicy::parse(&source).ok())
     })
@@ -311,6 +311,22 @@ fn stale_refusal(raw: &str, resolved: &Path, reason: &str) -> Value {
         "stale_write_blocked": true,
         "path": raw,
         "resolved_path": resolved,
+    })
+}
+
+/// The tool's model-facing schema.
+pub fn definition() -> serde_json::Value {
+    serde_json::json!({
+        "name": "write_file",
+        "description": "Create or replace a UTF-8 text file inside the workspace, including missing parent directories. Replacing an existing file requires a current, complete read or prior write in this task. Workspace writes require approval.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "File path relative to the workspace"},
+                "content": {"type": "string", "description": "Complete text to write"}
+            },
+            "required": ["path", "content"]
+        }
     })
 }
 

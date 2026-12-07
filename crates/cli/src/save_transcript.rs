@@ -141,7 +141,7 @@ fn redact_value(value: &mut Value) {
         Value::String(text) => {
             *text = text
                 .lines()
-                .map(|line| crate::redact::file_line(line).into_owned())
+                .map(|line| hermes_tools::redact::file_line(line).into_owned())
                 .collect::<Vec<_>>()
                 .join("\n");
         }

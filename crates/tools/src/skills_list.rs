@@ -42,7 +42,7 @@ struct SkillDetails {
 
 /// List profile-local skills without invoking, installing, or modifying skill files.
 pub fn list(profile_root: &Path, source: &str, enabled_only: bool, json: bool) -> Result<()> {
-    let config = crate::profiles::read_config(profile_root)?;
+    let config = crate::profile_config::read_config(profile_root)?;
     let disabled = disabled_skill_names(&config, selected_platform().as_deref());
     let skills = read_profile_skills(profile_root, source, enabled_only, &disabled)?;
     if json {
@@ -86,7 +86,7 @@ pub fn list(profile_root: &Path, source: &str, enabled_only: bool, json: bool) -
 /// Inspect one installed profile-local skill and show at most the first 50 lines / 16K chars.
 /// This never resolves registry identifiers, runs skill code, or modifies the profile.
 pub fn inspect(profile_root: &Path, identifier: &str, json: bool) -> Result<()> {
-    let config = crate::profiles::read_config(profile_root)?;
+    let config = crate::profile_config::read_config(profile_root)?;
     let disabled = disabled_skill_names(&config, selected_platform().as_deref());
     let skills = read_profile_skills(profile_root, "all", false, &disabled)?;
     let matching = skills

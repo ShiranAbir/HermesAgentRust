@@ -1028,7 +1028,7 @@ impl MemoryStore {
         let live = self
             .dir
             .parent()
-            .and_then(|profile| crate::profiles::read_config(profile).ok())
+            .and_then(|profile| crate::profile_config::read_config(profile).ok())
             .filter(|source| !source.trim().is_empty())
             .and_then(|source| MemoryConfig::parse(&source).ok())
             .map_or(self.config.write_approval, |config| config.write_approval);

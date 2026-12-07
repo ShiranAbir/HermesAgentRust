@@ -236,6 +236,28 @@ impl Directory {
     }
 }
 
+/// The tool's model-facing schema.
+pub fn definition() -> serde_json::Value {
+    serde_json::json!({
+        "name": "search_files",
+        "description": "Find workspace paths by filename glob or search file contents with a line regex.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "pattern": {"type": "string", "description": "Filename glob for files mode, or line regex for content mode"},
+                "target": {"type": "string", "enum": ["files", "content"]},
+                "path": {"type": "string", "description": "Workspace-relative search root", "default": "."},
+                "output_mode": {"type": "string", "enum": ["content", "files_only", "count"], "default": "content"},
+                "file_glob": {"type": "string", "description": "Restrict content search by filename glob"},
+                "context": {"type": "integer", "description": "Lines to show before and after each content match", "default": 0, "maximum": 1000},
+                "limit": {"type": "integer", "default": 50, "maximum": 1000},
+                "offset": {"type": "integer", "default": 0}
+            },
+            "required": ["pattern"]
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -3,30 +3,22 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use clap::ValueEnum;
 use hermes_contracts::{Message, SessionId, ToolCall};
 use hermes_runtime::{AdapterError, ApprovalDecision, ToolDispatcher, ToolEffect, ToolPreparation};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::memory_tool::{self, MemoryStore, Target};
+use crate::registry::{self, BuildEnv, Toolset};
 use crate::skill_manage::{self, SkillManage};
 use crate::skills_tool::{self, SkillsTool};
 use crate::terminal::{self, Terminal, background::Registry, process};
 use crate::web::{self, Web};
 use crate::write_file::ApprovalContext;
-use crate::{patch, profiles, read_file, search_files, todo, workspace::Workspace, write_file};
+use crate::{
+    patch, profile_config, read_file, search_files, todo, workspace::Workspace, write_file,
+};
 use hermes_config::memory::MemoryConfig;
-
-#[derive(Clone, Copy, PartialEq, ValueEnum)]
-pub enum Toolset {
-    Todo,
-    File,
-    Terminal,
-    Memory,
-    Web,
-    Skills,
-}
 
 /// Toolsets the interactive `chat` CLI offers when no `--toolset` flag is given. Upstream
 /// resolves `platform_toolsets.cli` and falls back to `hermes-cli`; the workspace-bound `file`
@@ -41,9 +33,9 @@ pub fn cli_default_toolsets(source: &str) -> io::Result<Vec<Toolset>> {
         })
     };
     Ok([
-        ("todo", Toolset::Todo),
-        ("memory", Toolset::Memory),
-        ("skills", Toolset::Skills),
+        ("todo", Toolset::TODO),
+        ("memory", Toolset::MEMORY),
+        ("skills", Toolset::SKILLS),
     ]
     .into_iter()
     .filter(|(name, _)| enabled(name))
@@ -51,7 +43,7 @@ pub fn cli_default_toolsets(source: &str) -> io::Result<Vec<Toolset>> {
     .collect())
 }
 
-enum Tool {
+pub enum Tool {
     FixtureEcho,
     TodoList,
     Memory(Arc<Mutex<MemoryStore>>),
@@ -75,7 +67,7 @@ enum Tool {
 }
 
 impl Tool {
-    fn name(&self) -> &'static str {
+    pub fn name(&self) -> &'static str {
         match self {
             Self::FixtureEcho => "fixture_echo",
             Self::TodoList => "todo_list",
@@ -115,63 +107,10 @@ impl Tool {
             }),
             Self::TodoList => serde_json::from_str(include_str!("todo_schema.json"))?,
             Self::Memory(store) => memory_tool::schema(&lock(store).config()),
-            Self::ReadFile(_) => json!({
-                "name": self.name(),
-                "description": "Read a UTF-8 text file inside the workspace with line numbers and pagination, or list a directory. File output format: 'LINE_NUM|CONTENT'.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "path": {"type": "string", "description": "File or directory path relative to the workspace"},
-                        "offset": {"type": "integer", "description": "Line to start at (1-indexed); negative reads from the last N lines", "default": 1},
-                        "limit": {"type": "integer", "description": "Maximum number of lines to read", "default": 2000, "maximum": 2000}
-                    },
-                    "required": ["path"]
-                }
-            }),
-            Self::SearchFiles(_) => json!({
-                "name": self.name(),
-                "description": "Find workspace paths by filename glob or search file contents with a line regex.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "pattern": {"type": "string", "description": "Filename glob for files mode, or line regex for content mode"},
-                        "target": {"type": "string", "enum": ["files", "content"]},
-                        "path": {"type": "string", "description": "Workspace-relative search root", "default": "."},
-                        "output_mode": {"type": "string", "enum": ["content", "files_only", "count"], "default": "content"},
-                        "file_glob": {"type": "string", "description": "Restrict content search by filename glob"},
-                        "context": {"type": "integer", "description": "Lines to show before and after each content match", "default": 0, "maximum": 1000},
-                        "limit": {"type": "integer", "default": 50, "maximum": 1000},
-                        "offset": {"type": "integer", "default": 0}
-                    },
-                    "required": ["pattern"]
-                }
-            }),
-            Self::WriteFile { .. } => json!({
-                "name": self.name(),
-                "description": "Create or replace a UTF-8 text file inside the workspace, including missing parent directories. Replacing an existing file requires a current, complete read or prior write in this task. Workspace writes require approval.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "path": {"type": "string", "description": "File path relative to the workspace"},
-                        "content": {"type": "string", "description": "Complete text to write"}
-                    },
-                    "required": ["path", "content"]
-                }
-            }),
-            Self::Patch { .. } => json!({
-                "name": self.name(),
-                "description": "Replace text in an existing UTF-8 workspace file, matching exact text first, then line-trimmed, collapsed spaces/tabs, escaped control sequences, or hard-wrapped ASCII whitespace. Returns a unified diff. Use replace_all to edit every matching location. For multi-file or bulk edits, send only `patch` instead: a V4A patch that can update, add, delete and move files, validated in full before any file changes. Requires approval.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "path": {"type": "string", "description": "File path relative to the workspace"},
-                        "old_string": {"type": "string", "description": "Exact existing text to replace"},
-                        "new_string": {"type": "string", "description": "Replacement text. An empty string deletes the match."},
-                        "replace_all": {"type": "boolean", "default": false},
-                        "patch": {"type": "string", "description": "V4A patch, sent instead of path, old_string and new_string. Format:\n*** Begin Patch\n*** Update File: path/to/file\n@@ context hint @@\n context line\n-removed line\n+added line\n*** End Patch"}
-                    }
-                }
-            }),
+            Self::ReadFile(_) => read_file::definition(),
+            Self::SearchFiles(_) => search_files::definition(),
+            Self::WriteFile { .. } => write_file::definition(),
+            Self::Patch { .. } => patch::definition(),
         };
         Ok(json!({"type": "function", "function": function}))
     }
@@ -207,53 +146,10 @@ impl Tools {
         workspace: Option<Workspace>,
         profile: &Path,
     ) -> Self {
-        let mut tools = Vec::new();
-        let mut process_registry_root = None;
         let memory = load_memory(profile);
-        if fixture_echo {
-            tools.push(Tool::FixtureEcho);
-        }
-        if toolsets.contains(&Toolset::Todo) {
-            tools.push(Tool::TodoList);
-        }
-        if toolsets.contains(&Toolset::Memory)
-            && let Some(store) = &memory
-        {
-            tools.push(Tool::Memory(Arc::clone(store)));
-        }
-        if toolsets.contains(&Toolset::Skills) {
-            let skills = Arc::new(SkillsTool::new(profile));
-            tools.push(Tool::SkillsList(Arc::clone(&skills)));
-            tools.push(Tool::SkillView(skills));
-            tools.push(Tool::SkillManage(Arc::new(SkillManage::new(profile))));
-        }
-        if toolsets.contains(&Toolset::Web) {
-            let web = Arc::new(Web::new(profile));
-            tools.push(Tool::WebSearch(Arc::clone(&web)));
-            tools.push(Tool::WebExtract(web));
-        }
-        if let Some(workspace) = workspace {
-            let workspace = Arc::new(workspace);
-            if toolsets.contains(&Toolset::File) {
-                tools.push(Tool::ReadFile(Arc::clone(&workspace)));
-                tools.push(Tool::SearchFiles(Arc::clone(&workspace)));
-                tools.push(Tool::WriteFile {
-                    workspace: Arc::clone(&workspace),
-                    profile: profile.to_owned(),
-                });
-                tools.push(Tool::Patch {
-                    workspace: Arc::clone(&workspace),
-                    profile: profile.to_owned(),
-                });
-            }
-            if toolsets.contains(&Toolset::Terminal) {
-                let terminal = Terminal::new(workspace.root_path().to_owned(), profile.to_owned());
-                let registry = terminal.registry();
-                process_registry_root = Some(Arc::clone(&registry));
-                tools.push(Tool::Terminal(terminal));
-                tools.push(Tool::Process(registry));
-            }
-        }
+        let mut env = BuildEnv::new(profile, workspace.map(Arc::new), memory.clone());
+        let tools = registry::resolve(fixture_echo, toolsets, &mut env);
+        let process_registry_root = env.process_registry.take();
         Self {
             tools,
             process_registry_root,
@@ -304,10 +200,8 @@ impl Tools {
 
     /// Tools that enforce their own write policy, including staging for review.
     pub fn uses_native_write_policy(&self, call: &ToolCall) -> bool {
-        matches!(
-            self.selected(&call.name),
-            Some(Tool::Memory(_) | Tool::SkillManage(_))
-        )
+        self.selected(&call.name).is_some()
+            && registry::lookup(&call.name).is_some_and(|entry| entry.native_write_policy)
     }
 
     /// The profile whose approval settings govern a workspace write.
@@ -494,7 +388,7 @@ impl Tools {
                 .collect();
             (!blocks.is_empty()).then(|| blocks.join("\n\n"))
         });
-        let soul = profiles::read_soul(&self.profile).ok().flatten();
+        let soul = profile_config::read_soul(&self.profile).ok().flatten();
         join_prompt(
             join_prompt(
                 join_prompt(soul, self.memory_guidance()),
@@ -669,7 +563,7 @@ fn lock(store: &Mutex<MemoryStore>) -> std::sync::MutexGuard<'_, MemoryStore> {
 /// Load the profile's built-in memory when its config enables either store. An unreadable
 /// or malformed config falls back to the defaults, as upstream does.
 fn load_memory(profile: &Path) -> Option<Arc<Mutex<MemoryStore>>> {
-    let config = profiles::read_config(profile)
+    let config = profile_config::read_config(profile)
         .ok()
         .and_then(|source| MemoryConfig::parse(&source).ok())
         .unwrap_or_default();

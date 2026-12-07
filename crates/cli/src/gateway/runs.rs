@@ -42,7 +42,7 @@ use super::{
     echo_session_key, merge_usage, prepare_gateway_turn, session_key_header, tool_progress,
     validate_session_id,
 };
-use crate::redact::{KeyLine, PRIVATE_KEY_MARKER, PrivateKeyBlocks};
+use hermes_tools::redact::{KeyLine, PRIVATE_KEY_MARKER, PrivateKeyBlocks};
 
 /// Upstream `_RunStream.BACKLOG_LIMIT`.
 const BACKLOG_LIMIT: usize = 1000;
@@ -1511,7 +1511,7 @@ fn redact_text(text: &str) -> String {
     let mut lines = Vec::new();
     for line in text.split('\n') {
         match blocks.observe(line) {
-            KeyLine::Ordinary => lines.push(crate::redact::file_line(line).into_owned()),
+            KeyLine::Ordinary => lines.push(hermes_tools::redact::file_line(line).into_owned()),
             KeyLine::Beginning => lines.push(PRIVATE_KEY_MARKER.to_owned()),
             KeyLine::Covered => {}
         }

@@ -128,7 +128,7 @@ impl Policy {
 
     /// Load the profile's policy; any config error fails open.
     pub fn load(profile: &Path) -> Option<Self> {
-        let source = crate::profiles::read_config(profile).ok()?;
+        let source = crate::profile_config::read_config(profile).ok()?;
         let list = WebsiteBlocklist::parse(&source).ok()?;
         Self::from_blocklist(&list, profile)
     }

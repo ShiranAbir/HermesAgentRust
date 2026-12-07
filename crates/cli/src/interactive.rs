@@ -27,8 +27,8 @@ use hermes_sqlite::{
 };
 use tokio::sync::{Mutex, mpsc};
 
-use crate::tools::Tools;
 use hermes_providers::ChatModel;
+use hermes_tools::Tools;
 
 /// Human waits do not count against the turn deadline upstream; this port has no
 /// pause for them, so an interactive turn gets a deadline no approval can reach.
@@ -200,7 +200,7 @@ impl InteractiveTools {
         };
         // Upstream checks yolo and `approvals.mode: off` before it prompts anyone.
         if self.session_yolo.load(Ordering::Relaxed)
-            || crate::write_file::bypasses_prompt(profile).await
+            || hermes_tools::write_file::bypasses_prompt(profile).await
         {
             return ApprovalDecision::Approved;
         }
@@ -539,10 +539,10 @@ impl Repl {
             "skills" => {
                 let words: Vec<&str> = args.split_whitespace().collect();
                 let review = words.first().is_some_and(|word| {
-                    crate::skill_review::REVIEW_WORDS.contains(&word.to_lowercase().as_str())
+                    hermes_tools::skill_review::REVIEW_WORDS.contains(&word.to_lowercase().as_str())
                 });
                 match review
-                    .then(|| crate::skill_review::handle(&self.root, &words))
+                    .then(|| hermes_tools::skill_review::handle(&self.root, &words))
                     .flatten()
                 {
                     Some(out) => say(self.json, &out),
@@ -1746,7 +1746,7 @@ impl Repl {
     /// `_toggle_yolo`: flip the live session bypass. A process-level `HERMES_YOLO_MODE`
     /// (resolved through the profile `.env`, never written back) is locked on.
     fn yolo(&self) {
-        if crate::write_file::process_yolo() {
+        if hermes_tools::write_file::process_yolo() {
             say(
                 self.json,
                 "  \u{26a1} YOLO is locked ON for this process (started with --yolo / HERMES_YOLO_MODE). /yolo cannot disable it \u{2014} restart without the flag to re-enable approvals.",
@@ -1785,7 +1785,7 @@ impl Repl {
         };
         say(
             self.json,
-            &crate::memory_review::handle(&self.root, enabled, &words, &save),
+            &hermes_tools::memory_review::handle(&self.root, enabled, &words, &save),
         );
     }
 
@@ -1908,7 +1908,7 @@ pub async fn run(setup: Setup) -> Result<()> {
         stream,
         reviewer,
     } = setup;
-    let timeout = crate::write_file::prompt_timeout(root.clone()).await;
+    let timeout = hermes_tools::write_file::prompt_timeout(root.clone()).await;
     let grants = Arc::new(
         SqliteApprovalGrants::open(root.clone())
             .await

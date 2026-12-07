@@ -172,14 +172,14 @@ impl SkillsTool {
     }
 
     pub(crate) fn config(&self) -> Value {
-        crate::profiles::read_config(&self.profile)
+        crate::profile_config::read_config(&self.profile)
             .ok()
             .and_then(|source| yaml_to_json(&source))
             .unwrap_or(Value::Null)
     }
 
     fn disabled(&self) -> std::collections::HashSet<String> {
-        let source = crate::profiles::read_config(&self.profile).unwrap_or_default();
+        let source = crate::profile_config::read_config(&self.profile).unwrap_or_default();
         disabled_skill_names(&source, selected_platform().as_deref())
     }
 
@@ -954,15 +954,7 @@ fn platform_ok(frontmatter: &Map<String, Value>) -> bool {
 
 /// Toolset a native tool belongs to, for `fallback_for_toolsets` / `requires_toolsets`.
 fn toolset_of(tool: &str) -> Option<&'static str> {
-    Some(match tool {
-        "web_search" | "web_extract" => "web",
-        "terminal" | "process" | "process_manage" => "terminal",
-        "read_file" | "write_file" | "patch" | "search_files" => "file",
-        "todo_list" => "todo",
-        "memory" => "memory",
-        LIST_TOOL | VIEW_TOOL => "skills",
-        _ => return None,
-    })
+    crate::registry::toolset_of(tool)
 }
 
 /// `metadata.hermes` conditional activation (`_skill_should_show`).
