@@ -1,2 +1,6 @@
 /target/
 __pycache__/
+
+# Local agent/chat state — never push
+.opencode/
+.orca/
