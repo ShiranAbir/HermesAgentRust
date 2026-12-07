@@ -172,15 +172,15 @@ route:GET /api/webhooks	http_route	hermes_cli/web_routers/ops.py	none
 route:GET /assets/{filename}.css	http_route	hermes_cli/web_server_dashboard.py	none		
 route:GET /dashboard-plugins/@{profile}/{plugin_name}/{file_path:path}	http_route	hermes_cli/web_routers/dashboard_ui.py	none		
 route:GET /dashboard-plugins/{plugin_name}/{file_path:path}	http_route	hermes_cli/web_routers/dashboard_ui.py	none		
-route:GET /health	http_route	gateway/platforms/api_server.py	partial	crates/cli/src/gateway.rs	
+route:GET /health	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/mod.rs	
 route:GET /health/detailed	http_route	gateway/platforms/api_server.py	none		
 route:GET /v1/capabilities	http_route	gateway/platforms/api_server.py	none		
-route:GET /v1/health	http_route	gateway/platforms/api_server.py	partial	crates/cli/src/gateway.rs	
-route:GET /v1/models	http_route	gateway/platforms/api_server.py	partial	crates/cli/src/gateway.rs	
+route:GET /v1/health	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/mod.rs	
+route:GET /v1/models	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/mod.rs	
 route:GET /v1/responses/{response_id}	http_route	gateway/platforms/api_server.py	none		
 route:GET /v1/room-members/capabilities	http_route	gateway/platforms/api_server_room_grants.py	none		
-route:GET /v1/runs/{run_id}	http_route	gateway/platforms/api_server.py	partial	crates/cli/src/gateway.rs	
-route:GET /v1/runs/{run_id}/events	http_route	gateway/platforms/api_server.py	partial	crates/cli/src/gateway.rs	
+route:GET /v1/runs/{run_id}	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/mod.rs	
+route:GET /v1/runs/{run_id}/events	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/mod.rs	
 route:GET /v1/skills	http_route	gateway/platforms/api_server.py	none		
 route:GET /v1/toolsets	http_route	gateway/platforms/api_server.py	none		
 route:GET /webapp/launch	http_route	hermes_cli/web_routers/webapp.py	none		
@@ -330,18 +330,18 @@ route:POST /api/webapp/window-ticket	http_route	hermes_cli/web_routers/webapp.py
 route:POST /api/webhooks	http_route	hermes_cli/web_routers/ops.py	none		
 route:POST /api/webhooks/enable	http_route	hermes_cli/web_routers/ops.py	none		
 route:POST /p/{profile}/webhooks/{route_name}	http_route	gateway/platforms/webhook.py	none		
-route:POST /v1/chat/completions	http_route	gateway/platforms/api_server.py	partial	crates/cli/src/gateway.rs	
+route:POST /v1/chat/completions	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/mod.rs	
 route:POST /v1/responses	http_route	gateway/platforms/api_server.py	none		
 route:POST /v1/room-members/grants/refresh	http_route	gateway/platforms/api_server_room_grants.py	none		
 route:POST /v1/room-members/grants/revoke	http_route	gateway/platforms/api_server_room_grants.py	none		
 route:POST /v1/room-members/invitations	http_route	gateway/platforms/api_server_room_grants.py	none		
 route:POST /v1/room-members/runs/close	http_route	gateway/platforms/api_server_room_grants.py	none		
-route:POST /v1/runs	http_route	gateway/platforms/api_server.py	partial	crates/cli/src/gateway.rs	
-route:POST /v1/runs/{run_id}/approval	http_route	gateway/platforms/api_server.py	partial	crates/cli/src/gateway.rs	
-route:POST /v1/runs/{run_id}/clarify	http_route	gateway/platforms/api_server_runs.py	partial	crates/cli/src/gateway.rs	
-route:POST /v1/runs/{run_id}/resolve-unknown	http_route	gateway/platforms/api_server.py	partial	crates/cli/src/gateway.rs	
-route:POST /v1/runs/{run_id}/steer	http_route	gateway/platforms/api_server.py	partial	crates/cli/src/gateway.rs	
-route:POST /v1/runs/{run_id}/stop	http_route	gateway/platforms/api_server.py	partial	crates/cli/src/gateway.rs	
+route:POST /v1/runs	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/mod.rs	
+route:POST /v1/runs/{run_id}/approval	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/mod.rs	
+route:POST /v1/runs/{run_id}/clarify	http_route	gateway/platforms/api_server_runs.py	partial	crates/gateway/src/api_server/mod.rs	
+route:POST /v1/runs/{run_id}/resolve-unknown	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/mod.rs	
+route:POST /v1/runs/{run_id}/steer	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/mod.rs	
+route:POST /v1/runs/{run_id}/stop	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/mod.rs	
 route:POST /webapp/window-session	http_route	hermes_cli/web_routers/webapp.py	none		
 route:POST /webhooks/{route_name}	http_route	gateway/platforms/webhook.py	none		
 route:PUT /api/config	http_route	hermes_cli/web_routers/config_env.py	none		

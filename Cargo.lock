@@ -655,6 +655,7 @@ dependencies = [
  "futures-util",
  "hermes-config",
  "hermes-contracts",
+ "hermes-gateway",
  "hermes-providers",
  "hermes-runtime",
  "hermes-sqlite",
@@ -692,6 +693,36 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "uuid",
+]
+
+[[package]]
+name = "hermes-gateway"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "chrono",
+ "chrono-tz",
+ "futures-util",
+ "hermes-config",
+ "hermes-contracts",
+ "hermes-providers",
+ "hermes-runtime",
+ "hermes-sqlite",
+ "hermes-tools",
+ "reqwest",
+ "rusqlite",
+ "saphyr",
+ "saphyr-parser",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "tokio-util",
  "uuid",
 ]
 

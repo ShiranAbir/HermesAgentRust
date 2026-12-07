@@ -1,0 +1,341 @@
+//! Platform abstraction modelled on upstream `gateway/platforms/base.py`
+//! (`BasePlatformAdapter`, `MessageEvent`, `SessionSource`, `SendResult`).
+//!
+//! This is a contract only: no network transport implements it yet, and outbound delivery
+//! stays disabled. Upstream's media caching, proxy handling, retry loops and streaming
+//! consumers are not ported here.
+
+use std::collections::BTreeMap;
+
+use async_trait::async_trait;
+use serde_json::Value;
+
+/// Lower-case platform name (`"telegram"`, `"api_server"`, `"local"`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PlatformId(String);
+
+impl PlatformId {
+    pub fn new(name: &str) -> Self {
+        Self(name.trim().to_ascii_lowercase())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn api_server() -> Self {
+        Self::new("api_server")
+    }
+
+    pub fn local() -> Self {
+        Self::new("local")
+    }
+}
+
+impl std::fmt::Display for PlatformId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChatType {
+    #[default]
+    Dm,
+    Group,
+    Channel,
+    Thread,
+}
+
+/// Where a message came from: routes the reply and namespaces the session
+/// (upstream `SessionSource`, common subset).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSource {
+    pub platform: PlatformId,
+    pub chat_id: String,
+    pub chat_name: Option<String>,
+    pub chat_type: ChatType,
+    pub user_id: Option<String>,
+    pub user_name: Option<String>,
+    pub thread_id: Option<String>,
+    pub parent_chat_id: Option<String>,
+    pub scope_id: Option<String>,
+    pub message_id: Option<String>,
+    pub is_bot: bool,
+    pub profile: Option<String>,
+}
+
+impl SessionSource {
+    pub fn new(platform: PlatformId, chat_id: impl Into<String>) -> Self {
+        Self {
+            platform,
+            chat_id: chat_id.into(),
+            chat_name: None,
+            chat_type: ChatType::Dm,
+            user_id: None,
+            user_name: None,
+            thread_id: None,
+            parent_chat_id: None,
+            scope_id: None,
+            message_id: None,
+            is_bot: false,
+            profile: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MessageType {
+    #[default]
+    Text,
+    Command,
+    Photo,
+    Video,
+    Audio,
+    Voice,
+    Document,
+    Sticker,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaAttachment {
+    pub kind: MessageType,
+    /// Local path or URL, whichever the platform supplied.
+    pub location: String,
+    pub mime_type: Option<String>,
+    pub file_name: Option<String>,
+}
+
+/// Normalized inbound message (upstream `MessageEvent`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MessageEvent {
+    pub text: String,
+    pub message_type: MessageType,
+    pub source: SessionSource,
+    pub message_id: Option<String>,
+    pub media: Vec<MediaAttachment>,
+    pub reply_to_message_id: Option<String>,
+    pub reply_to_text: Option<String>,
+    /// Seconds since the Unix epoch, when the platform reports one.
+    pub timestamp: Option<f64>,
+}
+
+impl MessageEvent {
+    pub fn text(source: SessionSource, text: impl Into<String>) -> Self {
+        let text = text.into();
+        let message_type = if text.starts_with('/') {
+            MessageType::Command
+        } else {
+            MessageType::Text
+        };
+        Self {
+            text,
+            message_type,
+            source,
+            message_id: None,
+            media: Vec::new(),
+            reply_to_message_id: None,
+            reply_to_text: None,
+            timestamp: None,
+        }
+    }
+}
+
+/// Platform-neutral send failure kinds (upstream `SEND_ERROR_KINDS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendErrorKind {
+    TooLong,
+    BadFormat,
+    Forbidden,
+    NotFound,
+    RateLimited,
+    Transient,
+    Unknown,
+}
+
+/// Result of an outbound call (upstream `SendResult`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SendResult {
+    pub success: bool,
+    pub message_id: Option<String>,
+    pub error: Option<String>,
+    pub error_kind: Option<SendErrorKind>,
+    pub retryable: bool,
+    pub retry_after_secs: Option<f64>,
+    /// Ids of the extra chunks of a split payload; `message_id` is then the last one.
+    pub continuation_message_ids: Vec<String>,
+}
+
+impl SendResult {
+    pub fn ok(message_id: Option<String>) -> Self {
+        Self {
+            success: true,
+            message_id,
+            ..Self::default()
+        }
+    }
+
+    pub fn failed(error: impl Into<String>, kind: SendErrorKind) -> Self {
+        Self {
+            success: false,
+            error: Some(error.into()),
+            error_kind: Some(kind),
+            retryable: matches!(kind, SendErrorKind::Transient | SendErrorKind::RateLimited),
+            ..Self::default()
+        }
+    }
+}
+
+/// What a platform can do; drives chunking and which optional calls the gateway attempts.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PlatformCapabilities {
+    pub supports_edit: bool,
+    pub supports_reactions: bool,
+    pub supports_typing: bool,
+    pub supports_threads: bool,
+    pub supports_media: bool,
+    pub supports_draft_streaming: bool,
+    /// Per-message length cap in characters (upstream measures UTF-16 on some platforms;
+    /// that distinction is not modelled yet). `None` means unbounded.
+    pub max_message_length: Option<usize>,
+}
+
+/// Per-platform settings from `gateway.platforms.<name>` (upstream `PlatformConfig`).
+#[derive(Debug, Clone, Default)]
+pub struct PlatformConfig {
+    pub enabled: bool,
+    pub extra: BTreeMap<String, Value>,
+}
+
+fn unsupported(what: &str) -> SendResult {
+    SendResult::failed(format!("{what} is not supported"), SendErrorKind::Unknown)
+}
+
+/// A messaging platform (upstream `BasePlatformAdapter`). Inbound events are produced by the
+/// platform's own listener; the gateway core consumes them as [`MessageEvent`]s.
+#[async_trait]
+pub trait Platform: Send + Sync {
+    fn id(&self) -> PlatformId;
+
+    fn capabilities(&self) -> PlatformCapabilities;
+
+    /// Connect and start receiving; `Ok(true)` when the platform is ready.
+    async fn connect(&self) -> anyhow::Result<bool>;
+
+    async fn disconnect(&self) -> anyhow::Result<()>;
+
+    /// Send `content` (markdown) to a chat. Callers chunk with [`split_message`] first.
+    async fn send(
+        &self,
+        chat_id: &str,
+        content: &str,
+        reply_to: Option<&str>,
+        metadata: Option<&Value>,
+    ) -> SendResult;
+
+    async fn edit_message(&self, _chat_id: &str, _message_id: &str, _content: &str) -> SendResult {
+        unsupported("edit_message")
+    }
+
+    async fn react(&self, _chat_id: &str, _message_id: &str, _emoji: &str) -> SendResult {
+        unsupported("react")
+    }
+
+    async fn send_typing(&self, _chat_id: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    async fn send_media(
+        &self,
+        _chat_id: &str,
+        _media: &MediaAttachment,
+        _caption: Option<&str>,
+    ) -> SendResult {
+        unsupported("send_media")
+    }
+
+    /// Chat info with at least `name` and `type` (`dm`, `group`, `channel`).
+    async fn chat_info(&self, chat_id: &str) -> Value {
+        serde_json::json!({"name": chat_id, "type": "dm"})
+    }
+}
+
+/// Split `text` into chunks of at most `limit` characters, preferring newline then space
+/// boundaries (upstream `truncate_message` behaviour for plain text; code-fence carry-over and
+/// chunk indicators are not ported). `limit == 0` is treated as 1.
+pub fn split_message(text: &str, limit: usize) -> Vec<String> {
+    let limit = limit.max(1);
+    let mut chunks = Vec::new();
+    let mut rest = text;
+    while rest.chars().count() > limit {
+        let cut_byte = rest
+            .char_indices()
+            .nth(limit)
+            .map_or(rest.len(), |(index, _)| index);
+        let window = &rest[..cut_byte];
+        let split = window
+            .rfind('\n')
+            .or_else(|| window.rfind(' '))
+            .filter(|index| *index > 0)
+            .unwrap_or(cut_byte);
+        let (head, tail) = rest.split_at(split);
+        chunks.push(head.to_owned());
+        rest = tail.trim_start_matches(['\n', ' ']);
+        if rest.is_empty() {
+            return chunks;
+        }
+    }
+    chunks.push(rest.to_owned());
+    chunks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn platform_ids_are_case_insensitive() {
+        assert_eq!(PlatformId::new(" Telegram "), PlatformId::new("telegram"));
+        assert_eq!(PlatformId::api_server().as_str(), "api_server");
+    }
+
+    #[test]
+    fn slash_text_is_a_command_event() {
+        let source = SessionSource::new(PlatformId::new("telegram"), "42");
+        assert_eq!(
+            MessageEvent::text(source.clone(), "/new").message_type,
+            MessageType::Command
+        );
+        assert_eq!(
+            MessageEvent::text(source, "hi").message_type,
+            MessageType::Text
+        );
+    }
+
+    #[test]
+    fn failed_results_classify_retryability() {
+        assert!(SendResult::failed("x", SendErrorKind::Transient).retryable);
+        assert!(!SendResult::failed("x", SendErrorKind::Forbidden).retryable);
+        assert!(SendResult::ok(None).success);
+    }
+
+    #[test]
+    fn split_keeps_short_text_whole() {
+        assert_eq!(split_message("hello", 10), vec!["hello"]);
+    }
+
+    #[test]
+    fn split_prefers_newline_then_space_and_respects_limit() {
+        let chunks = split_message("aaaa bbbb\ncccc dddd", 10);
+        assert_eq!(chunks, vec!["aaaa bbbb", "cccc dddd"]);
+        let chunks = split_message("aaaa bbbb cccc", 9);
+        assert!(chunks.iter().all(|chunk| chunk.chars().count() <= 9));
+        assert_eq!(chunks.join(" "), "aaaa bbbb cccc");
+    }
+
+    #[test]
+    fn split_hard_cuts_unbroken_text_on_char_boundaries() {
+        let chunks = split_message("ééééé", 2);
+        assert_eq!(chunks, vec!["éé", "éé", "é"]);
+    }
+}
