@@ -678,6 +678,10 @@ dependencies = [
 name = "hermes-config"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "cap-fs-ext",
+ "cap-std",
+ "libc",
  "regex",
  "saphyr",
  "saphyr-parser",

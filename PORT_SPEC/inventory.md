@@ -175,7 +175,7 @@ checkout. Counts at generation:
 | File | Rows | done | partial | gap | none | out_of_scope |
 | --- | --- | --- | --- | --- | --- | --- |
 | `cli_subcommands.tsv` | 322 | 0 | 20 | 0 | 302 | 0 |
-| `config_keys.tsv` | 227 | 0 | 24 | 0 | 203 | 0 |
+| `config_keys.tsv` | 227 | 0 | 224 | 0 | 3 | 0 |
 | `env_vars.tsv` | 618 | 0 | 19 | 0 | 599 | 0 |
 | `gateway_routes.tsv` | 386 | 0 | 12 | 0 | 374 | 0 |
 | `platforms.tsv` | 24 | 0 | 1 | 0 | 23 | 0 |
@@ -204,7 +204,7 @@ Derived from the TSVs (row counts in parentheses). Each tier unblocks the next;
 items within a tier are independent. Crate names are from the Redesign table.
 
 ### Tier 0: structure (unblocks everything)
-1. `contracts`/`config`: move credentials, profiles, config readers out of `cli`; add a typed config schema covering every `config_keys.tsv` row (203 none).
+1. `contracts`/`config`: DONE for structure: credentials, profile selection and the profile config/SOUL helpers live in `hermes-config`; `config::schema::Config` types every `config_keys.tsv` key (3 non-key rows stay none). Remaining: rewire the per-feature coercing parsers (`approval`, `memory`, `model`, `web`, `review`) to read from `Config`, and port behavior for the 200 schema-only `partial` rows.
 2. `tools`: `Tool` trait + registry (schema, toolset, capability check, effect class) replacing the `Toolset` enum (unblocks 50 tool rows, 655 toolset rows).
 3. `providers`: `Provider` trait + registry with catalogs/quirks/capability flags (unblocks 99 provider rows).
 4. `exec`: terminal backend trait + process registry moved from `cli/terminal` (unblocks docker/ssh/modal rows, `execute_code`, `terminal.*` config). **Extracted** as `crates/exec` (`hermes-exec`): `ExecBackend` trait + `BackendRegistry` (`terminal.backend`, default `local`, unported names fail explicitly), `LocalBackend`, the background process registry and output capture. Remaining: the non-local backends themselves.
