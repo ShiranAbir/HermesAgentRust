@@ -122,7 +122,7 @@ fn approve(root: &Path, rest: &[&str]) -> String {
             None => return format!("No pending memory write with id '{target}'."),
         }
     };
-    let config = crate::profiles::read_config(root)
+    let config = crate::profile_config::read_config(root)
         .ok()
         .and_then(|source| hermes_config::memory::MemoryConfig::parse(&source).ok())
         .unwrap_or_default();

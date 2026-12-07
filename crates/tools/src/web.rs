@@ -138,11 +138,11 @@ impl Settings {
     pub fn from_env(profile: Option<&std::path::Path>) -> Self {
         let read = |name: &str| hermes_config::credentials::secret(name);
         let config = profile
-            .and_then(|root| crate::profiles::read_config(root).ok())
+            .and_then(|root| crate::profile_config::read_config(root).ok())
             .and_then(|source| WebConfig::parse(&source).ok())
             .unwrap_or_default();
         let url_policy = profile
-            .and_then(|root| crate::profiles::read_config(root).ok())
+            .and_then(|root| crate::profile_config::read_config(root).ok())
             .map(|source| PrivateUrlPolicy::parse(&source))
             .unwrap_or_default();
         Self {

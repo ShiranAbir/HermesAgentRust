@@ -1,0 +1,29 @@
+//! The model-facing tools: file, terminal, memory, skills, web and todo, plus the tool
+//! registry ([`registry`]) and the dispatcher ([`dispatcher`]) that serves them to a turn.
+//!
+//! Local command execution still lives in [`terminal`]; a later step splits it out.
+
+pub mod directory;
+pub mod dispatcher;
+pub mod lint;
+pub mod memory_review;
+pub mod memory_tool;
+pub mod patch;
+pub mod profile_config;
+pub mod read_file;
+pub mod redact;
+pub mod registry;
+pub mod search_files;
+pub mod skill_manage;
+pub mod skill_review;
+pub mod skills_list;
+pub mod skills_tool;
+pub mod terminal;
+pub mod threat_scan;
+pub mod todo;
+pub mod web;
+pub mod workspace;
+pub mod write_file;
+
+pub use dispatcher::{ExternalRequest, Tools, cli_default_toolsets, join_prompt};
+pub use registry::{EffectClass, Toolset};

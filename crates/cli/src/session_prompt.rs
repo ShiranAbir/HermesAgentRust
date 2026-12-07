@@ -11,7 +11,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use hermes_contracts::SessionId;
 
-use crate::tools::Tools;
+use hermes_tools::Tools;
 
 /// Return the session's system prompt: the stored one when present, otherwise assemble
 /// it from the persona, memory guidance and memory blocks, persist it, and return it.

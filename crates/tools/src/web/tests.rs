@@ -514,8 +514,7 @@ async fn the_web_toolset_offers_both_tools_as_replay_safe_reads() {
     use hermes_runtime::{ToolDispatcher, ToolEffect, ToolPreparation};
 
     let profile = tempfile::tempdir().unwrap();
-    let tools =
-        crate::tools::Tools::new(false, &[crate::tools::Toolset::Web], None, profile.path());
+    let tools = crate::Tools::new(false, &[crate::Toolset::WEB], None, profile.path());
     let names: Vec<String> = tools
         .definitions()
         .unwrap()

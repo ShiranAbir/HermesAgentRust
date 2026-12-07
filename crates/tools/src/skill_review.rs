@@ -235,7 +235,7 @@ fn set_approval(profile: &Path, rest: &[&str]) -> String {
         "off" | "false" | "no" | "0" | "disable" | "disabled" => false,
         _ => return format!("Invalid value '{arg}'. Use: on or off."),
     };
-    let saved = crate::profiles::set_config_value(
+    let saved = crate::profile_config::set_config_value(
         profile,
         "skills",
         "write_approval",

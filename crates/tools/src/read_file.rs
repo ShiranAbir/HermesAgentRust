@@ -271,6 +271,23 @@ fn binary(mut page: Page) -> Page {
     page
 }
 
+/// The tool's model-facing schema.
+pub fn definition() -> serde_json::Value {
+    serde_json::json!({
+        "name": "read_file",
+        "description": "Read a UTF-8 text file inside the workspace with line numbers and pagination, or list a directory. File output format: 'LINE_NUM|CONTENT'.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "File or directory path relative to the workspace"},
+                "offset": {"type": "integer", "description": "Line to start at (1-indexed); negative reads from the last N lines", "default": 1},
+                "limit": {"type": "integer", "description": "Maximum number of lines to read", "default": 2000, "maximum": 2000}
+            },
+            "required": ["path"]
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::render;

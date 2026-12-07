@@ -1,0 +1,319 @@
+//! The tool registry, modelled on upstream `tools/registry.py` + `toolsets.py`.
+//!
+//! Every model-facing tool is one [`ToolEntry`] in [`ALL`]: its name, toolset membership, effect
+//! class, availability check and constructor. Toolsets are named groups ([`TOOLSETS`]) resolved
+//! against the registry, so adding a tool means adding a module and one table entry rather than
+//! editing a central `match`. The order of [`ALL`] is the order tools are offered in a request.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use hermes_runtime::ToolEffect;
+
+use crate::dispatcher::Tool;
+use crate::memory_tool::MemoryStore;
+use crate::skill_manage::{self, SkillManage};
+use crate::skills_tool::{self, SkillsTool};
+use crate::terminal::{Terminal, background::Registry, process};
+use crate::web::{self, Web};
+use crate::workspace::Workspace;
+
+/// A named group of tools (upstream `TOOLSETS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Toolset(&'static str);
+
+impl Toolset {
+    pub const TODO: Self = Self("todo");
+    pub const FILE: Self = Self("file");
+    pub const TERMINAL: Self = Self("terminal");
+    pub const MEMORY: Self = Self("memory");
+    pub const WEB: Self = Self("web");
+    pub const SKILLS: Self = Self("skills");
+
+    pub fn name(self) -> &'static str {
+        self.0
+    }
+
+    /// The toolset spelled exactly `name`.
+    pub fn from_name(name: &str) -> Option<Self> {
+        TOOLSETS.iter().find(|toolset| toolset.0 == name).copied()
+    }
+}
+
+/// Every toolset this port implements, in the order `--toolset` lists them.
+pub const TOOLSETS: &[Toolset] = &[
+    Toolset::TODO,
+    Toolset::FILE,
+    Toolset::TERMINAL,
+    Toolset::MEMORY,
+    Toolset::WEB,
+    Toolset::SKILLS,
+];
+
+/// The names of [`TOOLSETS`].
+pub fn toolset_names() -> impl Iterator<Item = &'static str> {
+    TOOLSETS.iter().map(|toolset| toolset.0)
+}
+
+/// What a tool may do, which decides how a call is approved and replayed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EffectClass {
+    /// Reads only; a replay after recovery just repeats the read.
+    ReadOnly,
+    /// Changes workspace files; needs approval.
+    WorkspaceWrite,
+    /// Acts outside a replay-safe boundary (processes, profile stores).
+    External,
+}
+
+impl EffectClass {
+    pub fn runtime_effect(self) -> ToolEffect {
+        match self {
+            Self::ReadOnly => ToolEffect::ReplaySafe,
+            Self::WorkspaceWrite | Self::External => ToolEffect::External,
+        }
+    }
+}
+
+/// What a tool's availability check and constructor read while a tool set is assembled.
+pub struct BuildEnv {
+    pub profile: PathBuf,
+    pub workspace: Option<Arc<Workspace>>,
+    pub memory: Option<Arc<Mutex<MemoryStore>>>,
+    skills: Option<Arc<SkillsTool>>,
+    web: Option<Arc<Web>>,
+    pub(crate) process_registry: Option<Arc<Registry>>,
+}
+
+impl BuildEnv {
+    pub fn new(
+        profile: &Path,
+        workspace: Option<Arc<Workspace>>,
+        memory: Option<Arc<Mutex<MemoryStore>>>,
+    ) -> Self {
+        Self {
+            profile: profile.to_owned(),
+            workspace,
+            memory,
+            skills: None,
+            web: None,
+            process_registry: None,
+        }
+    }
+
+    fn skills(&mut self) -> Arc<SkillsTool> {
+        let profile = &self.profile;
+        Arc::clone(
+            self.skills
+                .get_or_insert_with(|| Arc::new(SkillsTool::new(profile))),
+        )
+    }
+
+    fn web(&mut self) -> Arc<Web> {
+        let profile = &self.profile;
+        Arc::clone(self.web.get_or_insert_with(|| Arc::new(Web::new(profile))))
+    }
+
+    fn workspace(&self) -> Arc<Workspace> {
+        Arc::clone(
+            self.workspace
+                .as_ref()
+                .expect("a workspace tool is built only when its check passed"),
+        )
+    }
+}
+
+/// One registered tool (upstream `ToolEntry`).
+pub struct ToolEntry {
+    pub name: &'static str,
+    /// Extra names that select this tool.
+    pub aliases: &'static [&'static str],
+    /// The toolset offering it; `None` for the test-only fixture tool.
+    pub toolset: Option<Toolset>,
+    pub effect: EffectClass,
+    /// The tool enforces its own write policy (staging, gates) instead of the shared approval.
+    pub native_write_policy: bool,
+    /// Availability (upstream `check_fn`).
+    pub check: fn(&BuildEnv) -> bool,
+    pub build: fn(&mut BuildEnv) -> Tool,
+}
+
+fn always(_: &BuildEnv) -> bool {
+    true
+}
+
+fn has_memory(env: &BuildEnv) -> bool {
+    env.memory.is_some()
+}
+
+fn has_workspace(env: &BuildEnv) -> bool {
+    env.workspace.is_some()
+}
+
+const fn entry(
+    name: &'static str,
+    toolset: Option<Toolset>,
+    effect: EffectClass,
+    check: fn(&BuildEnv) -> bool,
+    build: fn(&mut BuildEnv) -> Tool,
+) -> ToolEntry {
+    ToolEntry {
+        name,
+        aliases: &[],
+        toolset,
+        effect,
+        native_write_policy: false,
+        check,
+        build,
+    }
+}
+
+/// Every tool, in the order a request offers them.
+pub static ALL: &[ToolEntry] = &[
+    entry("fixture_echo", None, EffectClass::ReadOnly, always, |_| {
+        Tool::FixtureEcho
+    }),
+    ToolEntry {
+        aliases: &["todo"],
+        ..entry(
+            "todo_list",
+            Some(Toolset::TODO),
+            EffectClass::ReadOnly,
+            always,
+            |_| Tool::TodoList,
+        )
+    },
+    ToolEntry {
+        native_write_policy: true,
+        ..entry(
+            "memory",
+            Some(Toolset::MEMORY),
+            EffectClass::External,
+            has_memory,
+            |env| Tool::Memory(Arc::clone(env.memory.as_ref().expect("memory checked"))),
+        )
+    },
+    entry(
+        skills_tool::LIST_TOOL,
+        Some(Toolset::SKILLS),
+        EffectClass::ReadOnly,
+        always,
+        |env| Tool::SkillsList(env.skills()),
+    ),
+    entry(
+        skills_tool::VIEW_TOOL,
+        Some(Toolset::SKILLS),
+        EffectClass::ReadOnly,
+        always,
+        |env| Tool::SkillView(env.skills()),
+    ),
+    ToolEntry {
+        native_write_policy: true,
+        ..entry(
+            skill_manage::TOOL,
+            Some(Toolset::SKILLS),
+            EffectClass::External,
+            always,
+            |env| Tool::SkillManage(Arc::new(SkillManage::new(&env.profile))),
+        )
+    },
+    entry(
+        web::SEARCH_TOOL,
+        Some(Toolset::WEB),
+        EffectClass::ReadOnly,
+        always,
+        |env| Tool::WebSearch(env.web()),
+    ),
+    entry(
+        web::EXTRACT_TOOL,
+        Some(Toolset::WEB),
+        EffectClass::ReadOnly,
+        always,
+        |env| Tool::WebExtract(env.web()),
+    ),
+    entry(
+        "read_file",
+        Some(Toolset::FILE),
+        EffectClass::ReadOnly,
+        has_workspace,
+        |env| Tool::ReadFile(env.workspace()),
+    ),
+    entry(
+        "search_files",
+        Some(Toolset::FILE),
+        EffectClass::ReadOnly,
+        has_workspace,
+        |env| Tool::SearchFiles(env.workspace()),
+    ),
+    entry(
+        "write_file",
+        Some(Toolset::FILE),
+        EffectClass::WorkspaceWrite,
+        has_workspace,
+        |env| Tool::WriteFile {
+            workspace: env.workspace(),
+            profile: env.profile.clone(),
+        },
+    ),
+    entry(
+        "patch",
+        Some(Toolset::FILE),
+        EffectClass::WorkspaceWrite,
+        has_workspace,
+        |env| Tool::Patch {
+            workspace: env.workspace(),
+            profile: env.profile.clone(),
+        },
+    ),
+    entry(
+        "terminal",
+        Some(Toolset::TERMINAL),
+        EffectClass::External,
+        has_workspace,
+        |env| {
+            let terminal =
+                Terminal::new(env.workspace().root_path().to_owned(), env.profile.clone());
+            env.process_registry = Some(terminal.registry());
+            Tool::Terminal(terminal)
+        },
+    ),
+    entry(
+        process::TOOL,
+        Some(Toolset::TERMINAL),
+        EffectClass::ReadOnly,
+        has_workspace,
+        |env| {
+            Tool::Process(Arc::clone(
+                env.process_registry
+                    .as_ref()
+                    .expect("process is built after terminal"),
+            ))
+        },
+    ),
+];
+
+/// The tools `toolsets` offer in `env`, in registry order. `fixture_echo` adds the test tool.
+pub fn resolve(fixture_echo: bool, toolsets: &[Toolset], env: &mut BuildEnv) -> Vec<Tool> {
+    let mut tools = Vec::new();
+    for entry in ALL {
+        let selected = match entry.toolset {
+            None => fixture_echo,
+            Some(toolset) => toolsets.contains(&toolset),
+        };
+        if selected && (entry.check)(env) {
+            tools.push((entry.build)(env));
+        }
+    }
+    tools
+}
+
+/// The registered tool named `name` (or one of its aliases).
+pub fn lookup(name: &str) -> Option<&'static ToolEntry> {
+    ALL.iter()
+        .find(|entry| entry.name == name || entry.aliases.contains(&name))
+}
+
+/// The toolset a native tool belongs to, for `fallback_for_toolsets` / `requires_toolsets`.
+pub fn toolset_of(name: &str) -> Option<&'static str> {
+    lookup(name)?.toolset.map(Toolset::name)
+}

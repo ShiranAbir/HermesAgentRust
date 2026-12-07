@@ -5,33 +5,14 @@ mod compaction;
 mod cron_list;
 mod cron_run;
 mod cron_tick;
-mod directory;
 mod gateway;
 mod interactive;
-mod lint;
 mod mcp_list;
-mod memory_review;
-mod memory_tool;
-mod patch;
 mod profiles;
-mod read_file;
-mod redact;
 mod save_transcript;
-mod search_files;
 mod session_prompt;
-mod skill_manage;
-mod skill_review;
-mod skills_list;
-mod skills_tool;
 mod slash;
 mod slash_registry;
-mod terminal;
-mod threat_scan;
-mod todo;
-mod tools;
-mod web;
-mod workspace;
-mod write_file;
 
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -48,11 +29,10 @@ use hermes_runtime::{Session, TurnInput, TurnLimits, run_turn};
 use hermes_sqlite::{
     SqliteApprovalGrants, SqliteSession, import_python_session, import_python_sessions,
 };
+use hermes_tools::{Tools, Toolset, skill_manage, skills_list, workspace::Workspace};
 use profiles::Profiles;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use tools::{Tools, Toolset};
-use workspace::Workspace;
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -92,7 +72,7 @@ enum Action {
         #[arg(long, value_name = "N", allow_hyphen_values = true)]
         max_turns: Option<i64>,
         /// Enable a native toolset (replaces the `platform_toolsets.cli` default).
-        #[arg(long = "toolset", value_enum)]
+        #[arg(long = "toolset", value_parser = toolset_parser())]
         toolsets: Vec<Toolset>,
         /// Directory the native file toolset is allowed to read.
         #[arg(long, requires = "toolsets")]
@@ -375,7 +355,7 @@ async fn main() -> Result<()> {
         } => {
             let root = profiles.select(cli.profile.as_deref())?;
             anyhow::ensure!(
-                (toolsets.contains(&Toolset::File) || toolsets.contains(&Toolset::Terminal))
+                (toolsets.contains(&Toolset::FILE) || toolsets.contains(&Toolset::TERMINAL))
                     == workspace.is_some(),
                 "--workspace must be specified together with --toolset file or terminal"
             );
@@ -386,7 +366,7 @@ async fn main() -> Result<()> {
             let interactive_chat = query.is_none() && !retry;
             // Interactive chat uses the profile's toolsets. One-shot chat retains explicit tool selection.
             let toolsets = if toolsets.is_empty() && interactive_chat && !fixture_tools {
-                tools::cli_default_toolsets(&profiles::read_config(&root)?)
+                hermes_tools::cli_default_toolsets(&profiles::read_config(&root)?)
                     .context("read selected profile toolsets")?
             } else {
                 toolsets
@@ -945,4 +925,11 @@ fn write_event(event: TurnEvent, json: bool) -> Result<()> {
     }
     stdout.flush()?;
     Ok(())
+}
+
+/// `--toolset` accepts exactly the toolsets the tool registry defines.
+fn toolset_parser() -> impl clap::builder::TypedValueParser<Value = Toolset> {
+    use clap::builder::TypedValueParser as _;
+    clap::builder::PossibleValuesParser::new(hermes_tools::registry::toolset_names())
+        .map(|name| Toolset::from_name(&name).expect("possible values are registry toolsets"))
 }

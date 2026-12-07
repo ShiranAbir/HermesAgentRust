@@ -40,12 +40,13 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::ApiMode;
-use crate::memory_tool::MemoryStore;
-use crate::skill_manage::{self, ReadMarks, SkillManage};
-use crate::skills_tool::{self, SkillsTool};
-use crate::workspace::Workspace;
-use crate::{auxiliary, memory_tool, profiles, providers, read_file, search_files};
+use crate::{auxiliary, profiles, providers};
 use hermes_providers::ChatModel;
+use hermes_tools::memory_tool::MemoryStore;
+use hermes_tools::skill_manage::{self, ReadMarks, SkillManage};
+use hermes_tools::skills_tool::{self, SkillsTool};
+use hermes_tools::workspace::Workspace;
+use hermes_tools::{memory_tool, read_file, search_files};
 
 /// `_REVIEW_MAX_ITERATIONS`.
 const MAX_MODEL_CALLS: usize = 16;

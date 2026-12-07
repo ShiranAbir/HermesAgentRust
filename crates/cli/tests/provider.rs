@@ -1304,7 +1304,7 @@ fn provider_advertises_and_invokes_only_the_selected_native_toolset() {
     let base = format!("http://{}/v1", listener.local_addr().unwrap());
     let server = thread::spawn(move || {
         let schema: serde_json::Value =
-            serde_json::from_str(include_str!("../src/todo_schema.json")).unwrap();
+            serde_json::from_str(include_str!("../../tools/src/todo_schema.json")).unwrap();
         for (step, body) in [
             r#"{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":"I will check the list.","tool_calls":[{"id":"out-of-scope","type":"function","function":{"name":"fixture_echo","arguments":"{}"}},{"id":"todo-1","type":"function","function":{"name":"todo_list","arguments":"{}"}}]}}]}"#,
             r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"No tasks."}}]}"#,

@@ -25,6 +25,20 @@ commands over the appropriate transport.
   `transports::ALL`). Adding a provider plugin means adding a module and a table
   entry. `hermes-config` owns profile credential lookup (`credentials`). The
   `cli` crate only wires these into the gateway, cron and interactive paths.
+- `hermes-tools` (`crates/tools`) owns the model-facing tools and no CLI
+  rendering, argument parsing or gateway HTTP: `read_file`, `write_file`,
+  `patch` (+V4A), `search_files`, `terminal`/`process` (local execution stays
+  here until a later exec-crate split), `todo`, `memory_tool` and the memory
+  review core, the skills tools and skill review core, `web` (backends, policy,
+  cache, safety), plus `lint`, `threat_scan`, `redact`, `workspace`,
+  `directory`, the profile config/SOUL file helpers (`profile_config`) and the
+  dispatcher (`dispatcher::Tools`). The tool registry (`registry`, modelled on
+  upstream `tools/registry.py` + `toolsets.py`) holds one `ToolEntry` per tool in
+  `registry::ALL` (request order): name, aliases, toolset, `EffectClass`
+  (read-only / workspace-write / external), native-write-policy flag, an
+  availability check and a constructor. Toolsets (`registry::TOOLSETS`) resolve
+  against the registry, and `--toolset` values come from it. Adding a tool means
+  adding a module and one table entry. The `cli` crate only calls the crate.
 - Persistence is profile-scoped behind typed repository methods, with SQLite via
   the safe rusqlite interface. Separate blocking SQLite work from Tokio's async
   executor. Define the durable outcome and retry behavior for each effect before

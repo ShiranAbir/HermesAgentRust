@@ -76,7 +76,7 @@ impl FileStamp {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) struct FileVersion {
+pub struct FileVersion {
     stamp: FileStamp,
     digest: [u8; 32],
 }

@@ -9,8 +9,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::ApiMode;
 use crate::profiles;
-use crate::tools::{Tools, Toolset};
-use crate::workspace::Workspace;
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use axum::body::Bytes;
@@ -32,6 +30,8 @@ use hermes_runtime::{
     TurnError, TurnInput, TurnLimits, run_turn,
 };
 use hermes_sqlite::{SessionNotFound, SqliteSession};
+use hermes_tools::workspace::Workspace;
+use hermes_tools::{Tools, Toolset};
 use messages::{ChatRequestError, ChatTurn, coerce_request_bool, parse_chat_messages};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -126,7 +126,7 @@ struct GatewayState {
     idempotency: Arc<IdempotencyCache<CompletedTurn>>,
     /// Terminal background processes, alive across requests and scoped per session. Killed on
     /// shutdown (and when the last state clone drops).
-    processes: Arc<crate::terminal::background::Registry>,
+    processes: Arc<hermes_tools::terminal::background::Registry>,
     /// Per-session post-turn background reviewers.
     reviews: Arc<GatewayReviews>,
 }
@@ -418,7 +418,7 @@ fn skills_review_reply(
     let out = if memory {
         memory_review_reply(&state.profile_root, &words)
     } else {
-        crate::skill_review::handle_gateway(&state.profile_root, &words)
+        hermes_tools::skill_review::handle_gateway(&state.profile_root, &words)
     };
     let model = body
         .get("model")
@@ -462,7 +462,7 @@ fn memory_review_reply(root: &std::path::Path, words: &[&str]) -> String {
             Err("the saved value could not be read back".to_owned())
         }
     };
-    crate::memory_review::handle(root, enabled(root), words, &save)
+    hermes_tools::memory_review::handle(root, enabled(root), words, &save)
 }
 
 /// The `Idempotency-Key` header as upstream reads it: the first value, unstripped, with
@@ -723,21 +723,21 @@ fn gateway_tools(profile_root: &Path, source: &str) -> Result<Tools> {
     };
     let mut toolsets = Vec::new();
     if enabled("todo") {
-        toolsets.push(Toolset::Todo);
+        toolsets.push(Toolset::TODO);
     }
     if enabled("memory") {
-        toolsets.push(Toolset::Memory);
+        toolsets.push(Toolset::MEMORY);
     }
     if enabled("skills") {
-        toolsets.push(Toolset::Skills);
+        toolsets.push(Toolset::SKILLS);
     }
     // An explicit `web` entry always offers the tools; the default set offers them only when
     // a Firecrawl backend is configured, as upstream's `check_fn` does.
     let explicit_web = selected
         .as_ref()
         .is_some_and(|names| names.iter().any(|name| name == "web"));
-    if explicit_web || (enabled("web") && crate::web::available()) {
-        toolsets.push(Toolset::Web);
+    if explicit_web || (enabled("web") && hermes_tools::web::available()) {
+        toolsets.push(Toolset::WEB);
     }
     // File tools resolve against the gateway's working directory, as upstream's do. A
     // directory that overlaps the profile state cannot be a workspace, so only the
@@ -754,10 +754,10 @@ fn gateway_tools(profile_root: &Path, source: &str) -> Result<Tools> {
     };
     if workspace.is_some() {
         if enabled("file") {
-            toolsets.push(Toolset::File);
+            toolsets.push(Toolset::FILE);
         }
         if terminal {
-            toolsets.push(Toolset::Terminal);
+            toolsets.push(Toolset::TERMINAL);
         }
     }
     Ok(Tools::new(false, &toolsets, workspace, profile_root).on_unattended_platform())
@@ -812,7 +812,7 @@ impl ToolDispatcher for GatewayTools {
             return ApprovalDecision::Unavailable;
         };
         // Upstream checks yolo and `approvals.mode: off` before it prompts anyone.
-        if crate::write_file::bypasses_prompt(profile).await {
+        if hermes_tools::write_file::bypasses_prompt(profile).await {
             return ApprovalDecision::Approved;
         }
         let Some(request) = self.inner.external_request(call) else {
@@ -844,7 +844,7 @@ impl ToolDispatcher for GatewayTools {
 
 async fn prepare_gateway_turn(
     profile_root: &Path,
-    processes: &crate::terminal::background::Registry,
+    processes: &hermes_tools::terminal::background::Registry,
     reviews: &GatewayReviews,
     requested_session: RequestedSession,
     stream: Option<StreamSetup>,
@@ -982,7 +982,7 @@ async fn prepare_gateway_turn(
             .await
             .map_err(anyhow::Error::from_boxed)
             .context("open profile approval store")?;
-        let timeout = crate::write_file::prompt_timeout(profile_root.to_path_buf()).await;
+        let timeout = hermes_tools::write_file::prompt_timeout(profile_root.to_path_buf()).await;
         tools.approval = Some(StreamApprovals {
             approvals: SessionApprovals::with_shared_grants(
                 session.id().clone(),
@@ -1010,7 +1010,7 @@ async fn prepare_gateway_turn(
             root: profile_root.to_path_buf(),
             custom_providers: config.custom_providers.clone(),
             memory_available: tools.inner.has_tool("memory"),
-            skills_available: tools.inner.has_tool(crate::skill_manage::TOOL),
+            skills_available: tools.inner.has_tool(hermes_tools::skill_manage::TOOL),
             files: tools.inner.read_only_file_tools(),
         },
         review_main,
@@ -1045,7 +1045,7 @@ fn layer_system_prompt(persona: Option<String>, ephemeral: Option<&str>) -> Opti
 
 async fn run_gateway_turn(
     profile_root: &Path,
-    processes: &crate::terminal::background::Registry,
+    processes: &hermes_tools::terminal::background::Registry,
     reviews: &GatewayReviews,
     turn: &ChatTurn,
     requested_session: RequestedSession,

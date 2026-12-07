@@ -16,7 +16,7 @@ use hermes_runtime::ApprovalDecision;
 use hermes_runtime::approval::{ApprovalPrompt, ApprovalRequest, ApprovalScope, SessionApprovals};
 use serde_json::{Map, Value, json};
 
-use crate::profiles;
+use crate::profile_config;
 use crate::write_file::{self, ApprovalContext};
 
 mod aliases;
@@ -519,7 +519,7 @@ impl Terminal {
     async fn mode(&self, context: ApprovalContext) -> UnattendedMode {
         let profile = self.profile.clone();
         let policy = tokio::task::spawn_blocking(move || {
-            profiles::read_config(&profile)
+            profile_config::read_config(&profile)
                 .ok()
                 .and_then(|source| ApprovalPolicy::parse(&source).ok())
         })
