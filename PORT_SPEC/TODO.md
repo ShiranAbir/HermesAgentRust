@@ -237,6 +237,10 @@ upstream tool, command, route and key with its port status.
   - [ ] Port the remaining config gaps: per-version migrations and retired-key removal, managed-scope
     pins, secret references, `${VAR}` expansion, check diagnostics, the live-gateway notification,
     terminal env bridges, scalar-as-one-item list slots, and exact `config show` rendering.
+  - [x] Read the `terminal` section's timeout, cwd, home_mode, lifetime_seconds,
+    process_wait_auto_notify, client_env_passthrough and docker_mount_cwd_to_workspace;
+    `terminal.timeout` drives the default command timeout, while the backend-dependent values
+    await Docker/SSH/Modal and the wait-notification behavior.
   - [x] Port `hermes dump` setup summaries: version/OS/profile/home, model and provider, effective
     terminal backend, API-key presence with optional redacted prefixes, toolsets, MCP servers,
     memory provider, platforms, cron and skill counts, and user config overrides.

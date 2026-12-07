@@ -181,6 +181,14 @@ fn strip_quotes(command: &str) -> String {
 
 /// Validate a call. `Err` carries the finished tool result for a rejected call.
 pub fn request(arguments: &Value, cwd: &Path) -> Result<Request, String> {
+    request_with_timeout(arguments, cwd, DEFAULT_TIMEOUT)
+}
+
+fn request_with_timeout(
+    arguments: &Value,
+    cwd: &Path,
+    default_timeout: u64,
+) -> Result<Request, String> {
     let empty = Map::new();
     let args = arguments.as_object().unwrap_or(&empty);
     if !args.contains_key("command") && args.contains_key("code") {
@@ -329,7 +337,7 @@ pub fn request(arguments: &Value, cwd: &Path) -> Result<Request, String> {
     };
     Ok(Request {
         command,
-        timeout: timeout.unwrap_or(DEFAULT_TIMEOUT),
+        timeout: timeout.unwrap_or(default_timeout),
         workdir,
         background,
     })
@@ -346,6 +354,8 @@ pub struct Terminal {
     pub profile: PathBuf,
     verdicts: Mutex<HashMap<String, Verdict>>,
     registry: Arc<background::Registry>,
+    /// The profile's `terminal.timeout` default for calls that omit a timeout.
+    default_timeout: u64,
     /// The interactive `/yolo` toggle: approves without asking, below the hardline floor.
     session_yolo: Arc<AtomicBool>,
 }
@@ -383,11 +393,17 @@ impl ApprovalContext {
 
 impl Terminal {
     pub fn new(cwd: PathBuf, profile: PathBuf) -> Self {
+        let default_timeout = profile_config::read_config(&profile)
+            .ok()
+            .and_then(|source| TerminalConfig::parse(&source).ok())
+            .unwrap_or_default()
+            .timeout;
         Self {
             cwd,
             profile,
             verdicts: Mutex::default(),
             registry: Arc::default(),
+            default_timeout,
             session_yolo: Arc::default(),
         }
     }
@@ -417,7 +433,8 @@ impl Terminal {
         context: ApprovalContext,
         prompt: Option<(&SessionApprovals<'_>, &dyn ApprovalPrompt)>,
     ) -> ApprovalDecision {
-        let Ok(request) = request(&call.arguments, &self.cwd) else {
+        let Ok(request) = request_with_timeout(&call.arguments, &self.cwd, self.default_timeout)
+        else {
             return ApprovalDecision::Approved;
         };
         let verdict = self.judge(session, &request.command, context, prompt).await;
@@ -566,7 +583,7 @@ impl Terminal {
     }
 
     pub async fn invoke(&self, call: &hermes_contracts::ToolCall) -> String {
-        let request = match request(&call.arguments, &self.cwd) {
+        let request = match request_with_timeout(&call.arguments, &self.cwd, self.default_timeout) {
             Ok(request) => request,
             Err(result) => return result,
         };
@@ -914,5 +931,27 @@ mod tests {
         );
         // A promoted call still refuses shell-level backgrounding.
         assert!(request(&json!({"command": "nohup ls", "timeout": 601}), cwd).is_err());
+    }
+    #[test]
+    fn profile_timeout_sets_the_default_for_calls_without_one() {
+        let temporary = tempfile::tempdir().unwrap();
+        let profile = temporary.path().join("profile");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(profile.join("config.yaml"), "terminal:\n  timeout: 42\n").unwrap();
+        let terminal = Terminal::new(PathBuf::from("/"), profile);
+        let request = request_with_timeout(
+            &json!({"command": "ls"}),
+            Path::new("/"),
+            terminal.default_timeout,
+        )
+        .unwrap();
+        assert_eq!(request.timeout, 42);
+        let explicit = request_with_timeout(
+            &json!({"command": "ls", "timeout": 5}),
+            Path::new("/"),
+            terminal.default_timeout,
+        )
+        .unwrap();
+        assert_eq!(explicit.timeout, 5);
     }
 }

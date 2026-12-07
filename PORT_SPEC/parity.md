@@ -2559,6 +2559,25 @@ Open gaps: upstream owner-pid and process-start liveness, coordination claims, r
 markers (`Recovered reply`, reconnect and flood), backoff tiers, flood-control retry parsing and
 wiring the `DeliveryRouter` to this store.
 
+## Terminal config
+
+Upstream: `hermes_cli/config_defaults.py` (`terminal.*`) and `tools/terminal_tool.py`
+(`_get_env_config`, `_parse_env_var`) at the pinned commit. Rust: `TerminalConfig` in
+`crates/config/src/terminal.rs`.
+
+Ported: typed reads for `terminal.backend`, `timeout`, `cwd`, `home_mode`, `lifetime_seconds`,
+`process_wait_auto_notify`, `client_env_passthrough` and `docker_mount_cwd_to_workspace` with
+their upstream defaults; malformed scalars keep their own default instead of failing the
+section. `terminal.timeout` is wired as the default command timeout when a call omits one.
+Evidence: `terminal::tests::{defaults_to_local,reads_the_backend,reads_timeout_and_cwd,
+reads_flags_lifetime_and_passthrough}` and `terminal::tests::profile_timeout_sets_the_default_for_calls_without_one`.
+
+Open gaps: `terminal.cwd` is parsed but the local tool keeps the workspace cwd; `home_mode`,
+`lifetime_seconds`, `client_env_passthrough` and `docker_mount_cwd_to_workspace` await Docker,
+SSH and Modal backends; `process_wait_auto_notify` awaits the wait/poll notification path; the
+`TERMINAL_ENV` bridge and the remaining `terminal.*` keys (`temp_dir`, `env_passthrough`,
+`modal_mode`, `degraded_mode`, grace and oneshot waits) remain open.
+
 ## Web tools
 
 Upstream: `tools/web_tools.py`, `web_tools_extract.py`, `web_tools_truncate.py`,

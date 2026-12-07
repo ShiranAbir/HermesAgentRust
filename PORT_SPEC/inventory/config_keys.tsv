@@ -190,15 +190,15 @@ config:telemetry.shared_metrics	config_key	cli-config.yaml.example	none
 config:telemetry.shared_metrics.enabled	config_key	cli-config.yaml.example	none		no telemetry code; was name-matched only
 config:telemetry.shared_metrics.endpoint	config_key_commented	cli-config.yaml.example	none		default=https://telemetry.nousresearch.com/v1/telemetry
 config:telemetry.shared_metrics.send	config_key	cli-config.yaml.example	none		default=false
-config:terminal	config_key	cli-config.yaml.example	none		no config reader; terminal tool is local-only and ignores terminal.*; was name-matched only
+config:terminal	config_key	cli-config.yaml.example	partial	crates/config/src/terminal.rs	typed reader for the section; backend and timeout drive behavior, the rest await backends
 config:terminal.backend	config_key	cli-config.yaml.example	partial	crates/config/src/terminal.rs; crates/exec/src/backend.rs	read by the terminal tool; local implemented, docker/ssh/modal/daytona/vercel_sandbox fail with an explicit "not ported" error and unknown names with upstream's "Unknown environment type"; TERMINAL_ENV bridge not ported
-config:terminal.client_env_passthrough	config_key	cli-config.yaml.example	none		default=[]
-config:terminal.cwd	config_key	cli-config.yaml.example	none		default="."
-config:terminal.docker_mount_cwd_to_workspace	config_key	cli-config.yaml.example	none		default=false
-config:terminal.home_mode	config_key	cli-config.yaml.example	none		default="auto"
-config:terminal.lifetime_seconds	config_key	cli-config.yaml.example	none		default=300
-config:terminal.process_wait_auto_notify	config_key	cli-config.yaml.example	none		default=true
-config:terminal.timeout	config_key	cli-config.yaml.example	none		only env TERMINAL_TIMEOUT read (terminal/background.rs); config key not read; was name-matched only
+config:terminal.client_env_passthrough	config_key	cli-config.yaml.example	partial	crates/config/src/terminal.rs	parsed; remote backends that consume it are not ported
+config:terminal.cwd	config_key	cli-config.yaml.example	partial	crates/config/src/terminal.rs	parsed; the local tool still uses the workspace cwd
+config:terminal.docker_mount_cwd_to_workspace	config_key	cli-config.yaml.example	partial	crates/config/src/terminal.rs	parsed; Docker backend is not ported
+config:terminal.home_mode	config_key	cli-config.yaml.example	partial	crates/config/src/terminal.rs	parsed; applies to sandbox backends that are not ported
+config:terminal.lifetime_seconds	config_key	cli-config.yaml.example	partial	crates/config/src/terminal.rs	parsed; environment cleanup is not ported
+config:terminal.process_wait_auto_notify	config_key	cli-config.yaml.example	partial	crates/config/src/terminal.rs	parsed; wait/poll auto-notify behavior is not ported
+config:terminal.timeout	config_key	cli-config.yaml.example	partial	crates/config/src/terminal.rs; crates/tools/src/terminal.rs	read and used as the default command timeout when a call omits one
 config:timeouts	config_key_commented	cli-config.yaml.example	none		
 config:tool_budget	config_key_commented	cli-config.yaml.example	none		
 config:tool_loop_guardrails	config_key	cli-config.yaml.example	none		
