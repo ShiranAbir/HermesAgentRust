@@ -168,6 +168,11 @@ python3 -I scripts/inventory/generate.py /path/to/hermes-agent-upstream
 python3 -I scripts/inventory/generate.py /path/to/hermes-agent-upstream --check
 ```
 
+`crates/config/src/schema_sections.rs` is generated from upstream `DEFAULT_CONFIG` by
+`python3 -I scripts/config_schema/generate.py` (stdlib only; parses upstream with `ast`,
+never imports it; `--upstream DIR` overrides the pinned checkout). Run it with
+`--check` to fail when the committed file is stale.
+
 `cargo test -p hermes-contracts --test inventory` validates every TSV (valid
 status, unique ids, `done` rows have a `port_ref`) without the upstream
 checkout. Counts at generation:
