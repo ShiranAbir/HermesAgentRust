@@ -262,7 +262,7 @@ cli:sessions repair-prompts	cli_subcommand	hermes_cli/subcommands/sessions.py	no
 cli:sessions repair-routing	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
 cli:sessions retitle-skills	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
 cli:sessions set-journal-mode	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
-cli:sessions stats	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
+cli:sessions stats	cli_subcommand	hermes_cli/subcommands/sessions.py	partial	crates/sqlite/src/lib.rs; crates/cli/src/main.rs	total sessions/messages, per-source counts and database size read-only; upstream lineage/source repository semantics remain open
 cli:sessions unpin	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
 cli:setup	cli_subcommand	hermes_cli/subcommands/setup.py	none		upstream hermes_cli/subcommands/setup.py; needs config crate + providers auth
 cli:skills	cli_subcommand	hermes_cli/subcommands/skills.py	partial	crates/cli/src/main.rs	

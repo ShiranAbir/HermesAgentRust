@@ -256,6 +256,7 @@ upstream tool, command, route and key with its port status.
   - [x] Preserve Python session cost, billing, cwd/git, origin/chat identifier columns and derived message/tool-call counts during atomic imports.
   - [x] Maintain `message_count`/`tool_call_count` atomically on every appended message (new and imported sessions), as upstream `_bump_session_counters` does.
   - [x] List bounded Rust profile sessions read-only, ordered by last activity, with default automated/empty filtering and `--all` / `--source` overrides.
+  - [x] Report `hermes sessions stats`: total sessions (excluding archived rows when the flags exist), total stored messages, per-source session counts and database size, without loading content or creating the database.
   - [x] Map imported `reasoning`, `reasoning_content`, `reasoning_details` and `codex_reasoning_items` into replayed assistant messages per adapter (Chat Completions carriers and must-echo pad, Anthropic thinking blocks with per-route signature policy, Responses encrypted items).
   - [x] Import validated Python session model configuration as metadata.
   - [ ] Import multimodal content, sidecar-backed snapshots, `anthropic_content_blocks`/`codex_message_items` sidecars, Bedrock issuer stamps, and the remaining session columns (activity and compression state); migrate profile and configuration state.

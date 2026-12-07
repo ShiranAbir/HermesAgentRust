@@ -204,6 +204,8 @@ enum SessionsAction {
         #[arg(long)]
         source: Option<String>,
     },
+    /// Count sessions, messages, sources and database size without loading content.
+    Stats,
 }
 
 #[derive(Subcommand)]
@@ -666,6 +668,30 @@ async fn main() -> Result<()> {
                         id, entry.message_count, source, last_active, title
                     );
                 }
+            }
+        }
+        Action::Sessions {
+            action: SessionsAction::Stats,
+        } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            let stats = tokio::task::spawn_blocking(move || hermes_sqlite::session_stats(&root))
+                .await?
+                .map_err(anyhow::Error::from_boxed)
+                .context("read profile session stats")?;
+            println!("Total sessions: {}", stats.sessions);
+            println!("Total messages: {}", stats.messages);
+            for source in ["cli", "telegram", "discord", "whatsapp", "slack"] {
+                if let Some((_, count)) = stats.sources.iter().find(|(name, _)| name == source)
+                    && *count > 0
+                {
+                    println!("  {source}: {count} sessions");
+                }
+            }
+            if stats.database_bytes > 0 {
+                println!(
+                    "Database size: {:.1} MB",
+                    stats.database_bytes as f64 / 1024.0 / 1024.0
+                );
             }
         }
         Action::Approvals { action } => {

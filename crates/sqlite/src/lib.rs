@@ -89,6 +89,146 @@ pub struct SessionListingEntry {
     pub last_active: f64,
 }
 
+/// Aggregate session/message/source counts for `hermes sessions stats`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionStats {
+    pub sessions: u64,
+    pub messages: u64,
+    /// Non-empty source counts, sorted by source name.
+    pub sources: Vec<(String, u64)>,
+    pub database_bytes: u64,
+}
+
+impl SessionStats {
+    fn empty() -> Self {
+        Self {
+            sessions: 0,
+            messages: 0,
+            sources: Vec::new(),
+            database_bytes: 0,
+        }
+    }
+}
+
+/// Read aggregate counts from an existing Rust profile database without loading message content
+/// or creating a profile/database. Archived and auto-archived sessions are excluded from the
+/// session count when their columns exist; every stored message row is counted.
+pub fn session_stats(root: &Path) -> Result<SessionStats, AdapterError> {
+    let root = match root.canonicalize() {
+        Ok(path) => path,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(SessionStats::empty()),
+        Err(error) => return Err(error.into()),
+    };
+    if !root.is_dir() {
+        return Err(io::Error::other("profile path must be a directory").into());
+    }
+    let db_path = root.join("sessions.sqlite3");
+    match fs::symlink_metadata(&db_path) {
+        Ok(metadata) if metadata.file_type().is_file() => {}
+        Ok(_) => {
+            return Err(io::Error::other("profile session database must be a regular file").into());
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(SessionStats::empty()),
+        Err(error) => return Err(error.into()),
+    }
+    check_local_file(&db_path)?;
+    for suffix in ["-journal", "-wal", "-shm"] {
+        match fs::symlink_metadata(sqlite_sidecar(&db_path, suffix)) {
+            Ok(_) => {
+                return Err(io::Error::other(format!(
+                    "session database has an active SQLite {suffix} sidecar; stats requires a clean snapshot"
+                ))
+                .into());
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let connection = Connection::open_with_flags(
+        &db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    let has_table = |name: &str| -> rusqlite::Result<bool> {
+        connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            [name],
+            |row| row.get(0),
+        )
+    };
+    let columns = |table: &str| -> rusqlite::Result<std::collections::HashSet<String>> {
+        let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+        statement
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect()
+    };
+    let has_messages = has_table("messages")?;
+    let has_metadata = has_table("session_metadata")?;
+    let message_columns = if has_messages {
+        columns("messages")?
+    } else {
+        Default::default()
+    };
+    let metadata_columns = if has_metadata {
+        columns("session_metadata")?
+    } else {
+        Default::default()
+    };
+    let messages = if has_messages {
+        connection.query_row("SELECT COUNT(*) FROM messages", [], |row| {
+            row.get::<_, i64>(0)
+        })? as u64
+    } else {
+        0
+    };
+    let archived_filter =
+        if metadata_columns.contains("archived") && metadata_columns.contains("auto_archived") {
+            " AND COALESCE(archived, 0) = 0 AND COALESCE(auto_archived, 0) = 0"
+        } else {
+            ""
+        };
+    let sessions = if has_metadata {
+        connection.query_row(
+            &format!("SELECT COUNT(*) FROM session_metadata WHERE 1 = 1{archived_filter}"),
+            [],
+            |row| row.get::<_, i64>(0),
+        )? as u64
+    } else if has_messages && message_columns.contains("session_id") {
+        connection.query_row(
+            "SELECT COUNT(DISTINCT session_id) FROM messages",
+            [],
+            |row| row.get::<_, i64>(0),
+        )? as u64
+    } else {
+        0
+    };
+    let mut sources = Vec::new();
+    if has_metadata && metadata_columns.contains("source") {
+        let mut statement = connection.prepare(&format!(
+            "SELECT source, COUNT(*) FROM session_metadata \
+             WHERE source IS NOT NULL{archived_filter} GROUP BY source"
+        ))?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            let (source, count) = row?;
+            if count > 0 {
+                sources.push((source, count as u64));
+            }
+        }
+    }
+    sources.sort_by(|left, right| left.0.cmp(&right.0));
+    let database_bytes = fs::metadata(&db_path)
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    Ok(SessionStats {
+        sessions,
+        messages,
+        sources,
+        database_bytes,
+    })
+}
+
 /// Result of resolving an interactive `/resume` target without acquiring its writer lease.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SessionTargetLookup {
@@ -2751,5 +2891,95 @@ impl SqliteSession {
             })
         })
         .await?
+    }
+}
+
+#[cfg(test)]
+mod stats_tests {
+    use super::*;
+    use rusqlite::params;
+
+    fn create(root: &Path, archived_columns: bool) {
+        let path = root.join("sessions.sqlite3");
+        let connection = Connection::open(&path).unwrap();
+        let archived = if archived_columns {
+            " , archived INTEGER NOT NULL DEFAULT 0, auto_archived INTEGER NOT NULL DEFAULT 0"
+        } else {
+            ""
+        };
+        connection
+            .execute_batch(&format!(
+                "CREATE TABLE messages (
+                    id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, role TEXT NOT NULL,
+                    content TEXT, sequence INTEGER NOT NULL
+                 );
+                 CREATE TABLE session_metadata (
+                    session_id TEXT PRIMARY KEY, source TEXT{archived}
+                 );"
+            ))
+            .unwrap();
+        for (id, source, archived, auto_archived) in [
+            ("a", "cli", 0, 0),
+            ("b", "telegram", 0, 0),
+            ("c", "cli", 0, 0),
+            ("archived", "cli", 1, 0),
+            ("auto", "telegram", 0, 1),
+        ] {
+            let sql = if archived_columns {
+                "INSERT INTO session_metadata(session_id, source, archived, auto_archived) VALUES(?1, ?2, ?3, ?4)"
+            } else {
+                "INSERT INTO session_metadata(session_id, source) VALUES(?1, ?2)"
+            };
+            if archived_columns {
+                connection
+                    .execute(sql, params![id, source, archived, auto_archived])
+                    .unwrap();
+            } else {
+                connection.execute(sql, params![id, source]).unwrap();
+            }
+            connection
+                .execute(
+                    "INSERT INTO messages(session_id, role, content, sequence) VALUES(?1, 'user', 'x', 1)",
+                    [id],
+                )
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn counts_sessions_messages_and_sources() {
+        let temporary = tempfile::tempdir().unwrap();
+        create(temporary.path(), false);
+        let stats = session_stats(temporary.path()).unwrap();
+        assert_eq!(stats.sessions, 5);
+        assert_eq!(stats.messages, 5);
+        assert_eq!(
+            stats.sources,
+            vec![("cli".to_owned(), 3), ("telegram".to_owned(), 2)]
+        );
+        assert!(stats.database_bytes > 0);
+    }
+
+    #[test]
+    fn archived_sessions_are_excluded_when_columns_exist() {
+        let temporary = tempfile::tempdir().unwrap();
+        create(temporary.path(), true);
+        let stats = session_stats(temporary.path()).unwrap();
+        assert_eq!(stats.sessions, 3);
+        assert_eq!(stats.messages, 5);
+        assert_eq!(
+            stats.sources,
+            vec![("cli".to_owned(), 2), ("telegram".to_owned(), 1)]
+        );
+    }
+
+    #[test]
+    fn a_missing_database_is_empty() {
+        let temporary = tempfile::tempdir().unwrap();
+        let stats = session_stats(temporary.path()).unwrap();
+        assert_eq!(stats.sessions, 0);
+        assert_eq!(stats.messages, 0);
+        assert!(stats.sources.is_empty());
+        assert_eq!(stats.database_bytes, 0);
     }
 }

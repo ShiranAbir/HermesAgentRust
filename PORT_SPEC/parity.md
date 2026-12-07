@@ -2489,6 +2489,23 @@ currently shows each stored session row with metadata available in its own
 schema. Listing is not available for the upstream Python database until that
 store is explicitly imported.
 
+## Session stats
+
+Upstream: `hermes_cli/sessions_cmd.py::_cmd_stats` at the pinned commit. Rust:
+`hermes sessions stats`, backed by the read-only `hermes_sqlite::session_stats` query.
+
+Ported: total sessions (excluding `archived`/`auto_archived` rows when those columns exist),
+total stored message rows, per-source session counts for `cli`, `telegram`, `discord`,
+`whatsapp` and `slack` (only non-zero sources print), and database size in MiB. A missing
+database prints zero totals without creating it; journal/WAL/SHM sidecars cause a refusal.
+No message content is selected. Evidence:
+`hermes_sqlite::stats_tests::{counts_sessions_messages_and_sources,archived_sessions_are_excluded_when_columns_exist,a_missing_database_is_empty}`
+and CLI `sessions_stats::{reports_session_message_source_counts_and_size,a_missing_database_reports_zero_without_creating_it}`.
+
+Open gaps: upstream counts through its own session/message repositories (source filtering and
+archived defaults) and formats sizes from its store location; the Rust schema counts stored
+rows directly and does not project lineage.
+
 ## Web tools
 
 Upstream: `tools/web_tools.py`, `web_tools_extract.py`, `web_tools_truncate.py`,
