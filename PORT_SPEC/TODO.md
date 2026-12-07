@@ -230,6 +230,11 @@ upstream tool, command, route and key with its port status.
   - [ ] Port the remaining config gaps: per-version migrations and retired-key removal, managed-scope
     pins, secret references, `${VAR}` expansion, check diagnostics, the live-gateway notification,
     terminal env bridges, scalar-as-one-item list slots, and exact `config show` rendering.
+  - [x] Port `hermes dump` setup summaries: version/OS/profile/home, model and provider, effective
+    terminal backend, API-key presence with optional redacted prefixes, toolsets, MCP servers,
+    memory provider, platforms, cron and skill counts, and user config overrides.
+  - [ ] Port dump's gateway process status, git provenance, credential-pool key detection,
+    shell-versus-`.env` key warnings, and platform/plugin discovery.
   - [x] Resolve credentials and env through the selected profile `.env` (python-dotenv syntax, `.env` beats process env, launch-only keys, profile isolation, no process-env mutation) for all three provider adapters, Firecrawl, the gateway API settings and yolo mode.
   - [ ] Credential gaps: `${VAR}` interpolation, project `.env`, `.op.env`/external secret sources, managed `.env`, credentials in `config.yaml`, remaining raw env reads (terminal timeout, proxies, skills platform).
   - [x] Preserve session parent IDs and timestamps in atomic imports.

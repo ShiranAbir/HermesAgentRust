@@ -6,6 +6,7 @@ mod config_cmd;
 mod cron_list;
 mod cron_run;
 mod cron_tick;
+mod dump_cmd;
 mod gateway;
 mod interactive;
 mod mcp_list;
@@ -147,6 +148,12 @@ enum Action {
         summary: bool,
         #[command(subcommand)]
         action: Option<tools_cmd::ToolsAction>,
+    },
+    /// Dump setup summary for support/debugging.
+    Dump {
+        /// Show redacted API key prefixes instead of just set/not set.
+        #[arg(long)]
+        show_keys: bool,
     },
 }
 
@@ -809,6 +816,10 @@ async fn main() -> Result<()> {
         Action::Tools { summary, action } => {
             let root = profiles.select(cli.profile.as_deref())?;
             tools_cmd::run(&root, action, summary)?;
+        }
+        Action::Dump { show_keys } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            dump_cmd::run(&root, show_keys)?;
         }
     }
 

@@ -1770,6 +1770,19 @@ and regular-file presence for `.env` and `SOUL.md`. It does not open those
 two files. The pinned comparison checks the shared output fields. Provider
 labels, service status, skills, aliases, and distributions remain open.
 
+## Setup dump
+
+`hermes dump` prints a copy-pasteable support summary: package version and target, profile
+name and home, model/provider, the effective terminal backend with a `TERMINAL_ENV` override
+note, API-key presence for the upstream catalog (optionally redacted prefixes with
+`--show-keys`), toolsets, MCP-server count, memory provider, configured platforms, cron job
+counts, skill counts and non-default config overrides. Evidence:
+`dump_cli::{dump_reports_the_supported_setup_fields_without_secrets,
+show_keys_masks_credentials}` and `dump_cmd` unit tests. Upstream source:
+`hermes_cli/dump.py::run_dump` at the pinned commit. Open gaps: gateway process status, git
+provenance, credential-pool key detection, shell-versus-`.env` key warnings, Python/openai
+SDK versions, platform/plugin discovery and redacted fallback-provider projections.
+
 ## Provider registry breadth
 
 The built-in provider registry now carries the upstream chat-completions-compatible

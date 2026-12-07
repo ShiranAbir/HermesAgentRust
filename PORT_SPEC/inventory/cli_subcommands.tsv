@@ -113,7 +113,7 @@ cli:debug delete	cli_subcommand	hermes_cli/subcommands/debug.py	none		upstream h
 cli:debug share	cli_subcommand	hermes_cli/subcommands/debug.py	none		upstream hermes_cli/subcommands/debug.py; needs agent runtime/CLI infra
 cli:desktop	cli_subcommand	hermes_cli/subcommands/gui.py	none		upstream hermes_cli/subcommands/gui.py; needs desktop client
 cli:doctor	cli_subcommand	hermes_cli/subcommands/doctor.py	none		upstream hermes_cli/subcommands/doctor.py; needs config+providers diagnostics
-cli:dump	cli_subcommand	hermes_cli/subcommands/dump.py	none		upstream hermes_cli/subcommands/dump.py; needs agent runtime/CLI infra
+cli:dump	cli_subcommand	hermes_cli/subcommands/dump.py	partial	crates/cli/src/dump_cmd.rs	setup summary, key presence/masking, overrides, cron/skills; gateway status, git provenance and credential-pool keys open
 cli:egress	cli_subcommand	hermes_cli/subcommands/egress.py	none		upstream hermes_cli/subcommands/egress.py; needs exec crate egress policy
 cli:fallback	cli_subcommand	hermes_cli/subcommands/fallback.py	none		upstream hermes_cli/subcommands/fallback.py; needs providers fallback chains
 cli:fallback add	cli_subcommand	hermes_cli/subcommands/fallback.py	none		upstream hermes_cli/subcommands/fallback.py; needs providers fallback chains
