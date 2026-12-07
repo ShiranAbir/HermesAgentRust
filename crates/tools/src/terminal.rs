@@ -16,13 +16,15 @@ use hermes_runtime::ApprovalDecision;
 use hermes_runtime::approval::{ApprovalPrompt, ApprovalRequest, ApprovalScope, SessionApprovals};
 use serde_json::{Map, Value, json};
 
+use hermes_config::terminal::TerminalConfig;
+use hermes_exec::{CommandSpec, ExecBackend, RawOutcome, strip_ansi};
+
 use crate::profile_config;
 use crate::write_file::{self, ApprovalContext};
 
 mod aliases;
 mod allowlist;
 pub mod background;
-mod exec;
 pub mod guard;
 pub mod process;
 
@@ -516,6 +518,22 @@ impl Terminal {
         Verdict::Block(unattended_message(context, &description))
     }
 
+    /// The execution backend `terminal.backend` selects; one this port lacks is an error,
+    /// never a silent fall back to local.
+    async fn backend(&self) -> Result<Arc<dyn ExecBackend>, String> {
+        let profile = self.profile.clone();
+        let name = tokio::task::spawn_blocking(move || {
+            profile_config::read_config(&profile)
+                .ok()
+                .and_then(|source| TerminalConfig::parse(&source).ok())
+                .unwrap_or_default()
+                .backend
+        })
+        .await
+        .unwrap_or_else(|_| TerminalConfig::default().backend);
+        hermes_exec::resolve(&name).map_err(|error| error.to_string())
+    }
+
     async fn mode(&self, context: ApprovalContext) -> UnattendedMode {
         let profile = self.profile.clone();
         let policy = tokio::task::spawn_blocking(move || {
@@ -568,10 +586,21 @@ impl Terminal {
             }
         };
         let cwd = request.workdir.clone().unwrap_or_else(|| self.cwd.clone());
+        let backend = match self.backend().await {
+            Ok(backend) => backend,
+            Err(message) => return error_json(&message, None),
+        };
+        let cwd = backend.map_cwd(&cwd);
         if let Some(options) = &request.background {
-            return self.spawn_background(&request.command, &cwd, options, note);
+            return self.spawn_background(&backend, &request.command, &cwd, options, note);
         }
-        match exec::run(&request.command, &cwd, request.timeout).await {
+        let spec = CommandSpec {
+            command: request.command.clone(),
+            cwd,
+            env: Vec::new(),
+            timeout: request.timeout,
+        };
+        match backend.run(&spec).await {
             Ok(outcome) => finalize(&request.command, outcome, note),
             Err(error) => error_json(
                 &crate::redact::file_line(&format!("Command execution failed: {error}")),
@@ -596,6 +625,7 @@ impl Terminal {
     /// unsupported, as upstream does for a session without async delivery.
     fn spawn_background(
         &self,
+        backend: &Arc<dyn ExecBackend>,
         command: &str,
         cwd: &Path,
         options: &Background,
@@ -607,7 +637,7 @@ impl Terminal {
                 Some("error"),
             );
         }
-        let process = match self.registry.spawn(command, cwd) {
+        let process = match self.registry.spawn(backend, command, cwd) {
             Ok(process) => process,
             Err(error) => {
                 return json!({
@@ -690,17 +720,6 @@ pub fn truncate(text: &str, limit: usize, omitted_extra: usize) -> String {
         thousands(omitted),
         thousands(total)
     )
-}
-
-fn strip_ansi(text: &str) -> String {
-    use std::sync::LazyLock;
-    static ANSI: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(
-            r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]",
-        )
-        .expect("ansi pattern")
-    });
-    ANSI.replace_all(text, "").into_owned()
 }
 
 fn signal_note(code: i64) -> Option<String> {
@@ -798,7 +817,7 @@ fn exit_meaning(command: &str, code: i64) -> Option<String> {
 }
 
 /// Truncate, strip ANSI, redact, and wrap the outcome as upstream's JSON envelope.
-fn finalize(command: &str, outcome: exec::RawOutcome, approval: Option<String>) -> String {
+fn finalize(command: &str, outcome: RawOutcome, approval: Option<String>) -> String {
     let output = truncate(&outcome.output, 50_000, outcome.dropped_chars);
     let output = strip_ansi(&output);
     let output: String = output

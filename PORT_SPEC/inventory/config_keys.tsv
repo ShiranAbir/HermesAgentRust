@@ -191,7 +191,7 @@ config:telemetry.shared_metrics.enabled	config_key	cli-config.yaml.example	none	
 config:telemetry.shared_metrics.endpoint	config_key_commented	cli-config.yaml.example	none		default=https://telemetry.nousresearch.com/v1/telemetry
 config:telemetry.shared_metrics.send	config_key	cli-config.yaml.example	none		default=false
 config:terminal	config_key	cli-config.yaml.example	none		no config reader; terminal tool is local-only and ignores terminal.*; was name-matched only
-config:terminal.backend	config_key	cli-config.yaml.example	none		only the local backend exists (needs exec crate); was name-matched only
+config:terminal.backend	config_key	cli-config.yaml.example	partial	crates/config/src/terminal.rs; crates/exec/src/backend.rs	read by the terminal tool; local implemented, docker/ssh/modal/daytona/vercel_sandbox fail with an explicit "not ported" error and unknown names with upstream's "Unknown environment type"; TERMINAL_ENV bridge not ported
 config:terminal.client_env_passthrough	config_key	cli-config.yaml.example	none		default=[]
 config:terminal.cwd	config_key	cli-config.yaml.example	none		default="."
 config:terminal.docker_mount_cwd_to_workspace	config_key	cli-config.yaml.example	none		default=false

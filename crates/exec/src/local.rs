@@ -1,0 +1,219 @@
+//! The `local` backend (upstream `terminal_backends/local.py`): one process group per command,
+//! killed on timeout, cancellation, or when a pipe holder outlives the shell.
+
+use std::io;
+
+use async_trait::async_trait;
+
+use crate::backend::{CommandSpec, ExecBackend, RawOutcome, Signal, Spawned};
+
+pub struct LocalBackend;
+
+#[cfg(not(unix))]
+fn unsupported() -> io::Error {
+    io::Error::other("the terminal tool is only supported on Unix platforms in this port")
+}
+
+#[async_trait]
+impl ExecBackend for LocalBackend {
+    fn name(&self) -> &'static str {
+        "local"
+    }
+
+    #[cfg(unix)]
+    async fn run(&self, spec: &CommandSpec) -> io::Result<RawOutcome> {
+        unix::run(spec).await
+    }
+
+    #[cfg(not(unix))]
+    async fn run(&self, _spec: &CommandSpec) -> io::Result<RawOutcome> {
+        Err(unsupported())
+    }
+
+    #[cfg(unix)]
+    fn spawn(&self, spec: &CommandSpec) -> io::Result<Spawned> {
+        unix::spawn(spec)
+    }
+
+    #[cfg(not(unix))]
+    fn spawn(&self, _spec: &CommandSpec) -> io::Result<Spawned> {
+        Err(unsupported())
+    }
+
+    #[cfg(unix)]
+    fn signal(&self, pid: u32, signal: Signal) {
+        unix::signal_group(pid, signal);
+    }
+
+    #[cfg(not(unix))]
+    fn signal(&self, _pid: u32, _signal: Signal) {}
+}
+
+#[cfg(unix)]
+mod unix {
+    use std::io;
+    use std::os::unix::process::ExitStatusExt;
+    use std::path::Path;
+    use std::process::Stdio;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use tokio::io::AsyncReadExt;
+    use tokio::process::Command;
+
+    use super::{CommandSpec, RawOutcome, Signal, Spawned};
+    use crate::capture::Collector;
+
+    /// Kills the whole process group when dropped, so a cancelled call leaves no children.
+    struct GroupKill(Option<u32>);
+
+    impl GroupKill {
+        fn kill(&self) {
+            if let Some(pid) = self.0 {
+                signal_group(pid, Signal::Kill);
+            }
+        }
+    }
+
+    impl Drop for GroupKill {
+        fn drop(&mut self) {
+            self.kill();
+        }
+    }
+
+    pub fn signal_group(pid: u32, signal: Signal) {
+        if let Some(pid) = i32::try_from(pid)
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+        {
+            let signal = match signal {
+                Signal::Term => rustix::process::Signal::TERM,
+                Signal::Kill => rustix::process::Signal::KILL,
+            };
+            let _ = rustix::process::kill_process_group(pid, signal);
+        }
+    }
+
+    fn shell() -> &'static str {
+        if Path::new("/bin/bash").exists() {
+            "/bin/bash"
+        } else {
+            "/bin/sh"
+        }
+    }
+
+    fn command(spec: &CommandSpec) -> Command {
+        let mut command = Command::new(shell());
+        command
+            .arg("-c")
+            .arg(&spec.command)
+            .current_dir(&spec.cwd)
+            .envs(spec.env.iter().map(|(key, value)| (key, value)))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true);
+        command
+    }
+
+    pub fn exit_code(status: std::process::ExitStatus) -> i64 {
+        status
+            .code()
+            .map(i64::from)
+            .or_else(|| status.signal().map(|signal| -i64::from(signal)))
+            .unwrap_or(-1)
+    }
+
+    pub fn spawn(spec: &CommandSpec) -> io::Result<Spawned> {
+        let mut child = command(spec).spawn()?;
+        let pid = child.id().unwrap_or(0);
+        let stdout = child
+            .stdout
+            .take()
+            .map(|stream| Box::new(stream) as Box<dyn tokio::io::AsyncRead + Send + Unpin>);
+        let stderr = child
+            .stderr
+            .take()
+            .map(|stream| Box::new(stream) as Box<dyn tokio::io::AsyncRead + Send + Unpin>);
+        Ok(Spawned {
+            pid,
+            stdout,
+            stderr,
+            exit: Box::pin(async move {
+                match child.wait().await {
+                    Ok(status) => Ok(exit_code(status)),
+                    Err(_) => Ok(-1),
+                }
+            }),
+        })
+    }
+
+    pub async fn run(spec: &CommandSpec) -> io::Result<RawOutcome> {
+        let timeout = spec.timeout;
+        let mut child = command(spec).spawn()?;
+        let group = GroupKill(child.id());
+        let collector = Arc::new(Mutex::new(Collector::default()));
+        let mut readers = Vec::new();
+        if let Some(stdout) = child.stdout.take() {
+            readers.push(tokio::spawn(read(stdout, Arc::clone(&collector))));
+        }
+        if let Some(stderr) = child.stderr.take() {
+            readers.push(tokio::spawn(read(stderr, Arc::clone(&collector))));
+        }
+        let waited = tokio::time::timeout(Duration::from_secs(timeout), child.wait()).await;
+        let (exit, suffix) = match waited {
+            Ok(status) => (exit_code(status?), String::new()),
+            Err(_) => {
+                group.kill();
+                let _ = child.wait().await;
+                (124, format!("\n[Command timed out after {timeout}s]"))
+            }
+        };
+        // The shell exited; let the pipes drain, then kill any group member still holding them.
+        let drained = tokio::time::timeout(Duration::from_millis(500), async {
+            for reader in &mut readers {
+                let _ = reader.await;
+            }
+        })
+        .await;
+        if drained.is_err() {
+            group.kill();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            for reader in &readers {
+                reader.abort();
+            }
+        }
+        let (output, dropped_chars) = collector
+            .lock()
+            .map_err(|_| io::Error::other("output collector poisoned"))?
+            .render(&suffix);
+        // Leave a clean group behind only when pipes closed normally: the group id may be reused.
+        let mut group = group;
+        if drained.is_ok() {
+            group.0 = None;
+        }
+        Ok(RawOutcome {
+            output,
+            exit_code: exit,
+            dropped_chars,
+        })
+    }
+
+    async fn read<R: tokio::io::AsyncRead + Unpin>(
+        mut stream: R,
+        collector: Arc<Mutex<Collector>>,
+    ) {
+        let mut buffer = vec![0u8; 8192];
+        loop {
+            match stream.read(&mut buffer).await {
+                Ok(0) | Err(_) => break,
+                Ok(count) => {
+                    if let Ok(mut collector) = collector.lock() {
+                        collector.push(&buffer[..count]);
+                    }
+                }
+            }
+        }
+    }
+}

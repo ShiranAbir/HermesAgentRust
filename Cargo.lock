@@ -697,6 +697,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "hermes-exec"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "regex",
+ "rustix",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "hermes-gateway"
 version = "0.1.0"
 dependencies = [
@@ -793,13 +806,13 @@ dependencies = [
  "globset",
  "hermes-config",
  "hermes-contracts",
+ "hermes-exec",
  "hermes-runtime",
  "hermes-sqlite",
  "libc",
  "regex",
  "reqwest",
  "rusqlite",
- "rustix",
  "saphyr",
  "saphyr-parser",
  "serde",
