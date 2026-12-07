@@ -2553,11 +2553,11 @@ retry time and abandons at the three-attempt cap; due rows are ordered oldest fi
 `attempting` by a dead gateway are recovered as `failed` with a retry time; stale rows expire
 to `abandoned` and old delivered/abandoned rows are pruned. Evidence:
 `delivery_ledger::tests::{records_attempts_and_delivers,failures_retry_and_abandon_at_the_cap,
-due_rows_respect_the_retry_time_and_order,interrupted_rows_are_recovered_and_stale_rows_expire}`.
+due_rows_respect_the_retry_time_and_order,interrupted_rows_are_recovered_and_stale_rows_expire}`; `delivery::tests::ledgered_delivery_records_success_and_failure` covers the router recording obligation, attempt and delivered/failed outcomes.
 
 Open gaps: upstream owner-pid and process-start liveness, coordination claims, redelivery
 markers (`Recovered reply`, reconnect and flood), backoff tiers, flood-control retry parsing and
-wiring the `DeliveryRouter` to this store.
+the redelivery policy on top of the router wiring.
 
 ## Terminal config
 

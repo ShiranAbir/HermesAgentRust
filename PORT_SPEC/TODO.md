@@ -396,8 +396,8 @@ upstream tool, command, route and key with its port status.
   - [x] Port the durable delivery-obligation ledger store (`SqliteDeliveryLedger`):
     pending → attempting → delivered/failed/abandoned rows, the attempt cap, retry times,
     interrupted-row recovery and stale/terminal pruning. Owner-pid liveness, coordination
-    claims, redelivery markers and backoff timers remain open, and the router is not wired to
-    the store yet.
+    claims, redelivery markers and backoff timers remain open; the router now records each
+    attempt through `deliver_with`.
   - [x] Port the transport-independent delivery chunker in `hermes-gateway` (`chunking`)
     (`gateway/platforms/base_chunking.py` and its helpers): fence close/reopen with the
     language tag, retreat out of inline code spans and open Markdown links, move a table

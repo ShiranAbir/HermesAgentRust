@@ -3,6 +3,8 @@
 //! router reports every non-local target as failed without touching any platform, and the
 //! ledger types are record shapes only (no store).
 
+use hermes_sqlite::SqliteDeliveryLedger;
+
 use crate::platform::{PlatformId, SessionSource};
 
 /// One delivery destination: `origin`, `local`, `<platform>` (home channel) or
@@ -133,31 +135,79 @@ pub struct DeliveryLedgerRecord {
     pub next_attempt_at: Option<f64>,
 }
 
-/// Routes content to targets. Outbound transports are not implemented, so this refuses
-/// every non-local target.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct DeliveryRouter;
-
 pub const OUTBOUND_DISABLED: &str = "outbound delivery is disabled";
 
+/// Routes content to targets. Outbound transports are not implemented, so the default router
+/// refuses every non-local target; when a ledger is configured, every attempt is recorded there.
+#[derive(Default)]
+pub struct DeliveryRouter {
+    ledger: Option<SqliteDeliveryLedger>,
+}
+
 impl DeliveryRouter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record every attempt in the profile's durable delivery ledger.
+    pub fn with_ledger(ledger: SqliteDeliveryLedger) -> Self {
+        Self {
+            ledger: Some(ledger),
+        }
+    }
+
+    /// Refuse every target, recording each attempt when a ledger is configured.
     pub fn deliver(&self, targets: &[DeliveryTarget]) -> Vec<DeliveryResult> {
+        self.deliver_with(targets, refused, now())
+    }
+
+    /// Deliver through `send`, recording the obligation, attempt and outcome transitions.
+    pub fn deliver_with(
+        &self,
+        targets: &[DeliveryTarget],
+        send: impl Fn(&DeliveryTarget) -> DeliveryResult,
+        now: f64,
+    ) -> Vec<DeliveryResult> {
         targets
             .iter()
             .map(|target| {
-                let error = match &target.unknown_platform {
-                    Some(raw) => format!("unknown_platform: {raw}"),
-                    None => OUTBOUND_DISABLED.to_owned(),
-                };
-                DeliveryResult {
-                    target: target.to_target_string(),
-                    success: false,
-                    message_id: None,
-                    error: Some(error),
+                let id = format!("delivery-{}", uuid::Uuid::new_v4());
+                if let Some(ledger) = &self.ledger {
+                    let _ = ledger.record(&id, &target.to_target_string(), None, now);
+                    let _ = ledger.mark_attempting(&id, now);
                 }
+                let result = send(target);
+                if let Some(ledger) = &self.ledger {
+                    if result.success {
+                        let _ = ledger.mark_delivered(&id, now);
+                    } else {
+                        let error = result.error.as_deref().unwrap_or("delivery failed");
+                        let _ = ledger.mark_failed(&id, error, Some(now + 30.0), now);
+                    }
+                }
+                result
             })
             .collect()
     }
+}
+
+fn refused(target: &DeliveryTarget) -> DeliveryResult {
+    let error = match &target.unknown_platform {
+        Some(raw) => format!("unknown_platform: {raw}"),
+        None => OUTBOUND_DISABLED.to_owned(),
+    };
+    DeliveryResult {
+        target: target.to_target_string(),
+        success: false,
+        message_id: None,
+        error: Some(error),
+    }
+}
+
+fn now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |elapsed| elapsed.as_secs_f64())
 }
 
 #[cfg(test)]
@@ -211,9 +261,52 @@ mod tests {
             DeliveryTarget::parse("telegram:1", None, known),
             DeliveryTarget::parse("nope", None, known),
         ];
-        let results = DeliveryRouter.deliver(&targets);
+        let results = DeliveryRouter::new().deliver(&targets);
         assert!(results.iter().all(|result| !result.success));
         assert_eq!(results[0].error.as_deref(), Some(OUTBOUND_DISABLED));
         assert_eq!(results[1].error.as_deref(), Some("unknown_platform: nope"));
+    }
+    #[test]
+    fn ledgered_delivery_records_success_and_failure() {
+        let temporary = tempfile::tempdir().unwrap();
+        let ledger = SqliteDeliveryLedger::open(temporary.path().to_owned());
+        let router = DeliveryRouter::with_ledger(ledger.clone());
+        let targets = vec![
+            DeliveryTarget::parse("telegram:1", None, known),
+            DeliveryTarget::parse("nope:1", None, known),
+        ];
+        let results = router.deliver_with(
+            &targets,
+            |target| {
+                if target.unknown_platform.is_some() {
+                    DeliveryResult {
+                        target: target.to_target_string(),
+                        success: false,
+                        message_id: None,
+                        error: Some("unknown platform".into()),
+                    }
+                } else {
+                    DeliveryResult {
+                        target: target.to_target_string(),
+                        success: true,
+                        message_id: Some("m1".into()),
+                        error: None,
+                    }
+                }
+            },
+            100.0,
+        );
+        assert!(results[0].success);
+        assert!(!results[1].success);
+
+        let rows = ledger.list().unwrap();
+        assert_eq!(rows.len(), 2);
+        let delivered = rows.iter().find(|row| row.target == "telegram:1").unwrap();
+        assert_eq!(delivered.state, hermes_sqlite::DeliveryState::Delivered);
+        assert_eq!(delivered.attempts, 1);
+        let failed = rows.iter().find(|row| row.target == "nope:1").unwrap();
+        assert_eq!(failed.state, hermes_sqlite::DeliveryState::Failed);
+        assert_eq!(failed.last_error.as_deref(), Some("unknown platform"));
+        assert_eq!(failed.next_attempt_at, Some(130.0));
     }
 }

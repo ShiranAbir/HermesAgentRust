@@ -229,6 +229,17 @@ impl SqliteDeliveryLedger {
             .map_err(AdapterError::from)
     }
 
+    /// Every stored row, oldest first.
+    pub fn list(&self) -> Result<Vec<DeliveryLedgerRecord>, AdapterError> {
+        let Some(connection) = self.existing()? else {
+            return Ok(Vec::new());
+        };
+        let mut statement = connection.prepare(&format!("{SELECT} ORDER BY created_at ASC"))?;
+        let rows = statement.query_map([], record)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(AdapterError::from)
+    }
+
     /// One row by id.
     pub fn get(&self, id: &str) -> Result<Option<DeliveryLedgerRecord>, AdapterError> {
         let Some(connection) = self.existing()? else {
