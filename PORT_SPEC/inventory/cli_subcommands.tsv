@@ -52,7 +52,7 @@ cli:auth remove	cli_subcommand	hermes_cli/subcommands/auth.py	none		upstream her
 cli:auth reset	cli_subcommand	hermes_cli/subcommands/auth.py	none		upstream hermes_cli/subcommands/auth.py; needs providers auth flows
 cli:auth status	cli_subcommand	hermes_cli/subcommands/auth.py	none		upstream hermes_cli/subcommands/auth.py; needs providers auth flows
 cli:auth upgrade	cli_subcommand	hermes_cli/subcommands/auth.py	none		upstream hermes_cli/subcommands/auth.py; needs providers auth flows
-cli:backup	cli_subcommand	hermes_cli/subcommands/backup.py	none		upstream hermes_cli/subcommands/backup.py; needs sqlite/config backup
+cli:backup	cli_subcommand	hermes_cli/subcommands/backup.py	partial	crates/cli/src/backup_cmd.rs	quick state snapshots with manifest, staging, labels and pruning; full zip backup and restore remain open
 cli:browse	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
 cli:browser	cli_subcommand	hermes_cli/subcommands/browser.py	none		upstream hermes_cli/subcommands/browser.py; needs browser stack
 cli:browser close-profile	cli_subcommand	hermes_cli/subcommands/browser.py	none		upstream hermes_cli/subcommands/browser.py; needs browser stack

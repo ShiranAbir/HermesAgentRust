@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod backup_cmd;
 mod compaction;
 mod completion;
 mod config_cmd;
@@ -157,6 +158,21 @@ enum Action {
         /// Show redacted API key prefixes instead of just set/not set.
         #[arg(long)]
         show_keys: bool,
+    },
+    /// Back up the profile's state files.
+    Backup {
+        /// Output path for a full zip backup (not ported yet).
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Quick snapshot of critical state files.
+        #[arg(short, long)]
+        quick: bool,
+        /// Label for a quick snapshot.
+        #[arg(short, long)]
+        label: Option<String>,
+        /// Keep this many older full backups (default 3).
+        #[arg(short, long, default_value_t = 3)]
+        keep: usize,
     },
     /// Show status of all components.
     Status {
@@ -910,6 +926,19 @@ async fn main() -> Result<()> {
         Action::Tools { summary, action } => {
             let root = profiles.select(cli.profile.as_deref())?;
             tools_cmd::run(&root, action, summary)?;
+        }
+        Action::Backup {
+            output,
+            quick,
+            label,
+            keep,
+        } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            if quick {
+                backup_cmd::quick(&root, label.as_deref())?;
+            } else {
+                backup_cmd::full(&root, output, keep)?;
+            }
         }
         Action::Status { full, deep } => {
             let root = profiles.select(cli.profile.as_deref())?;

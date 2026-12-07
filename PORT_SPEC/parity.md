@@ -2595,6 +2595,26 @@ Open gaps: gateway process liveness and pid state, auth-provider/OAuth sections,
 gateway, apikey-provider detail rows, platform connection probes, the footer, config drift and
 deep connectivity probes.
 
+## Backup snapshot
+
+Upstream: `hermes_cli/backup.py` (`create_quick_snapshot`, `_QUICK_STATE_FILES`,
+`run_quick_backup`) and `hermes_cli/subcommands/backup.py` at the pinned commit. Rust:
+`hermes backup --quick` in `crates/cli/src/backup_cmd.rs`.
+
+Ported: timestamped snapshot directories under `state-snapshots/`, copying the Rust profile's
+critical files (`sessions.sqlite3`, `config.yaml`, `.env`, `cron/jobs.json`), a size manifest,
+atomic staging and publication, label collisions with a numeric suffix, sidecar refusal for
+SQLite stores, and pruning beyond the quick retention limit. Evidence:
+`backup_cmd::tests::{quick_snapshot_copies_files_and_writes_a_manifest,
+labels_collide_into_a_suffix_and_prune_keeps_the_newest,pruning_deletes_old_directories,
+no_state_files_reports_empty_without_publishing}` and CLI
+`backup_cli::{quick_snapshot_copies_state_files,labels_collide_into_a_suffix,
+sidecars_and_the_unported_full_backup_fail_with_actionable_text}`.
+
+Open gaps: the full zip backup, restore, `--output` handling, the broader upstream state-file
+list (auth.json, gateway/pairing stores, kanban, projects and response stores), SQLite backup()
+copying instead of a plain file copy, and snapshot restore from the CLI.
+
 ## Web tools
 
 Upstream: `tools/web_tools.py`, `web_tools_extract.py`, `web_tools_truncate.py`,

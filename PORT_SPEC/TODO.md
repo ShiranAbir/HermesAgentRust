@@ -251,6 +251,10 @@ upstream tool, command, route and key with its port status.
     profile-name completion after `-p`/`--profile` and for profile actions that take a name.
     The profile directory is the upstream `~/.hermes/profiles` default; the selected Rust
     state directory is an open gap.
+  - [x] Port `hermes backup --quick`: timestamped state snapshots under `state-snapshots/`
+    with config.yaml, .env, sessions.sqlite3 and cron/jobs.json, a size manifest, atomic
+    staging, label collisions and pruning beyond the quick retention limit. The full zip
+    backup and snapshot restore remain open.
   - [x] Port `hermes status`: the one-screen summary (model, provider, authenticated providers,
     gateway, platforms, jobs) and the environment, terminal, API-key, platform, cron and session
     sections; `--full`/`--deep` print every ported section. Gateway process liveness, auth
