@@ -1791,7 +1791,10 @@ addressed block lines so comments and top-level key order survive, then
 re-parses and verifies the effective value before replacing the file.
 Credential-shaped keys write the profile `.env` instead, preserving its comments.
 `unset` removes the addressed leaf and its nested block. `check` reports missing
-optional environment variables and schema keys. Upstream sources:
+optional environment variables and schema keys. `migrate` fills missing
+`DEFAULT_CONFIG` keys with their defaults, preserves comments, stamps the latest
+`_config_version`, reports missing optional environment variables and refuses a file written by
+a newer build. Upstream sources:
 `hermes_cli/subcommands/config.py`, `hermes_cli/config.py` (`config_command`,
 `get_config_value`, `set_config_value`, `unset_config_value`, `_split_key_path`,
 `_get_nested`, `_set_nested`, `_unset_nested`, `_coerce_config_set_value`),
@@ -1802,8 +1805,9 @@ set_get_and_unset_nested_keys_preserve_comments,
 structured_literals_and_json_output_round_trip, credentials_are_masked_unless_raw,
 environment_settings_route_to_the_profile_env_file,
 bare_model_redirects_and_sections_need_force,
-check_lists_missing_optional_env_and_schema_keys, migrate_is_explicitly_unported}`.
-Open gaps: `config migrate` and config version stamping, managed-scope pins,
+check_lists_missing_optional_env_and_schema_keys,
+migrate_fills_missing_schema_keys_and_stamps_the_version}`.
+Open gaps: per-version migrations and retired-key removal, managed-scope pins,
 secret references, `${VAR}` expansion, env routing beyond credential-shaped
 names, terminal env bridges, the live-gateway notification, check diagnostics,
 scalar-as-one-item list slots, fresh-file boilerplate on `edit`, and exact

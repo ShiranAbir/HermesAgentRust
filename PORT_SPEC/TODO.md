@@ -219,9 +219,12 @@ upstream tool, command, route and key with its port status.
     greedy literal key navigation, comment-preserving nested block edits, scalar and
     structured-literal coercion, list/mapping shape guards, credential masking (`--raw` opt-out),
     credential-shaped `.env` routing, bare `model` redirection and `--force` section replacement.
-  - [ ] Port `hermes config migrate`, managed-scope pins, secret references, `${VAR}` expansion,
-    config version stamping and check diagnostics, the live-gateway notification, terminal env
-    bridges, scalar-as-one-item list slots, and exact `config show` rendering.
+  - [x] Port `hermes config migrate` schema filling: add missing `DEFAULT_CONFIG` keys with their
+    defaults, preserve comments, stamp `_config_version`, report missing optional environment
+    variables, and refuse a file written by a newer build.
+  - [ ] Port the remaining config gaps: per-version migrations and retired-key removal, managed-scope
+    pins, secret references, `${VAR}` expansion, check diagnostics, the live-gateway notification,
+    terminal env bridges, scalar-as-one-item list slots, and exact `config show` rendering.
   - [x] Resolve credentials and env through the selected profile `.env` (python-dotenv syntax, `.env` beats process env, launch-only keys, profile isolation, no process-env mutation) for all three provider adapters, Firecrawl, the gateway API settings and yolo mode.
   - [ ] Credential gaps: `${VAR}` interpolation, project `.env`, `.op.env`/external secret sources, managed `.env`, credentials in `config.yaml`, remaining raw env reads (terminal timeout, proxies, skills platform).
   - [x] Preserve session parent IDs and timestamps in atomic imports.

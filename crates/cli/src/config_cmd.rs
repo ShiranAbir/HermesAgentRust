@@ -96,12 +96,7 @@ pub fn run(root: &Path, action: ConfigAction) -> Result<()> {
             Ok(())
         }
         ConfigAction::Check => check(root),
-        ConfigAction::Migrate => {
-            bail!(
-                "`hermes config migrate` is not ported yet: it adds missing schema keys and bumps \
-                 the config version stamp, which needs the upstream migration tables."
-            )
-        }
+        ConfigAction::Migrate => migrate(root),
     }
 }
 
@@ -445,6 +440,96 @@ fn check(root: &Path) -> Result<()> {
         println!();
         println!("  {} new config option(s) available", missing.len());
         println!("    Run 'hermes config migrate' to add them");
+    }
+    println!();
+    Ok(())
+}
+
+/// Upstream `hermes config migrate`: add missing schema keys with their defaults, stamp the
+/// latest config version, and report missing environment variables. Retired-key removal,
+/// per-version transformations and interactive required-key prompts remain gaps.
+fn migrate(root: &Path) -> Result<()> {
+    println!();
+    println!("\u{1f504} Checking configuration for updates...");
+    let raw = read_config(root)?;
+    let user = doc::parse_document(&raw)?;
+    let latest = doc::get_path(doc::defaults(), "_config_version")?
+        .and_then(Value::as_i64)
+        .unwrap_or(1);
+    let current = doc::get_path(&user, "_config_version")?
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    if current > latest {
+        println!(
+            "  config.yaml is at version {current}, written by a newer Hermes (this build knows up to {latest})."
+        );
+        println!("  No migration runs on it.");
+        return Ok(());
+    }
+
+    let missing = missing_config_paths(doc::defaults(), &user, Vec::new());
+    let mut updated = raw.clone();
+    let mut added = 0;
+    let mut warnings = Vec::new();
+    for path in &missing {
+        if path == "_config_version" {
+            continue;
+        }
+        let Some(value) = doc::get_path(doc::defaults(), path)? else {
+            continue;
+        };
+        match doc::set_text(&updated, path, value, false) {
+            Ok(next) => {
+                updated = next;
+                added += 1;
+            }
+            Err(error) => warnings.push(format!("{path}: {error}")),
+        }
+    }
+    let version = Value::Number(latest.into());
+    updated = doc::set_text(&updated, "_config_version", &version, false)
+        .context("stamp the config version")?;
+
+    if added == 0 && current >= latest {
+        println!("  \u{2713} Configuration is up to date!");
+        println!();
+        return Ok(());
+    }
+    if current < latest {
+        println!("  Config version: {current} \u{2192} {latest}");
+    }
+    if added > 0 {
+        println!("\n  {added} new config option(s) were added with defaults");
+    }
+    write_config(root, &updated)?;
+    println!();
+    println!("  \u{2713} Configuration updated!");
+    for warning in &warnings {
+        println!("  \u{26a0}\u{fe0f}  {warning}");
+    }
+
+    let env = ProfileEnv::load(root);
+    let optional = doc::optional_env()
+        .as_object()
+        .context("generated optional env catalog must be a mapping")?;
+    let missing_env: Vec<&String> = optional
+        .keys()
+        .filter(|name| {
+            env.resolve(name, |name| std::env::var(name).ok())
+                .is_none_or(|value| value.trim().is_empty())
+        })
+        .collect();
+    if !missing_env.is_empty() {
+        println!(
+            "\n  \u{2139}\u{fe0f}  {} optional API key(s) not configured:",
+            missing_env.len()
+        );
+        for name in missing_env.iter().take(12) {
+            println!("     \u{2022} {name}");
+        }
+        if missing_env.len() > 12 {
+            println!("     \u{2022} \u{2026} and {} more", missing_env.len() - 12);
+        }
     }
     println!();
     Ok(())

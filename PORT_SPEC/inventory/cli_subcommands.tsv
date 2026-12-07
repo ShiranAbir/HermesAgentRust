@@ -77,7 +77,7 @@ cli:config check	cli_subcommand	hermes_cli/subcommands/config.py	partial	crates/
 cli:config edit	cli_subcommand	hermes_cli/subcommands/config.py	partial	crates/cli/src/config_cmd.rs	opens $EDITOR/$VISUAL or nano/vim/vi/code/notepad; fresh-file boilerplate open
 cli:config env-path	cli_subcommand	hermes_cli/subcommands/config.py	partial	crates/cli/src/config_cmd.rs	prints selected profile .env path
 cli:config get	cli_subcommand	hermes_cli/subcommands/config.py	partial	crates/cli/src/config_cmd.rs	DEFAULT_CONFIG merge, escaped-dot/greedy keys, masking and --raw
-cli:config migrate	cli_subcommand	hermes_cli/subcommands/config.py	none		explicitly refused until migration tables are ported
+cli:config migrate	cli_subcommand	hermes_cli/subcommands/config.py	partial	crates/cli/src/config_cmd.rs	schema fill + version stamp + missing env report; per-version migrations, retired-key removal and interactive required-key prompts open
 cli:config path	cli_subcommand	hermes_cli/subcommands/config.py	partial	crates/cli/src/config_cmd.rs	prints selected profile config.yaml path
 cli:config set	cli_subcommand	hermes_cli/subcommands/config.py	partial	crates/cli/src/config_cmd.rs	nested comment-preserving writer, coercion, shape guards, .env routing, bare model and --force
 cli:config show	cli_subcommand	hermes_cli/subcommands/config.py	partial	crates/cli/src/config_cmd.rs	model/display/terminal/compression/paths summary; exact rendering open

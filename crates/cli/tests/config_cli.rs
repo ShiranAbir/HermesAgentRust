@@ -230,11 +230,27 @@ fn check_lists_missing_optional_env_and_schema_keys() {
 }
 
 #[test]
-fn migrate_is_explicitly_unported() {
+fn migrate_fills_missing_schema_keys_and_stamps_the_version() {
     let temp = TempDir::new().unwrap();
     let state = temp.path().join("home");
-    seed(&state);
+    let profile = seed(&state);
+
     let output = cli(&state, &["migrate"]);
-    assert!(!output.status.success());
-    assert!(stderr(&output).contains("not ported yet"));
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stdout(&output).contains("Configuration updated"),
+        "{}",
+        stdout(&output)
+    );
+
+    let text = std::fs::read_to_string(profile.join("config.yaml")).unwrap();
+    assert!(text.contains("_config_version: 56"), "{text}");
+    assert!(text.contains("terminal:"), "{text}");
+    assert!(text.contains("provider: test"), "{text}");
+    assert!(text.contains("# TOP COMMENT"), "{text}");
+    assert!(text.contains("# pinned"), "{text}");
+
+    let again = cli(&state, &["migrate"]);
+    assert!(again.status.success(), "{}", stderr(&again));
+    assert!(stdout(&again).contains("up to date"), "{}", stdout(&again));
 }
