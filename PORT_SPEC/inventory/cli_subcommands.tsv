@@ -298,7 +298,7 @@ cli:skin set	cli_subcommand	hermes_cli/subcommands/skin.py	none		upstream hermes
 cli:skin use	cli_subcommand	hermes_cli/subcommands/skin.py	none		upstream hermes_cli/subcommands/skin.py; needs agent runtime/CLI infra
 cli:slack	cli_subcommand	hermes_cli/subcommands/slack.py	none		upstream hermes_cli/subcommands/slack.py; needs platforms crate
 cli:slack manifest	cli_subcommand	hermes_cli/subcommands/slack.py	none		upstream hermes_cli/subcommands/slack.py; needs platforms crate
-cli:status	cli_subcommand	hermes_cli/subcommands/status.py	none		upstream hermes_cli/subcommands/status.py; needs agent runtime/CLI infra
+cli:status	cli_subcommand	hermes_cli/subcommands/status.py	partial	crates/cli/src/status_cmd.rs	summary plus environment/terminal/API-key/platform/cron/session sections; gateway liveness, auth providers and deep probes remain open
 cli:tools	cli_subcommand	hermes_cli/subcommands/tools.py	partial	crates/cli/src/tools_cmd.rs	registry-backed list/enable/disable and summary; interactive UI, post-setup and platform restrictions open
 cli:tools disable	cli_subcommand	hermes_cli/subcommands/tools.py	partial	crates/cli/src/tools_cmd.rs	registry-backed list/enable/disable and summary; interactive UI, post-setup and platform restrictions open
 cli:tools enable	cli_subcommand	hermes_cli/subcommands/tools.py	partial	crates/cli/src/tools_cmd.rs	registry-backed list/enable/disable and summary; interactive UI, post-setup and platform restrictions open

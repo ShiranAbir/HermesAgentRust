@@ -15,6 +15,7 @@ mod profiles;
 mod save_transcript;
 mod slash;
 mod slash_registry;
+mod status_cmd;
 mod tools_cmd;
 
 use std::io::{self, Write};
@@ -156,6 +157,15 @@ enum Action {
         /// Show redacted API key prefixes instead of just set/not set.
         #[arg(long)]
         show_keys: bool,
+    },
+    /// Show status of all components.
+    Status {
+        /// Show every section instead of the one-screen summary.
+        #[arg(long, alias = "all")]
+        full: bool,
+        /// Run deep checks (implies --full).
+        #[arg(long)]
+        deep: bool,
     },
     /// View and filter profile log files.
     Logs {
@@ -900,6 +910,10 @@ async fn main() -> Result<()> {
         Action::Tools { summary, action } => {
             let root = profiles.select(cli.profile.as_deref())?;
             tools_cmd::run(&root, action, summary)?;
+        }
+        Action::Status { full, deep } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            status_cmd::run(&root, full, deep)?;
         }
         Action::Logs {
             log_name,

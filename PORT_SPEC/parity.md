@@ -2578,6 +2578,23 @@ SSH and Modal backends; `process_wait_auto_notify` awaits the wait/poll notifica
 `TERMINAL_ENV` bridge and the remaining `terminal.*` keys (`temp_dir`, `env_passthrough`,
 `modal_mode`, `degraded_mode`, grace and oneshot waits) remain open.
 
+## Status command
+
+Upstream: `hermes_cli/status.py` (`show_status`, `_render_summary`, `_SECTIONS`) and
+`hermes_cli/subcommands/status.py` at the pinned commit. Rust: `hermes status` in
+`crates/cli/src/status_cmd.rs`.
+
+Ported: the banner and one-screen summary (model, provider, authenticated provider names from
+key presence, gateway, configured platforms, cron jobs), plus `--full` sections for the
+environment, terminal backend/timeout/cwd, the API-key catalog, platforms, cron and session
+counts/size; `--deep` implies `--full` and reports that probes are not ported. Evidence:
+`status_cli::{summary_reports_model_providers_platforms_and_jobs,
+full_report_adds_environment_terminal_keys_and_sessions,deep_marks_the_unported_probes}`.
+
+Open gaps: gateway process liveness and pid state, auth-provider/OAuth sections, the Nous tool
+gateway, apikey-provider detail rows, platform connection probes, the footer, config drift and
+deep connectivity probes.
+
 ## Web tools
 
 Upstream: `tools/web_tools.py`, `web_tools_extract.py`, `web_tools_truncate.py`,

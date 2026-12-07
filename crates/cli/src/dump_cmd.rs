@@ -15,7 +15,7 @@ use serde_json::Value;
 
 use crate::profiles::read_config;
 
-const API_KEYS: [(&str, &str); 28] = [
+pub(crate) const API_KEYS: [(&str, &str); 28] = [
     ("OPENROUTER_API_KEY", "openrouter"),
     ("OPENAI_API_KEY", "openai"),
     ("ANTHROPIC_API_KEY", "anthropic"),
@@ -46,7 +46,7 @@ const API_KEYS: [(&str, &str); 28] = [
     ("GITHUB_TOKEN", "github"),
 ];
 
-const PLATFORM_ENV: [(&str, &str); 9] = [
+pub(crate) const PLATFORM_ENV: [(&str, &str); 9] = [
     ("telegram", "TELEGRAM_BOT_TOKEN"),
     ("discord", "DISCORD_BOT_TOKEN"),
     ("slack", "SLACK_BOT_TOKEN"),
@@ -250,7 +250,7 @@ fn config_overrides(user: &Value) -> Vec<(String, String)> {
         .collect()
 }
 
-fn cron_summary(root: &Path) -> String {
+pub(crate) fn cron_summary(root: &Path) -> String {
     let path = root.join("cron").join("jobs.json");
     let Ok(text) = fs::read_to_string(path) else {
         return "0".to_owned();
@@ -268,7 +268,7 @@ fn cron_summary(root: &Path) -> String {
     format!("{active} active / {} total", jobs.len())
 }
 
-fn skill_count(root: &Path) -> usize {
+pub(crate) fn skill_count(root: &Path) -> usize {
     count_skill_files(&root.join("skills"))
 }
 
