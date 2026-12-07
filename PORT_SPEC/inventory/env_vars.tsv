@@ -12,9 +12,9 @@ env:ALPHA_VANTAGE_KEY	env_var	optional-skills/finance/stocks/scripts/stocks_clie
 env:ANTHROPIC_API_KEY	env_var	optional-skills/security/godmode/scripts/auto_jailbreak.py	partial	crates/cli/src/auxiliary.rs	aux client credential lookup only (cli/src/auxiliary.rs); no pool/fallback chain
 env:API_BASE_URL	env_var	optional-skills/mcp/fastmcp/templates/api_wrapper.py	none		
 env:API_SERVER_CORS_ORIGINS	env_var	gateway/config_env.py (+1 more)	none		
-env:API_SERVER_HOST	env_var	gateway/platforms/api_server.py (+2 more)	partial	crates/cli/src/gateway.rs	gateway bind host; tests cli/tests/gateway*.rs; API server only
-env:API_SERVER_KEY	env_var	gateway/config_env.py (+3 more)	partial	crates/cli/src/gateway.rs	gateway bearer auth; tests cli/tests/gateway*.rs
-env:API_SERVER_PORT	env_var	gateway/platforms/api_server.py (+1 more)	partial	crates/cli/src/gateway.rs	gateway bind port; tests cli/tests/gateway*.rs
+env:API_SERVER_HOST	env_var	gateway/platforms/api_server.py (+2 more)	partial	crates/gateway/src/api_server/mod.rs	gateway bind host; tests cli/tests/gateway*.rs; API server only
+env:API_SERVER_KEY	env_var	gateway/config_env.py (+3 more)	partial	crates/gateway/src/api_server/mod.rs	gateway bearer auth; tests cli/tests/gateway*.rs
+env:API_SERVER_PORT	env_var	gateway/platforms/api_server.py (+1 more)	partial	crates/gateway/src/api_server/mod.rs	gateway bind port; tests cli/tests/gateway*.rs
 env:API_TIMEOUT_SECONDS	env_var	optional-skills/mcp/fastmcp/templates/api_wrapper.py	none		
 env:API_TOKEN	env_var	optional-skills/mcp/fastmcp/templates/api_wrapper.py	none		
 env:APPDATA	env_var	approval/detection/home_fold.py (+1 more)	none		

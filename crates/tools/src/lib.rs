@@ -1,7 +1,7 @@
 //! The model-facing tools: file, terminal, memory, skills, web and todo, plus the tool
 //! registry ([`registry`]) and the dispatcher ([`dispatcher`]) that serves them to a turn.
 //!
-//! Local command execution still lives in [`terminal`]; a later step splits it out.
+//! Command execution lives in the `hermes-exec` crate; [`terminal`] holds the tool policy.
 
 pub mod clarify;
 pub mod directory;

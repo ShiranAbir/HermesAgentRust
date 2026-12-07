@@ -131,13 +131,13 @@ upstream tool, command, route and key with its port status.
   - [ ] Port the interactive `hermes tools` configuration UI, provider post-setup hooks and
     upstream platform-scoped toolset restrictions.
   - [ ] Port path and backend execution scope and remaining toolsets.
-    - [x] Split execution behind a `hermes-exec` crate: the `TerminalBackend` contract
-      (`name`, `execute`), the local spawn-per-call backend moved out of `hermes-tools`, the
-      terminal tool taking an injectable backend, and backend selection from
-      `terminal.backend` / `TERMINAL_ENV` (the terminal and process tools are withheld for
-      unported or unknown backends). Docker, SSH, Modal, Daytona, Vercel Sandbox and their
-      requirement checks, PTYs, persistent shell snapshots and moving the background process
-      registry remain open.
+    - [x] Extract command execution into `hermes-exec`: the `ExecBackend` contract (run with
+      timeout, background spawn, signal, stdin, cwd mapping, cleanup), a backend registry keyed
+      by `terminal.backend` (local implemented; upstream-known but unported names fail explicitly
+      and unknown names use upstream's `Unknown environment type`), bounded output capture, and
+      the background process registry moved out of `hermes-tools`. Docker, SSH, Modal, Daytona
+      and Vercel Sandbox backends, requirement checks, PTYs, persistent shell snapshots and
+      surfacing the unavailable reason remain open.
     - [x] Port the `web` toolset (`web_search`, `web_extract`) on upstream's default
       Firecrawl backend (`FIRECRAWL_API_KEY` / `FIRECRAWL_API_URL`): schemas, SSRF and
       secret-URL gates, char budget with head+tail truncation, base64 image placeholders,
@@ -375,7 +375,7 @@ upstream tool, command, route and key with its port status.
 - [ ] **Gateway, scheduling, and protocols.** Port session ownership, messaging
   adapters, gateway APIs, stdio and WebSocket JSON-RPC, ACP, cron, and PTY
   transport. Verify auth, framing, delivery, duplicate suppression, and restart.
-  - [x] Port the transport-independent delivery chunker in `hermes-platforms`
+  - [x] Port the transport-independent delivery chunker in `hermes-gateway` (`chunking`)
     (`gateway/platforms/base_chunking.py` and its helpers): fence close/reopen with the
     language tag, retreat out of inline code spans and open Markdown links, move a table
     that fits to the next chunk or split between rows with header repetition, keep fenced

@@ -1,0 +1,13 @@
+//! Gateway library: the OpenAI-compatible API server (the `api_server` platform), the
+//! platform abstraction (`platform`, `registry`, `delivery`), and the agent-side helpers the
+//! gateway shares with the CLI (`background_review`, `session_prompt`, `compaction`).
+#![forbid(unsafe_code)]
+
+pub mod api_server;
+pub mod background_review;
+pub mod chunking;
+pub mod compaction;
+pub mod delivery;
+pub mod platform;
+pub mod registry;
+pub mod session_prompt;

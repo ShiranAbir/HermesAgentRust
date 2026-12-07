@@ -153,16 +153,6 @@ fn has_workspace(env: &BuildEnv) -> bool {
     env.workspace.is_some()
 }
 
-/// The terminal tool is offered only when the profile's configured backend can run here.
-fn terminal_available(env: &BuildEnv) -> bool {
-    env.workspace.is_some() && crate::terminal::backend_available(&env.profile)
-}
-
-/// `process_manage` follows the terminal tool: it has no registry without it.
-fn has_process_registry(env: &BuildEnv) -> bool {
-    env.process_registry.is_some()
-}
-
 const fn entry(
     name: &'static str,
     toolset: Option<Toolset>,
@@ -289,11 +279,10 @@ pub static ALL: &[ToolEntry] = &[
         "terminal",
         Some(Toolset::TERMINAL),
         EffectClass::External,
-        terminal_available,
+        has_workspace,
         |env| {
             let terminal =
-                Terminal::open(env.workspace().root_path().to_owned(), env.profile.clone())
-                    .expect("terminal backend availability checked");
+                Terminal::new(env.workspace().root_path().to_owned(), env.profile.clone());
             env.process_registry = Some(terminal.registry());
             Tool::Terminal(terminal)
         },
@@ -302,7 +291,7 @@ pub static ALL: &[ToolEntry] = &[
         process::TOOL,
         Some(Toolset::TERMINAL),
         EffectClass::ReadOnly,
-        has_process_registry,
+        has_workspace,
         |env| {
             Tool::Process(Arc::clone(
                 env.process_registry
@@ -337,30 +326,4 @@ pub fn lookup(name: &str) -> Option<&'static ToolEntry> {
 /// The toolset a native tool belongs to, for `fallback_for_toolsets` / `requires_toolsets`.
 pub fn toolset_of(name: &str) -> Option<&'static str> {
     lookup(name)?.toolset.map(Toolset::name)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-
-    fn offered_terminal_tools(config: &str) -> usize {
-        let temporary = tempfile::tempdir().unwrap();
-        let profile = temporary.path().join("profile");
-        fs::create_dir_all(&profile).unwrap();
-        fs::write(profile.join("config.yaml"), config).unwrap();
-        let project = temporary.path().join("project");
-        fs::create_dir_all(&project).unwrap();
-        let workspace =
-            crate::workspace::Workspace::open(&project, &temporary.path().join("state")).unwrap();
-        let mut env = BuildEnv::new(&profile, Some(Arc::new(workspace)), None);
-        resolve(false, &[Toolset::TERMINAL], &mut env).len()
-    }
-
-    #[test]
-    fn terminal_and_process_follow_the_configured_backend() {
-        assert_eq!(offered_terminal_tools(""), 2);
-        assert_eq!(offered_terminal_tools("terminal:\n  backend: local\n"), 2);
-        assert_eq!(offered_terminal_tools("terminal:\n  backend: docker\n"), 0);
-    }
 }

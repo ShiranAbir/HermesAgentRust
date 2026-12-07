@@ -1,5 +1,5 @@
 id	kind	upstream_source	status	port_ref	notes
-gateway-platform:api_server	gateway_platform	gateway/platforms/api_server.py	partial	crates/cli/src/gateway.rs	OpenAI-compatible subset only
+gateway-platform:api_server	gateway_platform	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/mod.rs; trait impl crates/gateway/src/api_server/platform.rs	OpenAI-compatible subset only; Platform trait impl declares identity/capabilities and refuses send(); HTTP listener still driven by api_server::run
 gateway-platform:msgraph_webhook	gateway_platform	gateway/platforms/msgraph_webhook.py	none		
 gateway-platform:webhook	gateway_platform	gateway/platforms/webhook.py	none		
 platform:a2a	platform_plugin	plugins/platforms/a2a	none		

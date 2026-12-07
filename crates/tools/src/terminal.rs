@@ -12,12 +12,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use hermes_config::approval::{ApprovalPolicy, UnattendedMode};
-use hermes_config::credentials::ProfileEnv;
-use hermes_config::document as doc;
-use hermes_exec::{BackendKind, LocalBackend, RawOutcome, TerminalBackend};
 use hermes_runtime::ApprovalDecision;
 use hermes_runtime::approval::{ApprovalPrompt, ApprovalRequest, ApprovalScope, SessionApprovals};
 use serde_json::{Map, Value, json};
+
+use hermes_config::terminal::TerminalConfig;
+use hermes_exec::{CommandSpec, ExecBackend, RawOutcome, strip_ansi};
 
 use crate::profile_config;
 use crate::write_file::{self, ApprovalContext};
@@ -346,8 +346,6 @@ pub struct Terminal {
     pub profile: PathBuf,
     verdicts: Mutex<HashMap<String, Verdict>>,
     registry: Arc<background::Registry>,
-    /// The execution backend selected for this tool (local until other backends are ported).
-    backend: Arc<dyn TerminalBackend>,
     /// The interactive `/yolo` toggle: approves without asking, below the hardline floor.
     session_yolo: Arc<AtomicBool>,
 }
@@ -359,51 +357,6 @@ fn preview(command: &str) -> String {
         .map(|line| crate::redact::file_line(line).into_owned())
         .collect();
     lines.join("\n")
-}
-
-/// The backend name configured for this profile: `TERMINAL_ENV` from the profile `.env` or the
-/// process environment overrides `terminal.backend`, defaulting to `local`.
-pub fn configured_backend(profile: &Path) -> String {
-    let env = ProfileEnv::load(profile);
-    if let Some(name) = env
-        .resolve("TERMINAL_ENV", |name| std::env::var(name).ok())
-        .map(|value| value.trim().to_ascii_lowercase())
-        .filter(|value| !value.is_empty())
-    {
-        return name;
-    }
-    profile_config::read_config(profile)
-        .ok()
-        .and_then(|raw| doc::merged_config(&raw).ok())
-        .and_then(|config| {
-            doc::get_path(&config, "terminal.backend")
-                .ok()
-                .flatten()
-                .and_then(Value::as_str)
-                .map(|name| name.trim().to_ascii_lowercase())
-        })
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| "local".to_owned())
-}
-
-/// The configured execution backend, or the reason it cannot be used in this build.
-pub fn backend_for_profile(profile: &Path) -> Result<Arc<dyn TerminalBackend>, String> {
-    let name = configured_backend(profile);
-    match BackendKind::from_name(&name) {
-        Some(BackendKind::Local) => Ok(Arc::new(LocalBackend::new())),
-        Some(kind) => Err(format!(
-            "The {} terminal backend is not ported in this build. Set terminal.backend: local (or TERMINAL_ENV=local) or wait for the backend port.",
-            kind.name()
-        )),
-        None => Err(format!(
-            "Unknown TERMINAL_ENV '{name}'. Use one of: local, docker, ssh, modal, daytona, vercel_sandbox."
-        )),
-    }
-}
-
-/// Whether the terminal tool can run on this profile's configured backend.
-pub fn backend_available(profile: &Path) -> bool {
-    backend_for_profile(profile).is_ok()
 }
 
 impl ApprovalContext {
@@ -435,33 +388,8 @@ impl Terminal {
             profile,
             verdicts: Mutex::default(),
             registry: Arc::default(),
-            backend: Arc::new(LocalBackend::new()),
             session_yolo: Arc::default(),
         }
-    }
-
-    /// Build the tool with the backend configured for `profile`, or the reason it is
-    /// unavailable.
-    pub fn open(cwd: PathBuf, profile: PathBuf) -> Result<Self, String> {
-        let backend = backend_for_profile(&profile)?;
-        Ok(Self {
-            cwd,
-            profile,
-            verdicts: Mutex::default(),
-            registry: Arc::default(),
-            backend,
-            session_yolo: Arc::default(),
-        })
-    }
-
-    /// Use another execution backend (a sandbox, SSH host, or plugin environment).
-    pub fn use_backend(&mut self, backend: Arc<dyn TerminalBackend>) {
-        self.backend = backend;
-    }
-
-    /// The backend this tool executes commands on.
-    pub fn backend(&self) -> &dyn TerminalBackend {
-        self.backend.as_ref()
     }
 
     /// Share the interactive session's `/yolo` flag.
@@ -590,6 +518,22 @@ impl Terminal {
         Verdict::Block(unattended_message(context, &description))
     }
 
+    /// The execution backend `terminal.backend` selects; one this port lacks is an error,
+    /// never a silent fall back to local.
+    async fn backend(&self) -> Result<Arc<dyn ExecBackend>, String> {
+        let profile = self.profile.clone();
+        let name = tokio::task::spawn_blocking(move || {
+            profile_config::read_config(&profile)
+                .ok()
+                .and_then(|source| TerminalConfig::parse(&source).ok())
+                .unwrap_or_default()
+                .backend
+        })
+        .await
+        .unwrap_or_else(|_| TerminalConfig::default().backend);
+        hermes_exec::resolve(&name).map_err(|error| error.to_string())
+    }
+
     async fn mode(&self, context: ApprovalContext) -> UnattendedMode {
         let profile = self.profile.clone();
         let policy = tokio::task::spawn_blocking(move || {
@@ -642,14 +586,21 @@ impl Terminal {
             }
         };
         let cwd = request.workdir.clone().unwrap_or_else(|| self.cwd.clone());
+        let backend = match self.backend().await {
+            Ok(backend) => backend,
+            Err(message) => return error_json(&message, None),
+        };
+        let cwd = backend.map_cwd(&cwd);
         if let Some(options) = &request.background {
-            return self.spawn_background(&request.command, &cwd, options, note);
+            return self.spawn_background(&backend, &request.command, &cwd, options, note);
         }
-        match self
-            .backend
-            .execute(&request.command, &cwd, request.timeout)
-            .await
-        {
+        let spec = CommandSpec {
+            command: request.command.clone(),
+            cwd,
+            env: Vec::new(),
+            timeout: request.timeout,
+        };
+        match backend.run(&spec).await {
             Ok(outcome) => finalize(&request.command, outcome, note),
             Err(error) => error_json(
                 &crate::redact::file_line(&format!("Command execution failed: {error}")),
@@ -674,6 +625,7 @@ impl Terminal {
     /// unsupported, as upstream does for a session without async delivery.
     fn spawn_background(
         &self,
+        backend: &Arc<dyn ExecBackend>,
         command: &str,
         cwd: &Path,
         options: &Background,
@@ -685,7 +637,7 @@ impl Terminal {
                 Some("error"),
             );
         }
-        let process = match self.registry.spawn(command, cwd) {
+        let process = match self.registry.spawn(backend, command, cwd) {
             Ok(process) => process,
             Err(error) => {
                 return json!({
@@ -768,17 +720,6 @@ pub fn truncate(text: &str, limit: usize, omitted_extra: usize) -> String {
         thousands(omitted),
         thousands(total)
     )
-}
-
-fn strip_ansi(text: &str) -> String {
-    use std::sync::LazyLock;
-    static ANSI: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(
-            r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]",
-        )
-        .expect("ansi pattern")
-    });
-    ANSI.replace_all(text, "").into_owned()
 }
 
 fn signal_note(code: i64) -> Option<String> {
@@ -973,55 +914,5 @@ mod tests {
         );
         // A promoted call still refuses shell-level backgrounding.
         assert!(request(&json!({"command": "nohup ls", "timeout": 601}), cwd).is_err());
-    }
-}
-
-#[cfg(test)]
-mod backend_selection_tests {
-    use super::*;
-
-    #[test]
-    fn reads_config_and_the_env_override() {
-        let temporary = tempfile::tempdir().unwrap();
-        let profile = temporary.path();
-        assert_eq!(configured_backend(profile), "local");
-        std::fs::write(
-            profile.join("config.yaml"),
-            "terminal:\n  backend: docker\n",
-        )
-        .unwrap();
-        assert_eq!(configured_backend(profile), "docker");
-        std::fs::write(profile.join(".env"), "TERMINAL_ENV=ssh\n").unwrap();
-        assert_eq!(configured_backend(profile), "ssh");
-    }
-
-    #[test]
-    fn unported_backends_are_unavailable_with_a_reason() {
-        let temporary = tempfile::tempdir().unwrap();
-        let profile = temporary.path();
-        assert!(backend_available(profile));
-        std::fs::write(
-            profile.join("config.yaml"),
-            "terminal:\n  backend: docker\n",
-        )
-        .unwrap();
-        assert!(!backend_available(profile));
-        assert!(
-            backend_for_profile(profile)
-                .err()
-                .unwrap()
-                .contains("docker terminal backend is not ported")
-        );
-        std::fs::write(
-            profile.join("config.yaml"),
-            "terminal:\n  backend: firecracker\n",
-        )
-        .unwrap();
-        assert!(
-            backend_for_profile(profile)
-                .err()
-                .unwrap()
-                .contains("Unknown TERMINAL_ENV 'firecracker'")
-        );
     }
 }

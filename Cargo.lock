@@ -655,6 +655,7 @@ dependencies = [
  "futures-util",
  "hermes-config",
  "hermes-contracts",
+ "hermes-gateway",
  "hermes-providers",
  "hermes-runtime",
  "hermes-sqlite",
@@ -702,15 +703,43 @@ name = "hermes-exec"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "chrono",
+ "regex",
  "rustix",
+ "serde_json",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
-name = "hermes-platforms"
+name = "hermes-gateway"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "chrono",
+ "chrono-tz",
+ "futures-util",
+ "hermes-config",
+ "hermes-contracts",
+ "hermes-providers",
+ "hermes-runtime",
+ "hermes-sqlite",
+ "hermes-tools",
  "regex",
+ "reqwest",
+ "rusqlite",
+ "saphyr",
+ "saphyr-parser",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "uuid",
 ]
 
 [[package]]
@@ -787,7 +816,6 @@ dependencies = [
  "regex",
  "reqwest",
  "rusqlite",
- "rustix",
  "saphyr",
  "saphyr-parser",
  "serde",

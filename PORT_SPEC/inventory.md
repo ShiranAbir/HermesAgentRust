@@ -82,7 +82,7 @@ little code), **partial**, **done**.
 
 ### Terminal backends (`terminal_backends/`, ~18k)
 
-Local only. Docker (egress, ownership), SSH, Modal, managed Modal, Daytona,
+Local only, behind the `hermes-exec` `ExecBackend` trait (`crates/exec`). Docker (egress, ownership), SSH, Modal, managed Modal, Daytona,
 Vercel sandbox, sudo/askpass, file sync, process-registry checkpoints and WSL:
 **none**.
 
@@ -207,8 +207,9 @@ items within a tier are independent. Crate names are from the Redesign table.
 1. `contracts`/`config`: move credentials, profiles, config readers out of `cli`; add a typed config schema covering every `config_keys.tsv` row (203 none).
 2. `tools`: `Tool` trait + registry (schema, toolset, capability check, effect class) replacing the `Toolset` enum (unblocks 50 tool rows, 655 toolset rows).
 3. `providers`: `Provider` trait + registry with catalogs/quirks/capability flags (unblocks 99 provider rows).
-4. `exec`: terminal backend trait + process registry moved from `cli/terminal` (unblocks docker/ssh/modal rows, `execute_code`, `terminal.*` config).
+4. `exec`: terminal backend trait + process registry moved from `cli/terminal` (unblocks docker/ssh/modal rows, `execute_code`, `terminal.*` config). **Extracted** as `crates/exec` (`hermes-exec`): `ExecBackend` trait + `BackendRegistry` (`terminal.backend`, default `local`, unported names fail explicitly), `LocalBackend`, the background process registry and output capture. Remaining: the non-local backends themselves.
 5. `platforms`: `Platform` trait and delivery contract (unblocks 23 platform rows, 374 gateway routes).
+   Status: crate `hermes-gateway` (`crates/gateway`) now owns the API server (`api_server`), `Platform` trait, `PlatformRegistry` and delivery target/result/ledger record types; no transport implements the trait yet and outbound delivery is disabled, so the 23 platform rows and their routes stay `none`/`partial`.
 
 ### `config`
 6. Config writer + `hermes config` subcommand (unblocks `/config`, `/reload`, setup, many slash rows).

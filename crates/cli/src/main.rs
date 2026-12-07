@@ -1,6 +1,5 @@
 #![forbid(unsafe_code)]
 
-mod background_review;
 mod compaction;
 mod completion;
 mod config_cmd;
@@ -8,12 +7,10 @@ mod cron_list;
 mod cron_run;
 mod cron_tick;
 mod dump_cmd;
-mod gateway;
 mod interactive;
 mod mcp_list;
 mod profiles;
 mod save_transcript;
-mod session_prompt;
 mod slash;
 mod slash_registry;
 mod tools_cmd;
@@ -27,6 +24,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use hermes_config::approval::ApprovalPolicy;
 use hermes_config::model::ModelConfig;
 use hermes_contracts::{SessionId, TurnEvent};
+use hermes_gateway::api_server as gateway;
+use hermes_gateway::{background_review, session_prompt};
 use hermes_providers::{ApiMode, ChatModel, FixtureModel};
 use hermes_providers::{auxiliary, custom as providers};
 use hermes_runtime::{Session, TurnInput, TurnLimits, run_turn};
