@@ -2,6 +2,7 @@
 
 mod background_review;
 mod compaction;
+mod config_cmd;
 mod cron_list;
 mod cron_run;
 mod cron_tick;
@@ -132,6 +133,11 @@ enum Action {
     Skills {
         #[command(subcommand)]
         action: SkillsAction,
+    },
+    /// View and edit configuration.
+    Config {
+        #[command(subcommand)]
+        action: config_cmd::ConfigAction,
     },
 }
 
@@ -787,6 +793,10 @@ async fn main() -> Result<()> {
                 skills_list::inspect(&root, &identifier, json)?;
             }
         },
+        Action::Config { action } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            config_cmd::run(&root, action)?;
+        }
     }
 
     Ok(())

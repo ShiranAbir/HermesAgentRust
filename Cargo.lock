@@ -677,10 +677,12 @@ dependencies = [
 name = "hermes-config"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "regex",
  "saphyr",
  "saphyr-parser",
  "serde",
+ "serde_json",
  "tempfile",
 ]
 

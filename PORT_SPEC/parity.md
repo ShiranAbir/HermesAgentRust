@@ -1736,6 +1736,60 @@ and regular-file presence for `.env` and `SOUL.md`. It does not open those
 two files. The pinned comparison checks the shared output fields. Provider
 labels, service status, skills, aliases, and distributions remain open.
 
+## Provider registry breadth
+
+The built-in provider registry now carries the upstream chat-completions-compatible
+plugins in addition to `openai` (legacy alias of `openrouter`), `anthropic` and
+`openrouter`: DeepSeek, Fireworks, NVIDIA, Hugging Face, Ollama Cloud, Alibaba
+(international and China), Z.AI, MiniMax (global and China), Xiaomi, Novita,
+DeepInfra, GMI, StepFun, Upstage, Arcee, Nebius Token Factory, Vercel AI Gateway,
+Nous, Qwen OAuth, KiloCode, OpenCode Zen/Go and xAI. Each entry records the
+upstream plugin's name, aliases, endpoint, primary credential variable and
+base-URL override where declared. `--provider` routes resolve names and aliases
+through the registry, and the endpoint host selects the wire mode (xAI is
+Responses; MiniMax's `/anthropic` endpoint is Messages). Evidence:
+`registry::tests::{builtin_profiles_have_unique_names_and_routable_aliases,
+provider_hosts_select_the_upstream_wire_mode}`. Upstream sources:
+`plugins/model-providers/*/__init__.py` at the pinned commit. Open gaps: model
+catalogs and default auxiliary models, provider request quirks (DeepSeek thinking
+extras, LM Studio reasoning options, TokenHub effort), Vertex/Bedrock/Azure
+adapters, OAuth and credential-pool providers, dynamic endpoints (LM Studio,
+TokenHub, Router, Meta), and the model picker/capability tables.
+
+## Profile configuration CLI
+
+`hermes config path`, `env-path`, `get`, `set`, `unset`, `show`, `edit` and `check`
+read and edit the selected profile. `get` merges the bundled upstream
+`DEFAULT_CONFIG` (generated from the pinned `hermes_cli/config_defaults.py`)
+with the raw `config.yaml`, navigates escaped-dot and greedy literal dotted
+paths, and masks credential-shaped values unless `--raw` or
+`security.redact_secrets: false`; credential-shaped environment names read the
+profile `.env` before the process environment. `set` coerces scalar words,
+integers, floats, list/mapping literals and multi-line YAML, refuses malformed
+or shape-mismatched values, redirects bare `model` to `model.default`, and
+replaces a whole mapping section only with `--force`. The text writer edits the
+addressed block lines so comments and top-level key order survive, then
+re-parses and verifies the effective value before replacing the file.
+Credential-shaped keys write the profile `.env` instead, preserving its comments.
+`unset` removes the addressed leaf and its nested block. `check` reports missing
+optional environment variables and schema keys. Upstream sources:
+`hermes_cli/subcommands/config.py`, `hermes_cli/config.py` (`config_command`,
+`get_config_value`, `set_config_value`, `unset_config_value`, `_split_key_path`,
+`_get_nested`, `_set_nested`, `_unset_nested`, `_coerce_config_set_value`),
+`hermes_cli/config_show.py`, `hermes_cli/config_set_scalars.py` and
+`hermes_cli/config_defaults.py`. Evidence: `document` unit tests and
+`config_cli::{paths_and_defaults_are_reported,
+set_get_and_unset_nested_keys_preserve_comments,
+structured_literals_and_json_output_round_trip, credentials_are_masked_unless_raw,
+environment_settings_route_to_the_profile_env_file,
+bare_model_redirects_and_sections_need_force,
+check_lists_missing_optional_env_and_schema_keys, migrate_is_explicitly_unported}`.
+Open gaps: `config migrate` and config version stamping, managed-scope pins,
+secret references, `${VAR}` expansion, env routing beyond credential-shaped
+names, terminal env bridges, the live-gateway notification, check diagnostics,
+scalar-as-one-item list slots, fresh-file boilerplate on `edit`, and exact
+`show` rendering.
+
 ## Profile credentials and environment
 
 The selected profile's `.env` is read (regular, non-link file up to 1 MiB; BOM and latin-1

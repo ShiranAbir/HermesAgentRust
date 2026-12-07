@@ -2,6 +2,7 @@
 
 pub mod approval;
 pub mod credentials;
+pub mod document;
 pub mod gateway;
 pub mod memory;
 pub mod model;

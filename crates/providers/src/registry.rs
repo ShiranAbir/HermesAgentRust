@@ -97,3 +97,75 @@ pub fn route_profile(name: &str) -> Option<&'static ProviderProfile> {
 pub fn is_builtin_name(name: &str) -> bool {
     profile(name).is_some()
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    #[test]
+    fn builtin_profiles_have_unique_names_and_routable_aliases() {
+        let mut names = HashSet::new();
+        let mut aliases = HashSet::new();
+        for profile in crate::profiles::ALL {
+            assert!(
+                !profile.base_url.trim().is_empty(),
+                "{} has no base URL",
+                profile.name
+            );
+            assert!(
+                !profile.key_env.trim().is_empty(),
+                "{} has no key env",
+                profile.name
+            );
+            assert!(
+                names.insert(profile.name),
+                "duplicate provider name {}",
+                profile.name
+            );
+            for alias in profile.aliases {
+                assert!(
+                    aliases.insert(*alias),
+                    "duplicate provider alias {alias} on {}",
+                    profile.name
+                );
+            }
+            assert_eq!(
+                route_profile(profile.name).expect("name resolves").name,
+                profile.route_as.unwrap_or(profile.name)
+            );
+            for alias in profile.aliases {
+                assert_eq!(
+                    route_profile(alias).expect("alias resolves").name,
+                    profile.route_as.unwrap_or(profile.name)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn provider_hosts_select_the_upstream_wire_mode() {
+        for (name, expected) in [
+            ("deepseek", ApiMode::ChatCompletions),
+            ("fireworks", ApiMode::ChatCompletions),
+            ("nvidia", ApiMode::ChatCompletions),
+            ("huggingface", ApiMode::ChatCompletions),
+            ("ollama-cloud", ApiMode::ChatCompletions),
+            ("alibaba", ApiMode::ChatCompletions),
+            ("zai", ApiMode::ChatCompletions),
+            ("minimax", ApiMode::AnthropicMessages),
+            ("minimax-cn", ApiMode::AnthropicMessages),
+            ("xiaomi", ApiMode::ChatCompletions),
+            ("novita", ApiMode::ChatCompletions),
+            ("xai", ApiMode::CodexResponses),
+        ] {
+            let profile = profile(name).expect("registered provider");
+            assert_eq!(
+                ApiMode::infer_from_url(profile.base_url),
+                expected,
+                "{name} mode"
+            );
+        }
+    }
+}

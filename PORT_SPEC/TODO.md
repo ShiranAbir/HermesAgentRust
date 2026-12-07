@@ -210,6 +210,14 @@ upstream tool, command, route and key with its port status.
   - [x] Require a standalone snapshot, read it through an immutable SQLite URI, and verify source directory entries and bytes stay unchanged.
   - [x] Import multiple selected Python sessions in one destination transaction.
   - [x] Show profile path, configured model, and file presence without exposing credentials.
+  - [x] Port `hermes config path`, `env-path`, `get`, `set`, `unset`, `show`, `edit` and `check`
+    over the selected profile: the bundled upstream `DEFAULT_CONFIG` merge, escaped-dot and
+    greedy literal key navigation, comment-preserving nested block edits, scalar and
+    structured-literal coercion, list/mapping shape guards, credential masking (`--raw` opt-out),
+    credential-shaped `.env` routing, bare `model` redirection and `--force` section replacement.
+  - [ ] Port `hermes config migrate`, managed-scope pins, secret references, `${VAR}` expansion,
+    config version stamping and check diagnostics, the live-gateway notification, terminal env
+    bridges, scalar-as-one-item list slots, and exact `config show` rendering.
   - [x] Resolve credentials and env through the selected profile `.env` (python-dotenv syntax, `.env` beats process env, launch-only keys, profile isolation, no process-env mutation) for all three provider adapters, Firecrawl, the gateway API settings and yolo mode.
   - [ ] Credential gaps: `${VAR}` interpolation, project `.env`, `.op.env`/external secret sources, managed `.env`, credentials in `config.yaml`, remaining raw env reads (terminal timeout, proxies, skills platform).
   - [x] Preserve session parent IDs and timestamps in atomic imports.
@@ -226,6 +234,15 @@ upstream tool, command, route and key with its port status.
 - [ ] **Model providers and routing.** Inventory every bundled provider and
   port authentication, adapters, streaming, mixed text and tools, retry and
   fallback, limits, usage, and error behavior. Compare request and event traces.
+  - [x] Register the chat-completions-compatible provider plugins (deepseek, fireworks, nvidia,
+    huggingface, ollama-cloud, alibaba/alibaba-cn, zai, minimax/minimax-cn, xiaomi, novita,
+    deepinfra, gmi, stepfun, upstage, arcee, nebius-token-factory, ai-gateway, nous, qwen-oauth,
+    kilocode, opencode-zen/go and xai) with upstream names, aliases, endpoints, credential
+    variables and base-URL overrides, and verify host-inferred wire modes (xAI Responses,
+    MiniMax Messages).
+  - [ ] Finish provider plugin data and quirks: model catalogs and default auxiliary models,
+    DeepSeek thinking extras, LM Studio reasoning options, TokenHub effort, Vertex/Bedrock/Azure
+    adapters, OAuth and credential-pool providers, model picker and capability tables.
   - [x] Send buffered Anthropic Messages requests and replay parallel tools.
   - [x] Persist and replay assistant text that accompanies a tool batch.
   - [x] Receive Anthropic text and fragmented tool arguments over SSE.

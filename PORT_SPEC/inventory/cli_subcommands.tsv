@@ -72,16 +72,16 @@ cli:computer-use permissions	cli_subcommand	hermes_cli/subcommands/computer_use.
 cli:computer-use permissions grant	cli_subcommand	hermes_cli/subcommands/computer_use.py	none		upstream hermes_cli/subcommands/computer_use.py; needs computer-use backend
 cli:computer-use permissions status	cli_subcommand	hermes_cli/subcommands/computer_use.py	none		upstream hermes_cli/subcommands/computer_use.py; needs computer-use backend
 cli:computer-use status	cli_subcommand	hermes_cli/subcommands/computer_use.py	none		upstream hermes_cli/subcommands/computer_use.py; needs computer-use backend
-cli:config	cli_subcommand	hermes_cli/subcommands/config.py	none		upstream hermes_cli/subcommands/config.py; needs config crate
-cli:config check	cli_subcommand	hermes_cli/subcommands/config.py	none		upstream hermes_cli/subcommands/config.py; needs config crate
-cli:config edit	cli_subcommand	hermes_cli/subcommands/config.py	none		upstream hermes_cli/subcommands/config.py; needs config crate
-cli:config env-path	cli_subcommand	hermes_cli/subcommands/config.py	none		upstream hermes_cli/subcommands/config.py; needs config crate
-cli:config get	cli_subcommand	hermes_cli/subcommands/config.py	none		upstream hermes_cli/subcommands/config.py; needs config crate
-cli:config migrate	cli_subcommand	hermes_cli/subcommands/config.py	none		upstream hermes_cli/subcommands/config.py; needs config crate
-cli:config path	cli_subcommand	hermes_cli/subcommands/config.py	none		upstream hermes_cli/subcommands/config.py; needs config crate
-cli:config set	cli_subcommand	hermes_cli/subcommands/config.py	none		upstream hermes_cli/subcommands/config.py; needs config crate
-cli:config show	cli_subcommand	hermes_cli/subcommands/config.py	none		upstream hermes_cli/subcommands/config.py; needs config crate
-cli:config unset	cli_subcommand	hermes_cli/subcommands/config.py	none		upstream hermes_cli/subcommands/config.py; needs config crate
+cli:config	cli_subcommand	hermes_cli/subcommands/config.py	partial	crates/cli/src/config_cmd.rs	parent parser; get/set/unset/path/env-path/show/edit/check ported in crates/cli/src/config_cmd.rs; migrate remains unported
+cli:config check	cli_subcommand	hermes_cli/subcommands/config.py	partial	crates/cli/src/config_cmd.rs	missing optional env + schema keys; config version/diagnostics open
+cli:config edit	cli_subcommand	hermes_cli/subcommands/config.py	partial	crates/cli/src/config_cmd.rs	opens $EDITOR/$VISUAL or nano/vim/vi/code/notepad; fresh-file boilerplate open
+cli:config env-path	cli_subcommand	hermes_cli/subcommands/config.py	partial	crates/cli/src/config_cmd.rs	prints selected profile .env path
+cli:config get	cli_subcommand	hermes_cli/subcommands/config.py	partial	crates/cli/src/config_cmd.rs	DEFAULT_CONFIG merge, escaped-dot/greedy keys, masking and --raw
+cli:config migrate	cli_subcommand	hermes_cli/subcommands/config.py	none		explicitly refused until migration tables are ported
+cli:config path	cli_subcommand	hermes_cli/subcommands/config.py	partial	crates/cli/src/config_cmd.rs	prints selected profile config.yaml path
+cli:config set	cli_subcommand	hermes_cli/subcommands/config.py	partial	crates/cli/src/config_cmd.rs	nested comment-preserving writer, coercion, shape guards, .env routing, bare model and --force
+cli:config show	cli_subcommand	hermes_cli/subcommands/config.py	partial	crates/cli/src/config_cmd.rs	model/display/terminal/compression/paths summary; exact rendering open
+cli:config unset	cli_subcommand	hermes_cli/subcommands/config.py	partial	crates/cli/src/config_cmd.rs	nested leaf removal preserving comments; .env removal for credential-shaped keys
 cli:connectors	cli_subcommand	hermes_cli/subcommands/connectors.py	none		upstream hermes_cli/subcommands/connectors.py; needs agent runtime/CLI infra
 cli:connectors accounts	cli_subcommand	hermes_cli/subcommands/connectors.py	none		upstream hermes_cli/subcommands/connectors.py; needs agent runtime/CLI infra
 cli:connectors connect	cli_subcommand	hermes_cli/subcommands/connectors.py	none		upstream hermes_cli/subcommands/connectors.py; needs agent runtime/CLI infra
