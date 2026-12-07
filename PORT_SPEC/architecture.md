@@ -28,6 +28,9 @@ commands over the appropriate transport.
 - `hermes-exec` (`crates/exec`) owns the execution backend contract
   (`TerminalBackend`) and the local spawn-per-call runner. Only the local backend
   exists so far; Docker, SSH, Modal, Daytona and Vercel Sandbox are gaps.
+- `hermes-platforms` (`crates/platforms`) owns transport-independent delivery
+  contracts: the Markdown-aware message chunker behind `truncate_message`. The
+  platform trait, adapters, inbound router and delivery ledger remain gaps.
 - `hermes-tools` (`crates/tools`) owns the model-facing tools and no CLI
   rendering, argument parsing or gateway HTTP: `read_file`, `write_file`,
   `patch` (+V4A), `search_files`, `terminal`/`process` (the background registry

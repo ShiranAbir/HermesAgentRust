@@ -370,6 +370,11 @@ upstream tool, command, route and key with its port status.
 - [ ] **Gateway, scheduling, and protocols.** Port session ownership, messaging
   adapters, gateway APIs, stdio and WebSocket JSON-RPC, ACP, cron, and PTY
   transport. Verify auth, framing, delivery, duplicate suppression, and restart.
+  - [x] Port the transport-independent delivery chunker in `hermes-platforms`
+    (`gateway/platforms/base_chunking.py` and its helpers): fence close/reopen with the
+    language tag, retreat out of inline code spans and open Markdown links, move a table
+    that fits to the next chunk or split between rows with header repetition, keep fenced
+    pipes as code, `(1/3)` indicators, and UTF-16 measurement for Telegram.
   - [x] List cron jobs from the selected profile without activating scheduling.
   - [x] Expand standard named schedules such as `@daily` into five-field cron expressions.
   - [x] Propose missing next-run recovery for normalized one-shot and interval jobs.
