@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/contracts", "crates/config", "crates/runtime", "crates/sqlite", "crates/providers", "crates/tools", "crates/cli"]
+members = ["crates/contracts", "crates/config", "crates/runtime", "crates/sqlite", "crates/providers", "crates/tools", "crates/gateway", "crates/cli"]
 resolver = "3"
 
 [workspace.package]
@@ -30,6 +30,7 @@ hermes-runtime = { path = "crates/runtime" }
 hermes-sqlite = { path = "crates/sqlite" }
 hermes-providers = { path = "crates/providers" }
 hermes-tools = { path = "crates/tools" }
+hermes-gateway = { path = "crates/gateway" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -1,16 +1,13 @@
 #![forbid(unsafe_code)]
 
-mod background_review;
 mod compaction;
 mod cron_list;
 mod cron_run;
 mod cron_tick;
-mod gateway;
 mod interactive;
 mod mcp_list;
 mod profiles;
 mod save_transcript;
-mod session_prompt;
 mod slash;
 mod slash_registry;
 
@@ -30,6 +27,8 @@ use hermes_sqlite::{
     SqliteApprovalGrants, SqliteSession, import_python_session, import_python_sessions,
 };
 use hermes_tools::{Tools, Toolset, skill_manage, skills_list, workspace::Workspace};
+use hermes_gateway::api_server as gateway;
+use hermes_gateway::{background_review, session_prompt};
 use profiles::Profiles;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;

@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::ApiMode;
-use crate::profiles;
+use hermes_providers::{ApiMode, auxiliary, custom as providers};
+use hermes_tools::profile_config as profiles;
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use axum::body::Bytes;
@@ -443,13 +443,13 @@ fn skills_review_reply(
 /// `memory.write_approval` persisted to the profile config and read back to verify.
 fn memory_review_reply(root: &std::path::Path, words: &[&str]) -> String {
     let enabled = |root: &std::path::Path| {
-        crate::profiles::read_config(root)
+        profiles::read_config(root)
             .ok()
             .and_then(|source| hermes_config::memory::MemoryConfig::parse(&source).ok())
             .is_some_and(|config| config.write_approval)
     };
     let save = |on: bool| {
-        crate::profiles::set_config_value(
+        profiles::set_config_value(
             root,
             "memory",
             "write_approval",
@@ -854,7 +854,7 @@ async fn prepare_gateway_turn(
     let config = ModelConfig::parse(&profiles::read_config(profile_root)?)
         .context("read selected profile model settings")?;
     let compaction = crate::compaction::policy(&config);
-    let custom = crate::providers::main_route(&config, None, None);
+    let custom = providers::main_route(&config, None, None);
     let base_url = custom
         .as_ref()
         .map(|route| route.base_url.clone())
@@ -947,7 +947,7 @@ async fn prepare_gateway_turn(
     };
     let reasoning = config.reasoning_for_model(&model_name);
     let main_model_name = model_name.clone();
-    let model = crate::providers::build(crate::providers::Build {
+    let model = providers::build(providers::Build {
         base_url: &base_url,
         model: model_name,
         mode,
@@ -959,7 +959,7 @@ async fn prepare_gateway_turn(
         reasoning,
     })?;
     let model = match &custom {
-        Some(route) => crate::providers::finish(model, route)?,
+        Some(route) => providers::finish(model, route)?,
         None => model,
     };
     let review_main = crate::background_review::MainRoute {
@@ -971,7 +971,7 @@ async fn prepare_gateway_turn(
         reasoning: config.reasoning_for_model(&main_model_name),
         custom: custom.map(Arc::new),
     };
-    let model = crate::auxiliary::apply(
+    let model = auxiliary::apply(
         model,
         &main_model_name,
         &config.compression,
