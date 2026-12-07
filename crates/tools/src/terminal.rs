@@ -12,7 +12,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use hermes_config::approval::{ApprovalPolicy, UnattendedMode};
-use hermes_exec::{LocalBackend, RawOutcome, TerminalBackend};
+use hermes_config::credentials::ProfileEnv;
+use hermes_config::document as doc;
+use hermes_exec::{BackendKind, LocalBackend, RawOutcome, TerminalBackend};
 use hermes_runtime::ApprovalDecision;
 use hermes_runtime::approval::{ApprovalPrompt, ApprovalRequest, ApprovalScope, SessionApprovals};
 use serde_json::{Map, Value, json};
@@ -359,6 +361,51 @@ fn preview(command: &str) -> String {
     lines.join("\n")
 }
 
+/// The backend name configured for this profile: `TERMINAL_ENV` from the profile `.env` or the
+/// process environment overrides `terminal.backend`, defaulting to `local`.
+pub fn configured_backend(profile: &Path) -> String {
+    let env = ProfileEnv::load(profile);
+    if let Some(name) = env
+        .resolve("TERMINAL_ENV", |name| std::env::var(name).ok())
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+    {
+        return name;
+    }
+    profile_config::read_config(profile)
+        .ok()
+        .and_then(|raw| doc::merged_config(&raw).ok())
+        .and_then(|config| {
+            doc::get_path(&config, "terminal.backend")
+                .ok()
+                .flatten()
+                .and_then(Value::as_str)
+                .map(|name| name.trim().to_ascii_lowercase())
+        })
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "local".to_owned())
+}
+
+/// The configured execution backend, or the reason it cannot be used in this build.
+pub fn backend_for_profile(profile: &Path) -> Result<Arc<dyn TerminalBackend>, String> {
+    let name = configured_backend(profile);
+    match BackendKind::from_name(&name) {
+        Some(BackendKind::Local) => Ok(Arc::new(LocalBackend::new())),
+        Some(kind) => Err(format!(
+            "The {} terminal backend is not ported in this build. Set terminal.backend: local (or TERMINAL_ENV=local) or wait for the backend port.",
+            kind.name()
+        )),
+        None => Err(format!(
+            "Unknown TERMINAL_ENV '{name}'. Use one of: local, docker, ssh, modal, daytona, vercel_sandbox."
+        )),
+    }
+}
+
+/// Whether the terminal tool can run on this profile's configured backend.
+pub fn backend_available(profile: &Path) -> bool {
+    backend_for_profile(profile).is_ok()
+}
+
 impl ApprovalContext {
     fn clause(self) -> (&'static str, &'static str, &'static str) {
         match self {
@@ -391,6 +438,20 @@ impl Terminal {
             backend: Arc::new(LocalBackend::new()),
             session_yolo: Arc::default(),
         }
+    }
+
+    /// Build the tool with the backend configured for `profile`, or the reason it is
+    /// unavailable.
+    pub fn open(cwd: PathBuf, profile: PathBuf) -> Result<Self, String> {
+        let backend = backend_for_profile(&profile)?;
+        Ok(Self {
+            cwd,
+            profile,
+            verdicts: Mutex::default(),
+            registry: Arc::default(),
+            backend,
+            session_yolo: Arc::default(),
+        })
     }
 
     /// Use another execution backend (a sandbox, SSH host, or plugin environment).
@@ -912,5 +973,55 @@ mod tests {
         );
         // A promoted call still refuses shell-level backgrounding.
         assert!(request(&json!({"command": "nohup ls", "timeout": 601}), cwd).is_err());
+    }
+}
+
+#[cfg(test)]
+mod backend_selection_tests {
+    use super::*;
+
+    #[test]
+    fn reads_config_and_the_env_override() {
+        let temporary = tempfile::tempdir().unwrap();
+        let profile = temporary.path();
+        assert_eq!(configured_backend(profile), "local");
+        std::fs::write(
+            profile.join("config.yaml"),
+            "terminal:\n  backend: docker\n",
+        )
+        .unwrap();
+        assert_eq!(configured_backend(profile), "docker");
+        std::fs::write(profile.join(".env"), "TERMINAL_ENV=ssh\n").unwrap();
+        assert_eq!(configured_backend(profile), "ssh");
+    }
+
+    #[test]
+    fn unported_backends_are_unavailable_with_a_reason() {
+        let temporary = tempfile::tempdir().unwrap();
+        let profile = temporary.path();
+        assert!(backend_available(profile));
+        std::fs::write(
+            profile.join("config.yaml"),
+            "terminal:\n  backend: docker\n",
+        )
+        .unwrap();
+        assert!(!backend_available(profile));
+        assert!(
+            backend_for_profile(profile)
+                .err()
+                .unwrap()
+                .contains("docker terminal backend is not ported")
+        );
+        std::fs::write(
+            profile.join("config.yaml"),
+            "terminal:\n  backend: firecracker\n",
+        )
+        .unwrap();
+        assert!(
+            backend_for_profile(profile)
+                .err()
+                .unwrap()
+                .contains("Unknown TERMINAL_ENV 'firecracker'")
+        );
     }
 }

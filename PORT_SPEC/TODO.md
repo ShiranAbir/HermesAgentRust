@@ -132,10 +132,12 @@ upstream tool, command, route and key with its port status.
     upstream platform-scoped toolset restrictions.
   - [ ] Port path and backend execution scope and remaining toolsets.
     - [x] Split execution behind a `hermes-exec` crate: the `TerminalBackend` contract
-      (`name`, `execute`), the local spawn-per-call backend moved out of `hermes-tools`, and
-      the terminal tool taking an injectable backend. Docker, SSH, Modal, Daytona, Vercel
-      Sandbox, requirement checks, PTYs, persistent shell snapshots and moving the background
-      process registry remain open.
+      (`name`, `execute`), the local spawn-per-call backend moved out of `hermes-tools`, the
+      terminal tool taking an injectable backend, and backend selection from
+      `terminal.backend` / `TERMINAL_ENV` (the terminal and process tools are withheld for
+      unported or unknown backends). Docker, SSH, Modal, Daytona, Vercel Sandbox and their
+      requirement checks, PTYs, persistent shell snapshots and moving the background process
+      registry remain open.
     - [x] Port the `web` toolset (`web_search`, `web_extract`) on upstream's default
       Firecrawl backend (`FIRECRAWL_API_KEY` / `FIRECRAWL_API_URL`): schemas, SSRF and
       secret-URL gates, char budget with head+tail truncation, base64 image placeholders,
