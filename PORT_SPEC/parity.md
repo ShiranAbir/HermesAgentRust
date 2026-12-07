@@ -1785,6 +1785,17 @@ show_keys_masks_credentials}` and `dump_cmd` unit tests. Upstream source:
 provenance, credential-pool key detection, shell-versus-`.env` key warnings, Python/openai
 SDK versions, platform/plugin discovery and redacted fallback-provider projections.
 
+## Shell completion
+
+`hermes completion bash|zsh|fish` walks the live clap parser and prints an upstream-style
+completion script: top-level subcommands, each subcommand's subcommands or flags, and
+profile-name completion after `-p`/`--profile` and for profile actions that take a positional
+name. Evidence: `completion::tests::{bash_contains_the_completion_function_and_register,
+bash_syntax_is_valid, profile_actions_complete_profile_names, top_level_commands_and_subcommands_appear}`
+(`bash_syntax_is_valid` runs `bash -n`). Upstream source: `hermes_cli/completion.py` and
+`hermes_cli/subcommands/completion.py` at the pinned commit. Open gap: the profile directory
+is the upstream `~/.hermes/profiles` default, not the selected Rust state directory.
+
 ## Provider registry breadth
 
 The built-in provider registry now carries the upstream chat-completions-compatible

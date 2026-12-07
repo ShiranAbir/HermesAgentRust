@@ -2,6 +2,7 @@
 
 mod background_review;
 mod compaction;
+mod completion;
 mod config_cmd;
 mod cron_list;
 mod cron_run;
@@ -154,6 +155,11 @@ enum Action {
         /// Show redacted API key prefixes instead of just set/not set.
         #[arg(long)]
         show_keys: bool,
+    },
+    /// Print a shell completion script for bash, zsh or fish.
+    Completion {
+        #[arg(value_enum, default_value = "bash")]
+        shell: completion::Shell,
     },
 }
 
@@ -353,6 +359,11 @@ enum ApprovalAction {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    // Completion needs no profile or state directory, as upstream.
+    if let Action::Completion { shell } = &cli.action {
+        println!("{}", completion::script(*shell));
+        return Ok(());
+    }
     let root = cli
         .state_dir
         .context("set --state-dir or HERMES_RUST_HOME")?;
@@ -820,6 +831,9 @@ async fn main() -> Result<()> {
         Action::Dump { show_keys } => {
             let root = profiles.select(cli.profile.as_deref())?;
             dump_cmd::run(&root, show_keys)?;
+        }
+        Action::Completion { shell } => {
+            println!("{}", completion::script(shell));
         }
     }
 

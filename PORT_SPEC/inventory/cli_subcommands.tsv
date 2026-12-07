@@ -64,7 +64,7 @@ cli:clipboard	cli_subcommand	hermes_cli/subcommands/clipboard.py	none		upstream 
 cli:clipboard image	cli_subcommand	hermes_cli/subcommands/clipboard.py	none		upstream hermes_cli/subcommands/clipboard.py; needs agent runtime/CLI infra
 cli:codex-runtime	cli_subcommand	hermes_cli/subcommands/codex_runtime.py	none		upstream hermes_cli/subcommands/codex_runtime.py; needs providers codex runtime
 cli:codex-runtime migrate	cli_subcommand	hermes_cli/subcommands/codex_runtime.py	none		upstream hermes_cli/subcommands/codex_runtime.py; needs providers codex runtime
-cli:completion	cli_subcommand	hermes_cli/subcommands/completion.py	none		upstream hermes_cli/subcommands/completion.py; needs agent runtime/CLI infra
+cli:completion	cli_subcommand	hermes_cli/subcommands/completion.py	partial	crates/cli/src/completion.rs	bash/zsh/fish scripts walk the live clap parser, with profile-name completion; the profile directory stays the upstream ~/.hermes/profiles default instead of the selected Rust state directory
 cli:computer-use	cli_subcommand	hermes_cli/subcommands/computer_use.py	none		upstream hermes_cli/subcommands/computer_use.py; needs computer-use backend
 cli:computer-use doctor	cli_subcommand	hermes_cli/subcommands/computer_use.py	none		upstream hermes_cli/subcommands/computer_use.py; needs computer-use backend
 cli:computer-use install	cli_subcommand	hermes_cli/subcommands/computer_use.py	none		upstream hermes_cli/subcommands/computer_use.py; needs computer-use backend
