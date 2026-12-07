@@ -379,7 +379,9 @@ upstream tool, command, route and key with its port status.
     (`gateway/platforms/base_chunking.py` and its helpers): fence close/reopen with the
     language tag, retreat out of inline code spans and open Markdown links, move a table
     that fits to the next chunk or split between rows with header repetition, keep fenced
-    pipes as code, `(1/3)` indicators, and UTF-16 measurement for Telegram.
+    pipes as code, `(1/3)` indicators, and UTF-16 measurement for Telegram. Also the
+    `split_text_fence_aware` paragraph-atom and newline-preferred modes, `greedy_pack_blocks`,
+    fence balancing and streaming-fence merging.
   - [x] List cron jobs from the selected profile without activating scheduling.
   - [x] Expand standard named schedules such as `@daily` into five-field cron expressions.
   - [x] Propose missing next-run recovery for normalized one-shot and interval jobs.

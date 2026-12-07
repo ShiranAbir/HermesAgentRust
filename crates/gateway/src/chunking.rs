@@ -382,6 +382,373 @@ fn table_header_to_repeat(
     }
 }
 
+/// Upstream `_SENTENCE_END_NEWLINE_RE`: a newline after sentence-ending punctuation.
+static SENTENCE_END_NEWLINE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[。！？.!?]\n").expect("sentence-end pattern"));
+
+/// Whether `text` ends inside an unclosed ``` code fence.
+pub fn text_has_unclosed_fence(text: &str) -> bool {
+    text.split('\n')
+        .filter(|line| line.starts_with("```"))
+        .count()
+        % 2
+        == 1
+}
+
+/// Whether `line` is a pipe table row with outer pipes.
+fn is_pipe_row(line: &str) -> bool {
+    let stripped = line.trim();
+    stripped.starts_with('|') && stripped.ends_with('|')
+}
+
+/// Whether the last non-empty line is a pipe table row.
+pub fn text_ends_with_table_row(text: &str) -> bool {
+    text.trim_end()
+        .split('\n')
+        .next_back()
+        .is_some_and(is_pipe_row)
+}
+
+/// Whether an atomic block is a code block (starts with ```).
+pub fn is_fence_atom(text: &str) -> bool {
+    text.trim_start().starts_with("```")
+}
+
+/// Whether an atomic block is a table (first line is a pipe row).
+pub fn is_table_atom(text: &str) -> bool {
+    text.split('\n').next().is_some_and(is_pipe_row)
+}
+
+/// Split at the nearest paragraph boundary within `max_chars`; `head + tail == text` always
+/// holds. Priority: blank line, then a newline after sentence-ending punctuation, then the last
+/// newline, then a forced split at the window boundary.
+pub fn split_at_paragraph_boundary(
+    text: &str,
+    max_chars: usize,
+    measure: impl Fn(&str) -> usize,
+) -> (String, String) {
+    if measure(text) <= max_chars {
+        return (text.to_owned(), String::new());
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let budget = custom_unit_to_cp(&chars, max_chars, &measure);
+    let window: String = chars[..budget].iter().collect();
+    let paragraph = window.rfind("\n\n");
+    let sentence_end = SENTENCE_END_NEWLINE_RE
+        .find_iter(&window)
+        .last()
+        .map(|m| window[..m.end()].chars().count());
+    let cut = match paragraph {
+        Some(position) if position > 0 => window[..position].chars().count() + 2,
+        _ => sentence_end.unwrap_or(0),
+    };
+    let cut = if cut == 0 {
+        match window.rfind('\n') {
+            Some(position) if position > 0 => window[..position].chars().count() + 1,
+            _ => window.chars().count(),
+        }
+    } else {
+        cut
+    };
+    let head: String = chars[..cut].iter().collect();
+    let tail: String = chars[cut..].iter().collect();
+    (head, tail)
+}
+
+/// Split Markdown into indivisible atoms: fenced code blocks, pipe tables and paragraphs.
+/// Blank lines belong to no atom.
+pub fn split_markdown_atoms(text: &str) -> Vec<String> {
+    fn flush(current: &mut Vec<&str>, atoms: &mut Vec<String>) {
+        if !current.is_empty() {
+            let atom = current.join("\n");
+            if !atom.trim().is_empty() {
+                atoms.push(atom);
+            }
+            current.clear();
+        }
+    }
+
+    let mut atoms = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+    let mut in_fence = false;
+    for line in text.split('\n') {
+        if in_fence {
+            current.push(line);
+            if line.starts_with("```") {
+                in_fence = false;
+                flush(&mut current, &mut atoms);
+            }
+        } else if line.starts_with("```") {
+            flush(&mut current, &mut atoms);
+            in_fence = true;
+            current.push(line);
+        } else if line.trim().is_empty() {
+            flush(&mut current, &mut atoms);
+        } else {
+            if current
+                .last()
+                .is_some_and(|previous| is_pipe_row(previous) != is_pipe_row(line))
+            {
+                flush(&mut current, &mut atoms);
+            }
+            current.push(line);
+        }
+    }
+    flush(&mut current, &mut atoms);
+    atoms
+}
+
+/// `"\n"` when the boundary sits at a code fence or a continued table, else `"\n\n"`.
+pub fn infer_block_separator(previous: &str, next: &str) -> &'static str {
+    let previous_trimmed = previous.trim_end();
+    let next_trimmed = next.trim_start();
+    if previous_trimmed.ends_with("```") || next_trimmed.starts_with("```") {
+        return "\n";
+    }
+    if text_ends_with_table_row(previous)
+        && !next_trimmed.is_empty()
+        && next_trimmed.split('\n').next().is_some_and(is_pipe_row)
+    {
+        return "\n";
+    }
+    "\n\n"
+}
+
+/// Rejoin chunks truncated mid-fence: while chunk `i` has an unclosed fence and a successor
+/// exists, merge the successor in via [`infer_block_separator`].
+pub fn merge_streaming_fences(chunks: &[String]) -> Vec<String> {
+    let mut result = Vec::new();
+    let mut index = 0;
+    while index < chunks.len() {
+        let mut current = chunks[index].clone();
+        while text_has_unclosed_fence(&current) && index + 1 < chunks.len() {
+            current = format!(
+                "{current}{}{}",
+                infer_block_separator(&current, &chunks[index + 1]),
+                chunks[index + 1]
+            );
+            index += 1;
+        }
+        result.push(current);
+        index += 1;
+    }
+    result
+}
+
+/// Close orphaned ``` fences at each chunk boundary and reopen them (with the original language
+/// tag) on the next, so every chunk is fence-balanced alone.
+pub fn balance_fences_across_chunks(chunks: &[String]) -> Vec<String> {
+    if chunks.len() <= 1 {
+        return chunks.to_vec();
+    }
+    let mut out = Vec::new();
+    let mut carry_lang: Option<String> = None;
+    for chunk in chunks {
+        let body = match &carry_lang {
+            Some(lang) => format!("```{lang}\n{chunk}"),
+            None => chunk.clone(),
+        };
+        let (in_code, lang) = fence_state_after(
+            chunk,
+            carry_lang.is_some(),
+            carry_lang.clone().unwrap_or_default(),
+        );
+        carry_lang = if in_code { Some(lang) } else { None };
+        out.push(if in_code {
+            format!("{body}\n```")
+        } else {
+            body
+        });
+    }
+    out
+}
+
+/// Greedily pack blocks into chunks of at most `max_length`, joined with `separator`. An
+/// oversized block is emitted as-is.
+pub fn greedy_pack_blocks(
+    blocks: &[String],
+    max_length: usize,
+    measure: impl Fn(&str) -> usize,
+    separator: &str,
+) -> Vec<String> {
+    let mut packed = Vec::new();
+    let mut current = String::new();
+    for block in blocks {
+        let candidate = if current.is_empty() {
+            block.clone()
+        } else {
+            format!("{current}{separator}{block}")
+        };
+        if measure(&candidate) <= max_length {
+            current = candidate;
+            continue;
+        }
+        if !current.is_empty() {
+            packed.push(std::mem::take(&mut current));
+        }
+        if measure(block) <= max_length {
+            current = block.clone();
+        } else {
+            packed.push(block.clone());
+        }
+    }
+    if !current.is_empty() {
+        packed.push(current);
+    }
+    packed
+}
+
+/// Newline-preferred splitting (stream-consumer derived), reserving headroom for fence markers
+/// a balancing pass may add.
+fn chunk_newline_preferred(
+    text: &str,
+    limit: usize,
+    measure: &impl Fn(&str) -> usize,
+) -> Vec<String> {
+    if measure(text) <= limit {
+        return vec![text.to_owned()];
+    }
+    let split_limit = if text.contains("```") {
+        std::cmp::max(std::cmp::max(limit.saturating_sub(16), limit / 2), 1)
+    } else {
+        limit
+    };
+    let mut chunks = Vec::new();
+    let mut remaining = text.to_owned();
+    while measure(&remaining) > split_limit {
+        let chars: Vec<char> = remaining.chars().collect();
+        let budget = custom_unit_to_cp(&chars, split_limit, measure);
+        let region: String = chars[..budget].iter().collect();
+        let mut split_at = match region.rfind('\n') {
+            Some(byte) => region[..byte].chars().count(),
+            None => budget,
+        };
+        if split_at < budget / 2 {
+            split_at = budget;
+        }
+        chunks.push(chars[..split_at].iter().collect());
+        remaining = chars[split_at..]
+            .iter()
+            .collect::<String>()
+            .trim_start_matches('\n')
+            .to_owned();
+    }
+    if !remaining.is_empty() {
+        chunks.push(remaining);
+    }
+    chunks
+}
+
+/// Yuanbao-derived paragraph/atom chunking: greedy merge, indivisible oversized fences/tables,
+/// then split oversized divisible chunks at paragraph boundaries and merge small neighbours.
+fn chunk_markdown_paragraphs(
+    text: &str,
+    max_chars: usize,
+    measure: &impl Fn(&str) -> usize,
+) -> Vec<String> {
+    if measure(text) <= max_chars {
+        return vec![text.to_owned()];
+    }
+    let mut chunks = Vec::new();
+    let mut indivisible = Vec::new();
+    let mut current_parts: Vec<String> = Vec::new();
+    let mut current_len = 0;
+    for atom in split_markdown_atoms(text) {
+        let atom_len = measure(&atom);
+        let mut separator_len = if current_parts.is_empty() { 0 } else { 2 };
+        if current_len + separator_len + atom_len > max_chars && !current_parts.is_empty() {
+            chunks.push(current_parts.join("\n\n"));
+            current_parts.clear();
+            current_len = 0;
+            separator_len = 0;
+        }
+        if current_parts.is_empty()
+            && atom_len > max_chars
+            && (is_fence_atom(&atom) || is_table_atom(&atom))
+        {
+            indivisible.push(true);
+            chunks.push(atom);
+            continue;
+        }
+        current_parts.push(atom);
+        current_len += separator_len + atom_len;
+    }
+    if !current_parts.is_empty() {
+        chunks.push(current_parts.join("\n\n"));
+    }
+    let mut result = Vec::new();
+    for (index, chunk) in chunks.into_iter().enumerate() {
+        if measure(&chunk) <= max_chars
+            || indivisible.get(index).copied().unwrap_or(false)
+            || text_has_unclosed_fence(&chunk)
+        {
+            result.push(chunk);
+            continue;
+        }
+        let mut remaining = chunk;
+        while measure(&remaining) > max_chars {
+            let (head, tail) = split_at_paragraph_boundary(&remaining, max_chars, measure);
+            let (head, next) = if head.is_empty() {
+                let chars: Vec<char> = remaining.chars().collect();
+                let cut = custom_unit_to_cp(&chars, max_chars, measure).max(1);
+                (
+                    chars[..cut].iter().collect::<String>(),
+                    chars[cut..].iter().collect::<String>(),
+                )
+            } else {
+                (head, tail)
+            };
+            if !head.is_empty() {
+                result.push(head);
+            }
+            remaining = next;
+        }
+        if !remaining.is_empty() {
+            result.push(remaining);
+        }
+    }
+    let mut merged: Vec<String> = Vec::new();
+    for chunk in result {
+        if merged.is_empty() {
+            merged.push(chunk);
+            continue;
+        }
+        let combined = format!("{}\n\n{}", merged.last().unwrap(), chunk);
+        if measure(&combined) <= max_chars {
+            *merged.last_mut().unwrap() = combined;
+        } else {
+            merged.push(chunk);
+        }
+    }
+    merged.retain(|chunk| !chunk.is_empty());
+    merged
+}
+
+/// Split Markdown into chunks of at most `limit`, respecting fences. `prefer_paragraphs` uses the
+/// Yuanbao atom pipeline; otherwise newline-preferred hard splitting. `balance_fences` closes and
+/// reopens fences at chunk boundaries so each chunk renders standalone.
+pub fn split_text_fence_aware(
+    text: &str,
+    limit: usize,
+    measure: impl Fn(&str) -> usize,
+    prefer_paragraphs: bool,
+    balance_fences: bool,
+) -> Vec<String> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let chunks = if prefer_paragraphs {
+        chunk_markdown_paragraphs(text, limit, &measure)
+    } else {
+        chunk_newline_preferred(text, limit, &measure)
+    };
+    if balance_fences {
+        balance_fences_across_chunks(&chunks)
+    } else {
+        chunks
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -567,5 +934,125 @@ mod tests {
                 }
             }
         }
+    }
+    fn samples() -> Vec<String> {
+        let long_paras =
+            ("This is a sentence that goes on for a while. ".repeat(8) + "\n\n").repeat(6);
+        let fenced = format!(
+            "Header line\n\n```js\n{}\n```\n\nTail paragraph after the code block ends here.",
+            (0..30)
+                .map(|index| format!("console.log({index}); // padding padding"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let unclosed = format!(
+            "Some text before.\n\n```bash\necho one\n{}",
+            "echo more stuff here to pad the line out\n".repeat(10)
+        );
+        let table = format!(
+            "Intro paragraph.\n\n| col1 | col2 |\n|------|------|\n{}\n\nDone.",
+            (0..40)
+                .map(|index| format!("| value{index} | data{index} |"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let cjk =
+            "这是一个中文段落，包含了很多字符。用于测试宽字符处理。这句话结束了。\n\n".repeat(10);
+        let mixed = "Start.\n\n```sql\nSELECT * FROM t;\n```\n\n| x | y |\n|---|---|\n| 1 | 2 |\n\nEnd paragraph with some extra words to pad things out.".to_owned();
+        vec![
+            long_paras,
+            fenced,
+            unclosed,
+            table,
+            cjk,
+            mixed,
+            "x".repeat(500),
+        ]
+    }
+
+    #[test]
+    fn paragraph_mode_respects_the_limit_unless_an_atom_is_oversized() {
+        for sample in samples() {
+            for limit in [80, 200, 400] {
+                let chunks = split_text_fence_aware(
+                    &sample,
+                    limit,
+                    |text| text.chars().count(),
+                    true,
+                    false,
+                );
+                let oversized_atom = split_markdown_atoms(&sample)
+                    .iter()
+                    .any(|atom| atom.chars().count() > limit);
+                for chunk in chunks {
+                    if chunk.chars().count() > limit {
+                        assert!(
+                            oversized_atom,
+                            "chunk of {} > {limit} without an oversized atom",
+                            chunk.chars().count()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn newline_mode_balances_every_chunk() {
+        for sample in samples() {
+            let chunks =
+                split_text_fence_aware(&sample, 100, |text| text.chars().count(), false, true);
+            for chunk in chunks {
+                assert!(!text_has_unclosed_fence(&chunk), "{chunk}");
+            }
+        }
+    }
+
+    #[test]
+    fn paragraph_boundary_keeps_head_plus_tail() {
+        for sample in samples() {
+            let (head, tail) =
+                split_at_paragraph_boundary(&sample, 100, |text| text.chars().count());
+            assert_eq!(format!("{head}{tail}"), sample);
+            assert!(
+                head.chars().count() <= 100
+                    || !sample.chars().take(100).collect::<String>().contains('\n')
+            );
+        }
+    }
+
+    #[test]
+    fn atoms_keep_a_fence_whole() {
+        let atoms = split_markdown_atoms(&samples()[1]);
+        let fences: Vec<&String> = atoms
+            .iter()
+            .filter(|atom| atom.trim_start().starts_with("```"))
+            .collect();
+        assert_eq!(fences.len(), 1);
+        assert!(fences[0].trim_end().ends_with("```"));
+    }
+
+    #[test]
+    fn streaming_fences_merge_and_separators_follow_the_boundary() {
+        let chunks = vec![
+            "intro\n```py\ncode line".to_owned(),
+            "more code\n```\ntail".to_owned(),
+        ];
+        let merged = merge_streaming_fences(&chunks);
+        assert_eq!(merged.len(), 1);
+        assert!(!text_has_unclosed_fence(&merged[0]));
+        assert_eq!(infer_block_separator("text\n```", "next"), "\n");
+        assert_eq!(infer_block_separator("text", "```py\nx"), "\n");
+        assert_eq!(infer_block_separator("| a | b |", "| c | d |"), "\n");
+        assert_eq!(infer_block_separator("plain", "plain"), "\n\n");
+    }
+
+    #[test]
+    fn greedy_packing_keeps_blocks_whole() {
+        let blocks = vec!["a".repeat(40), "b".repeat(40), "c".repeat(40)];
+        let packed = greedy_pack_blocks(&blocks, 100, |text| text.chars().count(), "\n\n");
+        assert_eq!(packed.len(), 2);
+        assert_eq!(packed[0], format!("{}\n\n{}", blocks[0], blocks[1]));
+        assert_eq!(packed[1], blocks[2]);
     }
 }
