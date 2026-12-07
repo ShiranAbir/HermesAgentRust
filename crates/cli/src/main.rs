@@ -8,6 +8,7 @@ mod cron_run;
 mod cron_tick;
 mod dump_cmd;
 mod interactive;
+mod logs_cmd;
 mod mcp_list;
 mod memory_cmd;
 mod profiles;
@@ -155,6 +156,30 @@ enum Action {
         /// Show redacted API key prefixes instead of just set/not set.
         #[arg(long)]
         show_keys: bool,
+    },
+    /// View and filter profile log files.
+    Logs {
+        /// Log to view: agent (default), errors, gateway, gui, desktop, update, handoff, mcp, or list.
+        #[arg(default_value = "agent")]
+        log_name: String,
+        /// Number of recent lines to show (default 50).
+        #[arg(short = 'n', long, default_value_t = 50)]
+        lines: usize,
+        /// Follow the log in real time.
+        #[arg(short, long)]
+        follow: bool,
+        /// Minimum log level to show (DEBUG, INFO, WARNING, ERROR, CRITICAL).
+        #[arg(long)]
+        level: Option<String>,
+        /// Filter by session ID substring.
+        #[arg(long)]
+        session: Option<String>,
+        /// Show lines since TIME ago (e.g. 1h, 30m, 2d).
+        #[arg(long)]
+        since: Option<String>,
+        /// Filter by component: gateway, agent, tools, cli, cron, gui.
+        #[arg(long)]
+        component: Option<String>,
     },
     /// Inspect built-in memory, disable an external provider, or erase the built-in stores.
     Memory {
@@ -875,6 +900,29 @@ async fn main() -> Result<()> {
         Action::Tools { summary, action } => {
             let root = profiles.select(cli.profile.as_deref())?;
             tools_cmd::run(&root, action, summary)?;
+        }
+        Action::Logs {
+            log_name,
+            lines,
+            follow,
+            level,
+            session,
+            since,
+            component,
+        } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            logs_cmd::run(
+                &root,
+                &logs_cmd::Options {
+                    log_name: &log_name,
+                    lines,
+                    follow,
+                    level: level.as_deref(),
+                    session: session.as_deref(),
+                    since: since.as_deref(),
+                    component: component.as_deref(),
+                },
+            )?;
         }
         Action::Memory { action } => {
             let root = profiles.select(cli.profile.as_deref())?;

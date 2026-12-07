@@ -147,7 +147,7 @@ cli:insights	cli_subcommand	hermes_cli/subcommands/insights.py	none		upstream he
 cli:journey	cli_subcommand	hermes_cli/subcommands/journey.py	none		upstream hermes_cli/subcommands/journey.py; needs agent runtime/CLI infra
 cli:login	cli_subcommand	hermes_cli/subcommands/login.py	none		upstream hermes_cli/subcommands/login.py; needs providers auth flows
 cli:logout	cli_subcommand	hermes_cli/subcommands/logout.py	none		upstream hermes_cli/subcommands/logout.py; needs providers auth flows
-cli:logs	cli_subcommand	hermes_cli/subcommands/logs.py	none		upstream hermes_cli/subcommands/logs.py; needs agent runtime/CLI infra
+cli:logs	cli_subcommand	hermes_cli/subcommands/logs.py	partial	crates/cli/src/logs_cmd.rs	list/tail with level, session, since and component filters plus follow; no log writer yet and root-home update/handoff logs read from the selected profile
 cli:mcp	cli_subcommand	hermes_cli/subcommands/mcp.py	partial	crates/cli/src/main.rs	
 cli:mcp add	cli_subcommand	hermes_cli/subcommands/mcp.py	none		upstream hermes_cli/subcommands/mcp.py; needs MCP client in tools crate
 cli:mcp catalog	cli_subcommand	hermes_cli/subcommands/mcp.py	none		upstream hermes_cli/subcommands/mcp.py; needs MCP client in tools crate

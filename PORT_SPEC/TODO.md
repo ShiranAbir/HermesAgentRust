@@ -247,6 +247,11 @@ upstream tool, command, route and key with its port status.
     profile-name completion after `-p`/`--profile` and for profile actions that take a name.
     The profile directory is the upstream `~/.hermes/profiles` default; the selected Rust
     state directory is an open gap.
+  - [x] Port `hermes logs`: list profile log files with sizes and ages; tail the last N lines
+    (chunked reads for files over 1 MiB) with level, session, `--since` and component filters,
+    carrying the verdict of unstamped continuation lines; live `--follow`. The Rust port does
+    not write these logs yet, and the root-home update/handoff logs are read from the selected
+    profile.
   - [x] Resolve credentials and env through the selected profile `.env` (python-dotenv syntax, `.env` beats process env, launch-only keys, profile isolation, no process-env mutation) for all three provider adapters, Firecrawl, the gateway API settings and yolo mode.
   - [ ] Credential gaps: `${VAR}` interpolation, project `.env`, `.op.env`/external secret sources, managed `.env`, credentials in `config.yaml`, remaining raw env reads (terminal timeout, proxies, skills platform).
   - [x] Preserve session parent IDs and timestamps in atomic imports.

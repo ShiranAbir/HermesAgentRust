@@ -1,0 +1,499 @@
+//! `hermes logs` — view and filter profile log files.
+//!
+//! Ports upstream `hermes_cli/logs.py`: the known log names, last-N tailing (chunked for files
+//! over 1 MiB), level/session/since/component filters with unstamped continuation lines, a live
+//! follow loop, and the directory listing. The Rust port does not write these logs yet; the
+//! command reads whatever the profile's `logs/` directory holds.
+
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use chrono::{Local, NaiveDateTime};
+use regex::Regex;
+
+const LOG_FILES: [(&str, &str); 8] = [
+    ("agent", "agent.log"),
+    ("errors", "errors.log"),
+    ("gateway", "gateway.log"),
+    ("gui", "gui.log"),
+    ("desktop", "desktop.log"),
+    ("update", "update.log"),
+    ("handoff", "desktop-update-handoff.log"),
+    ("mcp", "mcp-stderr.log"),
+];
+
+const LEVEL_ORDER: [(&str, usize); 5] = [
+    ("DEBUG", 0),
+    ("INFO", 1),
+    ("WARNING", 2),
+    ("ERROR", 3),
+    ("CRITICAL", 4),
+];
+
+const COMPONENT_PREFIXES: [(&str, &[&str]); 6] = [
+    (
+        "gateway",
+        &[
+            "gateway",
+            "hermes_plugins",
+            "plugins.platforms",
+            "agent.memory_caller_scope",
+        ],
+    ),
+    (
+        "agent",
+        &["agent", "run_agent", "model_tools", "batch_runner"],
+    ),
+    (
+        "tools",
+        &[
+            "tools",
+            "browser",
+            "speech",
+            "utils.url_safety",
+            "approval",
+            "bots",
+            "terminal_backends",
+        ],
+    ),
+    ("cli", &["hermes_cli", "cli"]),
+    ("cron", &["cron"]),
+    (
+        "gui",
+        &[
+            "hermes_cli.web_server",
+            "hermes_cli.pty_bridge",
+            "hermes_cli.desktop",
+            "tui_gateway",
+            "uvicorn",
+        ],
+    ),
+];
+
+static TIMESTAMP_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})").expect("timestamp pattern")
+});
+static LEVEL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\s(DEBUG|INFO|WARNING|ERROR|CRITICAL)\s").expect("level pattern")
+});
+static LOGGER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\s(?:DEBUG|INFO|WARNING|ERROR|CRITICAL)(?:\s+\[.*?\])?\s+(\S+):")
+        .expect("logger pattern")
+});
+static SINCE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(\d+)\s*([smhd])$").expect("since pattern"));
+
+/// What one `hermes logs` invocation reads.
+pub struct Options<'a> {
+    pub log_name: &'a str,
+    pub lines: usize,
+    pub follow: bool,
+    pub level: Option<&'a str>,
+    pub session: Option<&'a str>,
+    pub since: Option<&'a str>,
+    pub component: Option<&'a str>,
+}
+
+fn log_path(root: &Path, log_name: &str) -> Option<PathBuf> {
+    let filename = LOG_FILES
+        .iter()
+        .find(|(name, _)| *name == log_name)
+        .map(|(_, filename)| *filename)?;
+    Some(root.join("logs").join(filename))
+}
+
+fn parse_since(value: &str) -> Option<NaiveDateTime> {
+    let lowered = value.trim().to_lowercase();
+    let captures = SINCE_RE.captures(lowered.as_str())?;
+    let amount: i64 = captures.get(1)?.as_str().parse().ok()?;
+    let duration = match captures.get(2)?.as_str() {
+        "s" => chrono::Duration::seconds(amount),
+        "m" => chrono::Duration::minutes(amount),
+        "h" => chrono::Duration::hours(amount),
+        "d" => chrono::Duration::days(amount),
+        _ => return None,
+    };
+    Some(Local::now().naive_local() - duration)
+}
+
+fn line_timestamp(line: &str) -> Option<NaiveDateTime> {
+    let captures = TIMESTAMP_RE.captures(line)?;
+    let stamp = captures.get(1)?.as_str().replace('T', " ");
+    NaiveDateTime::parse_from_str(&stamp, "%Y-%m-%d %H:%M:%S").ok()
+}
+
+fn line_level(line: &str) -> Option<&str> {
+    LEVEL_RE
+        .captures(line)
+        .and_then(|captures| captures.get(1).map(|level| level.as_str()))
+}
+
+fn logger_name(line: &str) -> Option<&str> {
+    LOGGER_RE
+        .captures(line)
+        .and_then(|captures| captures.get(1).map(|name| name.as_str()))
+}
+
+fn matches_component(line: &str, prefixes: &[&str]) -> bool {
+    logger_name(line).is_some_and(|name| prefixes.iter().any(|prefix| name.starts_with(prefix)))
+}
+
+fn matches_filters(
+    line: &str,
+    min_level: Option<&str>,
+    session: Option<&str>,
+    since: Option<NaiveDateTime>,
+    component: Option<&[&str]>,
+) -> bool {
+    if let Some(cutoff) = since
+        && let Some(timestamp) = line_timestamp(line)
+        && timestamp < cutoff
+    {
+        return false;
+    }
+    if let Some(minimum) = min_level
+        && let Some(level) = line_level(line)
+    {
+        let rank = |value: &str| {
+            LEVEL_ORDER
+                .iter()
+                .find(|(name, _)| *name == value)
+                .map(|(_, rank)| *rank)
+                .unwrap_or(0)
+        };
+        if rank(level) < rank(minimum) {
+            return false;
+        }
+    }
+    if let Some(needle) = session
+        && !line.contains(needle)
+    {
+        return false;
+    }
+    component.is_none_or(|prefixes| matches_component(line, prefixes))
+}
+
+/// Stateful filters over consecutive lines: an unstamped line continues the record above it.
+struct LineFilter {
+    min_level: Option<String>,
+    session: Option<String>,
+    since: Option<NaiveDateTime>,
+    component: Option<Vec<&'static str>>,
+    carry: Option<bool>,
+}
+
+impl LineFilter {
+    fn new(
+        level: Option<&str>,
+        session: Option<&str>,
+        since: Option<NaiveDateTime>,
+        component: Option<&str>,
+    ) -> Result<Self> {
+        let component = component
+            .map(|name| {
+                COMPONENT_PREFIXES
+                    .iter()
+                    .find(|(component, _)| *component == name)
+                    .map(|(_, prefixes)| prefixes.to_vec())
+                    .with_context(|| {
+                        format!(
+                            "unknown component: {name}. Available: {}",
+                            COMPONENT_PREFIXES
+                                .iter()
+                                .map(|(component, _)| *component)
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    })
+            })
+            .transpose()?;
+        Ok(Self {
+            min_level: level.map(str::to_owned),
+            session: session.map(str::to_owned),
+            since,
+            component,
+            carry: None,
+        })
+    }
+
+    fn keep(&mut self, line: &str) -> bool {
+        let component = self.component.as_deref();
+        if line_timestamp(line).is_some() {
+            self.carry = Some(matches_filters(
+                line,
+                self.min_level.as_deref(),
+                self.session.as_deref(),
+                self.since,
+                component,
+            ));
+        } else if self.carry.is_none() {
+            let timed = self.since.is_some() || self.min_level.is_some();
+            return !timed
+                && matches_filters(
+                    line,
+                    self.min_level.as_deref(),
+                    self.session.as_deref(),
+                    self.since,
+                    component,
+                );
+        }
+        self.carry.unwrap_or(false)
+    }
+}
+
+/// Print the profile's log files with sizes and ages.
+pub fn list(root: &Path) -> Result<()> {
+    let log_dir = root.join("logs");
+    if !log_dir.exists() {
+        println!("No logs directory at {}/logs/", root.display());
+        return Ok(());
+    }
+    println!("Log files in {}/logs/:\n", root.display());
+    let mut entries: Vec<PathBuf> = fs::read_dir(&log_dir)
+        .with_context(|| format!("read {}", log_dir.display()))?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.extension().is_some_and(|extension| extension == "log"))
+        .collect();
+    entries.sort();
+    if entries.is_empty() {
+        println!("  (no log files yet — run 'hermes chat' to generate logs)");
+        return Ok(());
+    }
+    for path in entries {
+        let metadata = fs::metadata(&path)?;
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("log");
+        println!(
+            "  {:<25} {:>8}   {}",
+            name,
+            size_label(metadata.len()),
+            age_label(metadata.modified()?)
+        );
+    }
+    Ok(())
+}
+
+/// Tail (and optionally follow) one log with the active filters.
+pub fn run(root: &Path, options: &Options<'_>) -> Result<()> {
+    if options.log_name == "list" {
+        return list(root);
+    }
+    let path = log_path(root, options.log_name).with_context(|| {
+        format!(
+            "unknown log: '{}'. Available: {}",
+            options.log_name,
+            LOG_FILES
+                .iter()
+                .map(|(name, _)| *name)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    })?;
+    if !path.exists() {
+        bail!(
+            "log file not found: {}\n(logs are created when Hermes runs — try 'hermes chat' first)",
+            path.display()
+        );
+    }
+    let since = options
+        .since
+        .map(|value| {
+            parse_since(value).with_context(|| {
+                format!("invalid --since value: '{value}'. Use a format like '1h', '30m', '2d'.")
+            })
+        })
+        .transpose()?;
+    let level = options.level.map(|value| value.to_ascii_uppercase());
+    if let Some(level) = &level
+        && !LEVEL_ORDER.iter().any(|(name, _)| name == level)
+    {
+        bail!(
+            "invalid --level: '{}'. Use DEBUG, INFO, WARNING, ERROR, or CRITICAL.",
+            options.level.unwrap_or_default()
+        );
+    }
+    let component = options.component.map(str::to_lowercase);
+    let mut filter = LineFilter::new(
+        level.as_deref(),
+        options.session,
+        since,
+        component.as_deref(),
+    )?;
+    let has_filters =
+        level.is_some() || options.session.is_some() || since.is_some() || component.is_some();
+    let mut lines = read_last_n_lines(
+        &path,
+        if has_filters {
+            std::cmp::max(options.lines * 20, 2000)
+        } else {
+            options.lines
+        },
+    )?;
+    if has_filters {
+        lines = lines
+            .into_iter()
+            .filter(|line| filter.keep(line))
+            .collect::<Vec<_>>();
+    }
+    let lines = lines
+        .into_iter()
+        .rev()
+        .take(options.lines)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>();
+
+    let mut parts = Vec::new();
+    if let Some(level) = &level {
+        parts.push(format!("level>{level}"));
+    }
+    if let Some(session) = options.session {
+        parts.push(format!("session={session}"));
+    }
+    if let Some(component) = options.component {
+        parts.push(format!("component={component}"));
+    }
+    if let Some(since) = options.since {
+        parts.push(format!("since={since}"));
+    }
+    let filters = if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", parts.join(", "))
+    };
+    let mode = if options.follow {
+        "Ctrl+C to stop".to_owned()
+    } else {
+        format!("last {}", options.lines)
+    };
+    println!(
+        "--- {}/logs/{}{filters} ({mode}) ---",
+        root.display(),
+        LOG_FILES
+            .iter()
+            .find(|(name, _)| *name == options.log_name)
+            .map(|(_, filename)| *filename)
+            .unwrap_or_default()
+    );
+    for line in lines {
+        print!("{line}");
+    }
+    if options.follow {
+        follow(&path, &mut filter)?;
+    }
+    Ok(())
+}
+
+fn read_last_n_lines(path: &Path, count: usize) -> Result<Vec<String>> {
+    const INLINE_LIMIT: u64 = 1_048_576;
+    let size = fs::metadata(path)?.len();
+    if size == 0 {
+        return Ok(Vec::new());
+    }
+    if size <= INLINE_LIMIT {
+        let text = fs::read_to_string(path).unwrap_or_else(|_| String::new());
+        let lines = text
+            .lines()
+            .map(|line| format!("{line}\n"))
+            .collect::<Vec<_>>();
+        return Ok(lines
+            .into_iter()
+            .rev()
+            .take(count)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect());
+    }
+    let mut file = File::open(path)?;
+    let mut chunk_size: u64 = 8192;
+    let mut lines: Vec<Vec<u8>> = Vec::new();
+    let mut position = size;
+    while position > 0 && lines.len() <= count + 1 {
+        let read_size = chunk_size.min(position);
+        position -= read_size;
+        file.seek(SeekFrom::Start(position))?;
+        let mut buffer = vec![0_u8; usize::try_from(read_size)?];
+        file.read_exact(&mut buffer)?;
+        let chunk_lines = buffer
+            .split(|byte| *byte == b'\n')
+            .map(|line| line.to_vec())
+            .collect::<Vec<_>>();
+        if lines.is_empty() {
+            lines = chunk_lines;
+        } else {
+            let trailing = chunk_lines.last().cloned().unwrap_or_default();
+            lines[0] = [trailing, lines[0].clone()].concat();
+            lines = [
+                &chunk_lines[..chunk_lines.len().saturating_sub(1)],
+                &lines[..],
+            ]
+            .concat();
+        }
+        chunk_size = (chunk_size * 2).min(65536);
+    }
+    let decoded = lines
+        .into_iter()
+        .filter(|raw| raw.iter().any(|byte| !byte.is_ascii_whitespace()))
+        .map(|raw| format!("{}\n", String::from_utf8_lossy(&raw)))
+        .collect::<Vec<_>>();
+    Ok(decoded
+        .into_iter()
+        .rev()
+        .take(count)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect())
+}
+
+fn follow(path: &Path, filter: &mut LineFilter) -> Result<()> {
+    let file = File::open(path)?;
+    let mut reader = BufReader::new(file);
+    reader.seek(SeekFrom::End(0))?;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            std::thread::sleep(Duration::from_millis(300));
+        } else if filter.keep(&line) {
+            print!("{line}");
+            std::io::stdout().flush()?;
+        }
+    }
+}
+
+fn size_label(size: u64) -> String {
+    if size < 1024 {
+        format!("{size}B")
+    } else if size < 1024 * 1024 {
+        format!("{:.1}KB", size as f64 / 1024.0)
+    } else {
+        format!("{:.1}MB", size as f64 / (1024.0 * 1024.0))
+    }
+}
+
+fn age_label(modified: std::time::SystemTime) -> String {
+    let age = std::time::SystemTime::now()
+        .duration_since(modified)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    if age < 60 {
+        "just now".to_owned()
+    } else if age < 3600 {
+        format!("{}m ago", age / 60)
+    } else if age < 86400 {
+        format!("{}h ago", age / 3600)
+    } else {
+        chrono::DateTime::<Local>::from(modified)
+            .format("%Y-%m-%d")
+            .to_string()
+    }
+}

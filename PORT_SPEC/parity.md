@@ -2524,6 +2524,23 @@ reset_reports_nothing_to_do_when_files_are_absent}`.
 Open gaps: external provider setup/status plugin details, managed providers, provider
 configuration writes and `setup` remain unported.
 
+## Log viewer
+
+Upstream: `hermes_cli/logs.py` (`tail_log`, `list_logs`, `_LineFilter`) and
+`hermes_cli/subcommands/logs.py` at the pinned commit. Rust: `hermes logs` in
+`crates/cli/src/logs_cmd.rs`.
+
+Ported: the known log names, `list` with sizes and ages, last-N tailing with chunked reads for
+files over 1 MiB, level/session/`--since`/component filters, unstamped continuation lines
+inheriting the record verdict above them, and a live `--follow` loop. Evidence:
+`logs_cli::{list_reports_log_files_with_sizes,tail_prints_the_last_lines_and_a_header,
+level_session_and_component_filters_keep_continuations,since_shows_only_recent_records,
+unknown_names_and_missing_files_fail_with_actionable_text}`.
+
+Open gaps: the Rust port does not write these logs yet; the root-home `update`/`handoff` logs
+are read from the selected profile rather than the default root; canonical logger-name mapping
+is skipped; `--follow` is implemented but not covered by an automated test.
+
 ## Web tools
 
 Upstream: `tools/web_tools.py`, `web_tools_extract.py`, `web_tools_truncate.py`,
