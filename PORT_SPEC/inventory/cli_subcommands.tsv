@@ -159,11 +159,11 @@ cli:mcp picker	cli_subcommand	hermes_cli/subcommands/mcp.py	none		upstream herme
 cli:mcp reauth	cli_subcommand	hermes_cli/subcommands/mcp.py	none		upstream hermes_cli/subcommands/mcp.py; needs MCP client in tools crate
 cli:mcp remove	cli_subcommand	hermes_cli/subcommands/mcp.py	none		upstream hermes_cli/subcommands/mcp.py; needs MCP client in tools crate
 cli:mcp test	cli_subcommand	hermes_cli/subcommands/mcp.py	none		upstream hermes_cli/subcommands/mcp.py; needs MCP client in tools crate
-cli:memory	cli_subcommand	hermes_cli/subcommands/memory.py	none		upstream hermes_cli/subcommands/memory.py; needs memory provider plugins
-cli:memory off	cli_subcommand	hermes_cli/subcommands/memory.py	none		upstream hermes_cli/subcommands/memory.py; needs memory provider plugins
-cli:memory reset	cli_subcommand	hermes_cli/subcommands/memory.py	none		upstream hermes_cli/subcommands/memory.py; needs memory provider plugins
+cli:memory	cli_subcommand	hermes_cli/subcommands/memory.py	partial	crates/cli/src/memory_cmd.rs	status/off/reset ported for built-in memory; external provider setup and plugin status remain open
+cli:memory off	cli_subcommand	hermes_cli/subcommands/memory.py	partial	crates/cli/src/memory_cmd.rs	clears memory.provider with comment-preserving config edits
+cli:memory reset	cli_subcommand	hermes_cli/subcommands/memory.py	partial	crates/cli/src/memory_cmd.rs	erases MEMORY.md/USER.md with target selection, sizes and a confirmation gate
 cli:memory setup	cli_subcommand	hermes_cli/subcommands/memory.py	none		upstream hermes_cli/subcommands/memory.py; needs memory provider plugins
-cli:memory status	cli_subcommand	hermes_cli/subcommands/memory.py	none		upstream hermes_cli/subcommands/memory.py; needs memory provider plugins
+cli:memory status	cli_subcommand	hermes_cli/subcommands/memory.py	partial	crates/cli/src/memory_cmd.rs	built-in enablement and tool availability; external provider plugin details remain open
 cli:migrate	cli_subcommand	hermes_cli/subcommands/migrate.py	none		upstream hermes_cli/subcommands/migrate.py; needs agent runtime/CLI infra
 cli:migrate relay	cli_subcommand	hermes_cli/subcommands/migrate.py	none		upstream hermes_cli/subcommands/migrate.py; needs agent runtime/CLI infra
 cli:migrate xai	cli_subcommand	hermes_cli/subcommands/migrate.py	none		upstream hermes_cli/subcommands/migrate.py; needs agent runtime/CLI infra

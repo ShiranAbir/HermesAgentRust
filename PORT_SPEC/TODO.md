@@ -312,6 +312,10 @@ upstream tool, command, route and key with its port status.
   - [x] Port the built-in `memory` tool (add, patch, remove, batch `operations`) over the
     profile's `memories/MEMORY.md` and `USER.md`, with char limits, duplicate and
     threat scanning, and the frozen prompt snapshot after SOUL.md on all three adapters.
+  - [x] Port `hermes memory status|off|reset`: built-in MEMORY.md/USER.md enablement and
+    memory-tool availability, clearing `memory.provider` through comment-preserving config
+    edits, and erasing the built-in stores with target selection, sizes and a confirmation gate.
+    External provider setup and plugin status remain open.
   - [ ] Finish built-in memory: external memory providers (NFKC folding in the threat
     scan is ported). (Write-approval staging, `/memory` commands, the background-review delete gate
     and memory nudges are ported; see the background review item below.)

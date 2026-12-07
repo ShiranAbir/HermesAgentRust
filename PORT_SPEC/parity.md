@@ -2506,6 +2506,24 @@ Open gaps: upstream counts through its own session/message repositories (source 
 archived defaults) and formats sizes from its store location; the Rust schema counts stored
 rows directly and does not project lineage.
 
+## Memory CLI
+
+Upstream: `hermes_cli/main_agent_cmds.py::cmd_memory` (`off`, `reset`) and
+`hermes_cli/memory_setup.py::cmd_status` at the pinned commit. Rust: `hermes memory status|off|reset`
+in `crates/cli/src/memory_cmd.rs`.
+
+Ported: `status` shows MEMORY.md/USER.md enablement, memory-tool availability from the CLI
+toolset and built-in store flags, and the configured provider (or `(none — built-in only)`);
+`off` clears `memory.provider` through the comment-preserving config editor; `reset` lists the
+existing MEMORY.md/USER.md files with sizes, gates deletion on a typed `yes` or `--yes`,
+honours `--target all|memory|user`, refuses non-regular files and reports an empty store.
+Evidence: `memory_cli::{status_reports_built_in_settings_and_provider,
+off_clears_the_provider_and_keeps_comments,reset_deletes_selected_files_after_confirmation,
+reset_reports_nothing_to_do_when_files_are_absent}`.
+
+Open gaps: external provider setup/status plugin details, managed providers, provider
+configuration writes and `setup` remain unported.
+
 ## Web tools
 
 Upstream: `tools/web_tools.py`, `web_tools_extract.py`, `web_tools_truncate.py`,

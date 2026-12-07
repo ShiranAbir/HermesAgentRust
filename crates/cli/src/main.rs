@@ -9,6 +9,7 @@ mod cron_tick;
 mod dump_cmd;
 mod interactive;
 mod mcp_list;
+mod memory_cmd;
 mod profiles;
 mod save_transcript;
 mod slash;
@@ -154,6 +155,11 @@ enum Action {
         /// Show redacted API key prefixes instead of just set/not set.
         #[arg(long)]
         show_keys: bool,
+    },
+    /// Inspect built-in memory, disable an external provider, or erase the built-in stores.
+    Memory {
+        #[command(subcommand)]
+        action: MemoryAction,
     },
     /// Print a shell completion script for bash, zsh or fish.
     Completion {
@@ -302,6 +308,23 @@ enum SkillsAction {
         /// Print stable JSON metadata and the bounded SKILL.md preview.
         #[arg(long)]
         json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum MemoryAction {
+    /// Show built-in memory settings and the configured external provider.
+    Status,
+    /// Disable the external memory provider (built-in memory stays active).
+    Off,
+    /// Erase built-in memory files after listing them.
+    Reset {
+        /// Skip the confirmation prompt.
+        #[arg(long)]
+        yes: bool,
+        /// Which store to reset: all (default), memory, or user.
+        #[arg(long, default_value = "all", value_parser = ["all", "memory", "user"])]
+        target: String,
     },
 }
 
@@ -852,6 +875,14 @@ async fn main() -> Result<()> {
         Action::Tools { summary, action } => {
             let root = profiles.select(cli.profile.as_deref())?;
             tools_cmd::run(&root, action, summary)?;
+        }
+        Action::Memory { action } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            match action {
+                MemoryAction::Status => memory_cmd::status(&root)?,
+                MemoryAction::Off => memory_cmd::off(&root)?,
+                MemoryAction::Reset { yes, target } => memory_cmd::reset(&root, yes, &target)?,
+            }
         }
         Action::Dump { show_keys } => {
             let root = profiles.select(cli.profile.as_deref())?;
