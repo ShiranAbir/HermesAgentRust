@@ -6,4 +6,7 @@
 pub mod api_server;
 pub mod background_review;
 pub mod compaction;
+pub mod delivery;
+pub mod platform;
+pub mod registry;
 pub mod session_prompt;

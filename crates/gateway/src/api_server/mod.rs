@@ -7,8 +7,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use hermes_providers::{ApiMode, auxiliary, custom as providers};
-use hermes_tools::profile_config as profiles;
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use axum::body::Bytes;
@@ -24,12 +22,14 @@ use hermes_config::toolsets::platform_toolsets;
 use hermes_contracts::ToolCall;
 use hermes_contracts::{Message, TokenUsage, TurnEvent};
 use hermes_providers::ChatModel;
+use hermes_providers::{ApiMode, auxiliary, custom as providers};
 use hermes_runtime::approval::{ApprovalRequest, ApprovalScope, SessionApprovals};
 use hermes_runtime::{
     AdapterError, ApprovalDecision, CommittedTurn, Session, ToolDispatcher, ToolPreparation,
     TurnError, TurnInput, TurnLimits, run_turn,
 };
 use hermes_sqlite::{SessionNotFound, SqliteSession};
+use hermes_tools::profile_config as profiles;
 use hermes_tools::workspace::Workspace;
 use hermes_tools::{Tools, Toolset};
 use messages::{ChatRequestError, ChatTurn, coerce_request_bool, parse_chat_messages};
@@ -44,6 +44,7 @@ use tokio_util::sync::CancellationToken;
 mod approval;
 mod idempotency;
 mod messages;
+pub mod platform;
 mod review;
 mod runs;
 mod tool_progress;

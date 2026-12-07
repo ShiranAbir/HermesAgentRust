@@ -1466,7 +1466,7 @@ the session ID rather than a random token.
 `_handle_chat_completions` runs a buffered turn through `_run_idempotent`
 (`gateway/platforms/api_server_openai_routes.py`) and the module-level
 `_IdempotencyCache` (`gateway/platforms/api_server.py`, `_idem_cache`). Rust
-keeps the same semantics in `crates/cli/src/gateway/idempotency.rs`:
+keeps the same semantics in `crates/gateway/src/api_server/idempotency.rs`:
 
 - The cache lives in memory in the gateway process (nothing is persisted) and
   holds at most 1000 entries for 300 seconds. Expired entries go first, then the

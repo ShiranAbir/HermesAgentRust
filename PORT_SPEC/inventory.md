@@ -209,6 +209,7 @@ items within a tier are independent. Crate names are from the Redesign table.
 3. `providers`: `Provider` trait + registry with catalogs/quirks/capability flags (unblocks 99 provider rows).
 4. `exec`: terminal backend trait + process registry moved from `cli/terminal` (unblocks docker/ssh/modal rows, `execute_code`, `terminal.*` config).
 5. `platforms`: `Platform` trait and delivery contract (unblocks 23 platform rows, 374 gateway routes).
+   Status: crate `hermes-gateway` (`crates/gateway`) now owns the API server (`api_server`), `Platform` trait, `PlatformRegistry` and delivery target/result/ledger record types; no transport implements the trait yet and outbound delivery is disabled, so the 23 platform rows and their routes stay `none`/`partial`.
 
 ### `config`
 6. Config writer + `hermes config` subcommand (unblocks `/config`, `/reload`, setup, many slash rows).

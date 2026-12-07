@@ -25,6 +25,15 @@ commands over the appropriate transport.
   `transports::ALL`). Adding a provider plugin means adding a module and a table
   entry. `hermes-config` owns profile credential lookup (`credentials`). The
   `cli` crate only wires these into the gateway, cron and interactive paths.
+- `hermes-gateway` (`crates/gateway`) owns the OpenAI-compatible API server (`api_server`,
+  re-homed as the `api_server` platform), the `Platform` trait (normalized
+  `MessageEvent`/`SessionSource`, send/edit/react/typing/media, capability flags,
+  `split_message` chunking), `PlatformRegistry`, and the delivery contract
+  (`DeliveryTarget`, `DeliveryResult`, `DeliveryLedgerRecord`, a `DeliveryRouter` that
+  refuses every target while outbound delivery is disabled). No network transport
+  implements `Platform` yet. It also temporarily hosts agent-side helpers shared with
+  the CLI (`background_review`, `session_prompt`, `compaction::policy`) that await an
+  agent crate. `cli` only wires `hermes gateway` to `api_server::run`.
 - `hermes-tools` (`crates/tools`) owns the model-facing tools and no CLI
   rendering, argument parsing or gateway HTTP: `read_file`, `write_file`,
   `patch` (+V4A), `search_files`, `terminal`/`process` (local execution stays

@@ -20,6 +20,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use hermes_config::approval::ApprovalPolicy;
 use hermes_config::model::ModelConfig;
 use hermes_contracts::{SessionId, TurnEvent};
+use hermes_gateway::api_server as gateway;
+use hermes_gateway::{background_review, session_prompt};
 use hermes_providers::{ApiMode, ChatModel, FixtureModel};
 use hermes_providers::{auxiliary, custom as providers};
 use hermes_runtime::{Session, TurnInput, TurnLimits, run_turn};
@@ -27,8 +29,6 @@ use hermes_sqlite::{
     SqliteApprovalGrants, SqliteSession, import_python_session, import_python_sessions,
 };
 use hermes_tools::{Tools, Toolset, skill_manage, skills_list, workspace::Workspace};
-use hermes_gateway::api_server as gateway;
-use hermes_gateway::{background_review, session_prompt};
 use profiles::Profiles;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
