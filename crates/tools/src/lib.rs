@@ -3,6 +3,7 @@
 //!
 //! Local command execution still lives in [`terminal`]; a later step splits it out.
 
+pub mod clarify;
 pub mod directory;
 pub mod dispatcher;
 pub mod lint;

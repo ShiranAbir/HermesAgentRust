@@ -8,6 +8,7 @@ use hermes_runtime::{AdapterError, ApprovalDecision, ToolDispatcher, ToolEffect,
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::clarify::{Clarify, ClarifyPrompt};
 use crate::memory_tool::{self, MemoryStore, Target};
 use crate::registry::{self, BuildEnv, Toolset};
 use crate::skill_manage::{self, SkillManage};
@@ -34,6 +35,7 @@ pub fn cli_default_toolsets(source: &str) -> io::Result<Vec<Toolset>> {
     };
     Ok([
         ("todo", Toolset::TODO),
+        ("clarify", Toolset::CLARIFY),
         ("memory", Toolset::MEMORY),
         ("skills", Toolset::SKILLS),
     ]
@@ -46,6 +48,7 @@ pub fn cli_default_toolsets(source: &str) -> io::Result<Vec<Toolset>> {
 pub enum Tool {
     FixtureEcho,
     TodoList,
+    Clarify(Arc<Clarify>),
     Memory(Arc<Mutex<MemoryStore>>),
     ReadFile(Arc<Workspace>),
     SearchFiles(Arc<Workspace>),
@@ -71,6 +74,7 @@ impl Tool {
         match self {
             Self::FixtureEcho => "fixture_echo",
             Self::TodoList => "todo_list",
+            Self::Clarify(_) => crate::clarify::TOOL,
             Self::Memory(_) => "memory",
             Self::ReadFile(_) => "read_file",
             Self::SearchFiles(_) => "search_files",
@@ -106,6 +110,7 @@ impl Tool {
                 }
             }),
             Self::TodoList => serde_json::from_str(include_str!("todo_schema.json"))?,
+            Self::Clarify(_) => crate::clarify::definition(),
             Self::Memory(store) => memory_tool::schema(&lock(store).config()),
             Self::ReadFile(_) => read_file::definition(),
             Self::SearchFiles(_) => search_files::definition(),
@@ -170,6 +175,17 @@ impl Tools {
                 Tool::Terminal(terminal) => terminal.use_registry(Arc::clone(&registry)),
                 Tool::Process(process) => *process = Arc::clone(&registry),
                 _ => {}
+            }
+        }
+        self
+    }
+
+    /// Give `clarify` the interactive surface's prompt. Without one it reports the
+    /// upstream unavailable-context error.
+    pub fn with_clarify_prompt(mut self, prompt: Arc<dyn ClarifyPrompt>) -> Self {
+        for tool in &mut self.tools {
+            if let Tool::Clarify(clarify) = tool {
+                *clarify = Arc::new(Clarify::new(Some(Arc::clone(&prompt))));
             }
         }
         self
@@ -460,6 +476,9 @@ impl ToolDispatcher for Tools {
             Tool::Memory(_) | Tool::SkillManage(_) => {
                 return Ok(ToolPreparation::Ready(ToolEffect::External));
             }
+            Tool::Clarify(_) => {
+                return Ok(ToolPreparation::Ready(ToolEffect::ReplaySafe));
+            }
             Tool::Patch { .. } => {
                 return Ok(match patch::preflight(&call.arguments) {
                     Ok(_) => ToolPreparation::Ready(ToolEffect::External),
@@ -497,6 +516,7 @@ impl ToolDispatcher for Tools {
             // Upstream's memory and skill write gates are off by default; an enabled skills
             // gate stages the write inside the tool instead of prompting.
             Some(Tool::Memory(_) | Tool::SkillManage(_)) => ApprovalDecision::Approved,
+            Some(Tool::Clarify(_)) => ApprovalDecision::Unavailable,
             _ => ApprovalDecision::Unavailable,
         }
     }
@@ -510,6 +530,7 @@ impl ToolDispatcher for Tools {
         match self.selected(&call.name) {
             Some(Tool::FixtureEcho) => echo_text(call).map(str::to_owned),
             Some(Tool::TodoList) => Ok(todo::invoke(&call.arguments, history)),
+            Some(Tool::Clarify(clarify)) => Ok(clarify.invoke(&call.arguments).await),
             Some(Tool::Memory(store)) => Ok(lock(store).call(&call.arguments)),
             Some(Tool::ReadFile(workspace)) => {
                 read_file::invoke(Arc::clone(workspace), &call.arguments).await

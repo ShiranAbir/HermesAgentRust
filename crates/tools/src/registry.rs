@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use hermes_runtime::ToolEffect;
 
+use crate::clarify::{self, Clarify};
 use crate::dispatcher::Tool;
 use crate::memory_tool::MemoryStore;
 use crate::skill_manage::{self, SkillManage};
@@ -24,6 +25,7 @@ pub struct Toolset(&'static str);
 
 impl Toolset {
     pub const TODO: Self = Self("todo");
+    pub const CLARIFY: Self = Self("clarify");
     pub const FILE: Self = Self("file");
     pub const TERMINAL: Self = Self("terminal");
     pub const MEMORY: Self = Self("memory");
@@ -43,6 +45,7 @@ impl Toolset {
 /// Every toolset this port implements, in the order `--toolset` lists them.
 pub const TOOLSETS: &[Toolset] = &[
     Toolset::TODO,
+    Toolset::CLARIFY,
     Toolset::FILE,
     Toolset::TERMINAL,
     Toolset::MEMORY,
@@ -183,6 +186,13 @@ pub static ALL: &[ToolEntry] = &[
             |_| Tool::TodoList,
         )
     },
+    entry(
+        clarify::TOOL,
+        Some(Toolset::CLARIFY),
+        EffectClass::ReadOnly,
+        always,
+        |_| Tool::Clarify(Arc::new(Clarify::new(None))),
+    ),
     ToolEntry {
         native_write_policy: true,
         ..entry(

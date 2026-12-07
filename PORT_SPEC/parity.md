@@ -344,6 +344,25 @@ and parallel calls. A Rust test closes the stream after the tool stop reason
 and confirms the call does not run. Stream retries and provider fallbacks
 remain open.
 
+## Clarify tool
+
+The native `clarify` tool mirrors `tools/clarify_tool.py`: 1–5 questions per call, at most
+four choices, 8,000-character choices, blank-choice and shape refusals with upstream wording,
+the first choice marked `(Recommended)` (a lone choice is untouched), redacted display copy
+that maps a picked label back to the raw choice, and result JSON carrying
+`answered`/`skipped`/`unanswered` plus `outcome` and an optional `notice`. The interactive CLI
+renders numbered choices, an `Other` free-text row, comma-separated multi-select tokens, and
+treats EOF as a cancelled form. Without a prompt the tool returns upstream's
+`Clarify tool is not available in this execution context.` Evidence:
+`clarify::{schema_matches_upstream_limits,validation_rejects_upstream_shapes,
+recommended_label_is_added_and_stripped,result_reports_answered_skipped_and_unanswered,
+unanswered_and_notice_are_reported,missing_prompt_returns_the_unavailable_error,
+prompt_answers_are_used}` and `interactive_chat::clarify_prompts_on_stdin_and_returns_the_answer`.
+Upstream source: `tools/clarify_tool.py` at the pinned commit. Open gaps: the gateway
+blocking clarify queue (inline buttons and text fallback, authority checks, timeout and
+interrupt withdrawal), the TUI form, the human-input observer hook, and one-shot/automated
+surfaces.
+
 ## Native todo toolset
 
 Use `chat --toolset todo` to expose the pinned upstream's `todo_list` schema.

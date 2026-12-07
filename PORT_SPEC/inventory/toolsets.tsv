@@ -33,7 +33,7 @@ toolset-include:safe/image_gen	toolset_include	tools/toolsets.py	none
 toolset-include:safe/vision	toolset_include	tools/toolsets.py	none		
 toolset-include:safe/web	toolset_include	tools/toolsets.py	none		
 toolset-tool:catalog/manage_catalog	toolset_tool	tools/toolsets.py	none		
-toolset-tool:clarify/clarify	toolset_tool	tools/toolsets.py	none		
+toolset-tool:clarify/clarify	toolset_tool	tools/toolsets.py	partial	crates/tools/src/clarify.rs	CLI stdin prompt; gateway/TUI transports open
 toolset-tool:code_execution/execute_code	toolset_tool	tools/toolsets.py	none		
 toolset-tool:coding/browser_cdp	toolset_tool	tools/toolsets.py	none		
 toolset-tool:coding/browser_dialog	toolset_tool	tools/toolsets.py	none		
@@ -627,7 +627,7 @@ toolset-tool:x_search/x_search	toolset_tool	tools/toolsets.py	none
 toolset:bot_room	toolset	tools/toolsets.py	none		
 toolset:browser	toolset	tools/toolsets.py	none		
 toolset:catalog	toolset	tools/toolsets.py	none		
-toolset:clarify	toolset	tools/toolsets.py	none		
+toolset:clarify	toolset	tools/toolsets.py	partial	crates/tools/src/clarify.rs	CLI stdin prompt; gateway/TUI transports open
 toolset:code_execution	toolset	tools/toolsets.py	none		
 toolset:coding	toolset	tools/toolsets.py	none		
 toolset:computer_use	toolset	tools/toolsets.py	none		

@@ -61,6 +61,123 @@ struct StdinPrompt {
     lines: Lines,
 }
 
+/// The plain-REPL `clarify` surface: numbered choices, an `Other` free-text path,
+/// multi-select tokens, and one line per question. EOF is a cancelled form.
+struct StdinClarifyPrompt {
+    lines: Lines,
+}
+
+#[async_trait]
+impl hermes_tools::clarify::ClarifyPrompt for StdinClarifyPrompt {
+    async fn ask(
+        &self,
+        questions: &[hermes_tools::clarify::ClarifyQuestion],
+    ) -> hermes_tools::clarify::ClarifyReply {
+        use std::collections::HashMap;
+        let mut answers = HashMap::new();
+        print_clarify_header();
+        for question in questions {
+            print_clarify_question(question);
+            let Some(line) = self.lines.lock().await.recv().await else {
+                return hermes_tools::clarify::ClarifyReply {
+                    answers,
+                    outcome: "cancelled".to_owned(),
+                    notice: None,
+                };
+            };
+            let line = line.trim().to_owned();
+            if line.eq_ignore_ascii_case("cancel") || line.eq_ignore_ascii_case("/cancel") {
+                return hermes_tools::clarify::ClarifyReply {
+                    answers,
+                    outcome: "cancelled".to_owned(),
+                    notice: None,
+                };
+            }
+            let answer = if line.is_empty() {
+                None
+            } else if let Some(choices) = &question.choices_offered {
+                Some(parse_clarify_choice(&line, choices, question.multi_select))
+            } else {
+                Some(line)
+            };
+            answers.insert(question.qid.clone(), answer);
+        }
+        hermes_tools::clarify::ClarifyReply {
+            answers,
+            outcome: "submitted".to_owned(),
+            notice: None,
+        }
+    }
+}
+
+fn print_clarify_header() {
+    let mut stdout = io::stdout().lock();
+    let _ = writeln!(stdout, "\n  \u{2753} Clarify");
+    let _ = stdout.flush();
+}
+
+fn print_clarify_question(question: &hermes_tools::clarify::ClarifyQuestion) {
+    let mut stdout = io::stdout().lock();
+    let _ = writeln!(stdout, "\n  {}", question.question);
+    if let Some(choices) = &question.choices {
+        for (index, choice) in choices.iter().enumerate() {
+            let _ = writeln!(stdout, "    {}. {}", index + 1, choice);
+        }
+        let _ = writeln!(
+            stdout,
+            "    {}. Other (type your answer)",
+            choices.len() + 1
+        );
+        let hint = if question.multi_select {
+            "  Choice [numbers/labels, comma-separated]: "
+        } else {
+            "  Choice [number/label, or type your answer]: "
+        };
+        let _ = write!(stdout, "{hint}");
+    } else {
+        let _ = write!(stdout, "  Answer: ");
+    }
+    let _ = stdout.flush();
+}
+
+/// A picked choice: a 1-based number, a label (case-insensitive, `(Recommended)` ignored),
+/// or free text. Multi-select accepts comma-separated numbers/labels and returns a JSON array.
+fn parse_clarify_choice(input: &str, choices: &[String], multi: bool) -> String {
+    let pick = |token: &str| -> String {
+        let token = token.trim();
+        if let Ok(number) = token.parse::<usize>()
+            && number >= 1
+            && number <= choices.len()
+        {
+            return choices[number - 1].clone();
+        }
+        choices
+            .iter()
+            .find(|choice| {
+                choice
+                    .trim_end_matches(hermes_tools::clarify::RECOMMENDED_LABEL)
+                    .trim()
+                    .eq_ignore_ascii_case(token)
+            })
+            .cloned()
+            .unwrap_or_else(|| token.to_owned())
+    };
+    if !multi {
+        return pick(input);
+    }
+    let tokens: Vec<String> = if input.contains(',') {
+        input.split(',').map(&pick).collect()
+    } else if input
+        .split_whitespace()
+        .all(|token| token.parse::<usize>().is_ok())
+    {
+        input.split_whitespace().map(&pick).collect()
+    } else {
+        vec![pick(input)]
+    };
+    serde_json::to_string(&tokens).expect("string array serializes")
+}
+
 /// Upstream `_CLI_CHOICE_ALIASES` plus the once-only menu's `o,once` / `d,deny`.
 fn parse_choice(input: &str, allow_session: bool, allow_permanent: bool) -> PromptChoice {
     let input = input.trim().to_lowercase();
@@ -1916,7 +2033,9 @@ pub async fn run(setup: Setup) -> Result<()> {
             .context("open profile approval store")?,
     );
     let lines = spawn_reader();
-    let mut tools = tools;
+    let mut tools = tools.with_clarify_prompt(Arc::new(StdinClarifyPrompt {
+        lines: Arc::clone(&lines),
+    }));
     let session_yolo = Arc::new(AtomicBool::new(false));
     tools.use_session_yolo(Arc::clone(&session_yolo));
     tools.scope_process_registry(session.id());

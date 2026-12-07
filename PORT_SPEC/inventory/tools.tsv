@@ -4,7 +4,7 @@ tool:browser_cdp	tool	tools/browser_cdp_tool.py	none		toolset=browser-cdp; upstr
 tool:browser_dialog	tool	tools/browser_dialog_tool.py	none		toolset=browser-cdp; upstream tools/browser_dialog_tool.py; needs browser stack (CDP) in tools + exec crate
 tool:browser_exec	tool	tools/browser_use_cli.py	none		toolset=browser-use; upstream tools/browser_use_cli.py; needs browser stack
 tool:browser_vault	tool	tools/browser_vault_tool.py	none		toolset=browser; upstream tools/browser_vault_tool.py; needs browser stack + vault
-tool:clarify	tool	tools/clarify_tool.py	none		toolset=clarify; upstream tools/clarify_tool.py; needs runtime interaction channel (gateway/TUI prompt callback)
+tool:clarify	tool	tools/clarify_tool.py	partial	crates/tools/src/clarify.rs	schema/validation/result ported; interactive CLI stdin prompt; gateway/TUI transports, authority and timeout open
 tool:close_terminal	tool	tools/close_terminal_tool.py	none		toolset=desktop_ui; upstream tools/close_terminal_tool.py; needs desktop client + rpc crate (tui_gateway)
 tool:computer_use	tool	tools/computer_use_tool.py	none		toolset=computer_use; upstream tools/computer_use_tool.py; needs computer-use backend (cua)
 tool:cronjob_manage	tool	tools/cronjob_tools.py	none		toolset=cronjob; upstream tools/cronjob_tools.py; needs scheduler crate

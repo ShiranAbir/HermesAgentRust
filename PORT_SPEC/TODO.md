@@ -47,6 +47,10 @@ upstream tool, command, route and key with its port status.
   and profile scope, timeouts, and child cleanup.
   - [x] Drive provider tool definitions and dispatch from the selected toolsets.
   - [x] Port the native `todo_list` tool and restore its snapshot on resume.
+  - [x] Port the native `clarify` tool: schema, 1–5 question validation, choice and
+    multi-select limits, the `(Recommended)` label, redacted display copy, answered/skipped/
+    unanswered result JSON, and a plain-REPL stdin prompt with numbered choices, an `Other`
+    free-text path and cancel-on-EOF. Gateway/TUI transports remain open.
   - [x] Gate external invocations on per-call approval and persist refusals
     without starting the tool.
   - [ ] Port approval prompts, policy configuration, and grants.

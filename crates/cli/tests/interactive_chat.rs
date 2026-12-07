@@ -134,6 +134,32 @@ fn tool_error(messages: &[Value]) -> Option<String> {
 }
 
 #[test]
+fn clarify_prompts_on_stdin_and_returns_the_answer() {
+    let fixture = Fixture::new("{}\n");
+    let replies = fixture.replies(&[
+        json!({"reply":{"type":"tool_calls","calls":[{
+            "id":"c1","name":"clarify",
+            "arguments":{"questions":[{"question":"Pick one","choices":["first","second"]}]}
+        }]}}),
+        text("thanks"),
+    ]);
+    let output = fixture.run(&replies, false, "hello\n2\n");
+    let out = stdout(&output);
+    assert!(out.contains("Pick one"), "{out}");
+    assert!(out.contains("second"), "{out}");
+    let session = Fixture::session(&output);
+    let messages = fixture.transcript(&session);
+    let result = messages
+        .iter()
+        .find(|message| message["role"] == "tool")
+        .expect("clarify tool result");
+    let content: Value = serde_json::from_str(result["content"].as_str().unwrap()).unwrap();
+    assert_eq!(content["outcome"], "submitted");
+    assert_eq!(content["responses"][0]["status"], "answered");
+    assert_eq!(content["responses"][0]["user_response"], "second");
+}
+
+#[test]
 fn multi_turn_chat_keeps_one_session_and_exits_at_eof() {
     let fixture = Fixture::new("{}\n");
     let replies = fixture.replies(&[text("first answer"), text("second answer")]);
