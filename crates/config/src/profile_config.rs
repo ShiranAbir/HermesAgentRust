@@ -1,4 +1,4 @@
-//! Profile `config.yaml` / `SOUL.md` file helpers shared by the tools and the CLI.
+//! Profile `config.yaml` / `SOUL.md` file helpers shared by the tools, providers and the CLI.
 
 use std::fs;
 use std::io::{self, Read};
@@ -216,16 +216,16 @@ pub fn unset_config_value(root: &Path, section: &str, key: &str) -> Result<()> {
 /// and nothing is written.
 fn verify(text: &str, section: &str, key: &str, value: &str) -> Result<()> {
     let effective = match (section, key) {
-        ("memory", "write_approval") => hermes_config::memory::MemoryConfig::parse(text)
+        ("memory", "write_approval") => crate::memory::MemoryConfig::parse(text)
             .ok()
             .map(|config| config.write_approval.to_string()),
-        ("approvals", "mode") => hermes_config::approval::ApprovalPolicy::parse(text)
+        ("approvals", "mode") => crate::approval::ApprovalPolicy::parse(text)
             .ok()
             .map(|policy| format!("{:?}", policy.mode).to_lowercase()),
-        ("model", "default") => hermes_config::model::ModelConfig::parse(text)
+        ("model", "default") => crate::model::ModelConfig::parse(text)
             .ok()
             .and_then(|config| config.model),
-        ("model", "provider") => hermes_config::model::ModelConfig::parse(text)
+        ("model", "provider") => crate::model::ModelConfig::parse(text)
             .ok()
             .and_then(|config| config.provider),
         _ => return Ok(()),
