@@ -243,6 +243,9 @@ items within a tier are independent. Crate names are from the Redesign table.
 ### `sqlite`
 27. Session retention, lineage adoption, rescue, storage limits (`hermes sessions` 22 rows, `/branch`, `/autoprune`).
 28. Gateway stores (response store, run store, delivery ledger tables).
+    Status: the run idempotency store and the durable delivery-obligation ledger
+    (`SqliteDeliveryLedger`) exist in `crates/sqlite`; the delivery ledger is not wired to the
+    router yet and the response store remains open.
 
 ### `scheduler`
 29. Scheduler daemon, delivery, quota/unreachable ladders, jobs with scripts/skills/toolsets (`hermes cron` 15 rows; blocked on `platforms` for delivery).

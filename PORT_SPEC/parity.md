@@ -2541,6 +2541,24 @@ Open gaps: the Rust port does not write these logs yet; the root-home `update`/`
 are read from the selected profile rather than the default root; canonical logger-name mapping
 is skipped; `--follow` is implemented but not covered by an automated test.
 
+## Delivery ledger store
+
+Upstream: `gateway/delivery_ledger.py` (`record_obligation`, `mark_attempting`, `mark_delivered`,
+`mark_failed`, stale/terminal pruning) at the pinned commit. Rust: `SqliteDeliveryLedger` in
+`crates/sqlite/src/delivery_ledger.rs`.
+
+Ported: profile-scoped durable rows with `pending`, `attempting`, `delivered`, `failed` and
+`abandoned` states; one attempt per `mark_attempting`; a failed attempt records its error and
+retry time and abandons at the three-attempt cap; due rows are ordered oldest first; rows left
+`attempting` by a dead gateway are recovered as `failed` with a retry time; stale rows expire
+to `abandoned` and old delivered/abandoned rows are pruned. Evidence:
+`delivery_ledger::tests::{records_attempts_and_delivers,failures_retry_and_abandon_at_the_cap,
+due_rows_respect_the_retry_time_and_order,interrupted_rows_are_recovered_and_stale_rows_expire}`.
+
+Open gaps: upstream owner-pid and process-start liveness, coordination claims, redelivery
+markers (`Recovered reply`, reconnect and flood), backoff tiers, flood-control retry parsing and
+wiring the `DeliveryRouter` to this store.
+
 ## Web tools
 
 Upstream: `tools/web_tools.py`, `web_tools_extract.py`, `web_tools_truncate.py`,

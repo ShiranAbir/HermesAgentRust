@@ -2,10 +2,15 @@
 
 mod approval;
 mod cron_claims;
+mod delivery_ledger;
 mod run_idempotency;
 
 pub use approval::SqliteApprovalGrants;
 pub use cron_claims::{CronClaim, CronOutcome, SqliteCronClaims};
+pub use delivery_ledger::{
+    ABANDONED_RETENTION_SECONDS, DeliveryLedgerRecord, DeliveryState, MAX_ATTEMPTS,
+    STALE_AFTER_SECONDS, SqliteDeliveryLedger,
+};
 pub use run_idempotency::{Lookup, RETENTION_SECONDS, Reservation, RunRecord, SqliteRunStore};
 
 use std::collections::HashMap;

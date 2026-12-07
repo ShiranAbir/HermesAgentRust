@@ -385,6 +385,11 @@ upstream tool, command, route and key with its port status.
 - [ ] **Gateway, scheduling, and protocols.** Port session ownership, messaging
   adapters, gateway APIs, stdio and WebSocket JSON-RPC, ACP, cron, and PTY
   transport. Verify auth, framing, delivery, duplicate suppression, and restart.
+  - [x] Port the durable delivery-obligation ledger store (`SqliteDeliveryLedger`):
+    pending → attempting → delivered/failed/abandoned rows, the attempt cap, retry times,
+    interrupted-row recovery and stale/terminal pruning. Owner-pid liveness, coordination
+    claims, redelivery markers and backoff timers remain open, and the router is not wired to
+    the store yet.
   - [x] Port the transport-independent delivery chunker in `hermes-gateway` (`chunking`)
     (`gateway/platforms/base_chunking.py` and its helpers): fence close/reopen with the
     language tag, retreat out of inline code spans and open Markdown links, move a table
