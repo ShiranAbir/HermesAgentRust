@@ -125,6 +125,11 @@ upstream tool, command, route and key with its port status.
       `command_allowlist` entries (exact text or glob, gated by the compound-command check) and grants by pattern key and legacy alias.
   - [x] Enforce selected toolset scope before approval and replay blocked
     calls as ordinary tool results.
+  - [x] Port `hermes tools list|enable|disable --platform` and the bare/`--summary` report:
+    registry-backed validation, the port's default CLI toolsets, comment-preserving
+    `platform_toolsets.<platform>` writes, and per-platform summaries.
+  - [ ] Port the interactive `hermes tools` configuration UI, provider post-setup hooks and
+    upstream platform-scoped toolset restrictions.
   - [ ] Port path and backend execution scope and remaining toolsets.
     - [x] Port the `web` toolset (`web_search`, `web_extract`) on upstream's default
       Firecrawl backend (`FIRECRAWL_API_KEY` / `FIRECRAWL_API_URL`): schemas, SSRF and
@@ -397,7 +402,7 @@ upstream tool, command, route and key with its port status.
     `/skills ...` (gate-off notice, unknown-subcommand reply, 3000-char diff truncation).
     `/skills approval on|off` (CLI and gateway) persists `skills.write_approval` (verified after
     write) and gates the running session live. The gateway answers `/memory ...` the same way (shared memory review; `approval on|off` persisted and read back; upstream has no gate-off notice or diff there). Open: `hermes skills` hub subcommands (upstream has no pending CLI subcommands).
-  - [x] Offer the profile's `platform_toolsets.cli` (default todo, memory, skills) in interactive `chat`
+  - [x] Offer the profile's `platform_toolsets.cli` (default todo, clarify, memory, skills) in interactive `chat`
     when no `--toolset` flag is given. Open: file, terminal and web stay behind explicit flags.
   - [x] Filter the local catalog by source and profile skill enablement.
   - [x] List configured MCP servers from the selected profile without contacting them.

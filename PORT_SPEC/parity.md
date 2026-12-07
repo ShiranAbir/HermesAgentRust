@@ -344,6 +344,21 @@ and parallel calls. A Rust test closes the stream after the tool stop reason
 and confirms the call does not run. Stream retries and provider fallbacks
 remain open.
 
+## Tool configuration CLI
+
+`hermes tools list|enable|disable --platform` reads and writes `platform_toolsets.<platform>`
+through the registry's toolset names, validates unknown names, preserves comments, and reports
+the port's default CLI toolsets (todo, clarify, memory, skills) when no explicit list exists.
+The bare command and `--summary` print enabled toolsets per known platform. Evidence:
+`tools_cli::{list_shows_the_ported_toolsets_and_default_enablement,
+disable_and_enable_write_the_platform_list_and_keep_comments,
+explicit_platform_lists_are_respected, unknown_toolsets_and_post_setup_are_refused,
+summary_and_bare_command_report_enabled_toolsets}` and `tools_cmd` unit tests. Upstream
+sources: `hermes_cli/subcommands/tools.py` and
+`hermes_cli/tools_config_mcp.py::tools_disable_enable_command`. Open gaps: the interactive
+configuration UI, provider post-setup hooks, upstream platform-scoped toolset restrictions,
+MCP `server:tool` targets, bundle expansion and `agent.disabled_toolsets` stripping.
+
 ## Clarify tool
 
 The native `clarify` tool mirrors `tools/clarify_tool.py`: 1–5 questions per call, at most

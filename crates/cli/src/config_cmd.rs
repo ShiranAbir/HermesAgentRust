@@ -590,7 +590,7 @@ fn which(name: &str) -> bool {
         .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(name).is_file()))
 }
 
-fn write_config(root: &Path, content: &str) -> Result<()> {
+pub(crate) fn write_config(root: &Path, content: &str) -> Result<()> {
     fs::create_dir_all(root)?;
     let path = config_path(root);
     if let Ok(metadata) = fs::symlink_metadata(&path) {

@@ -14,6 +14,7 @@ mod save_transcript;
 mod session_prompt;
 mod slash;
 mod slash_registry;
+mod tools_cmd;
 
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -138,6 +139,14 @@ enum Action {
     Config {
         #[command(subcommand)]
         action: config_cmd::ConfigAction,
+    },
+    /// Configure which toolsets are enabled per platform.
+    Tools {
+        /// Print a summary of enabled toolsets per platform.
+        #[arg(long)]
+        summary: bool,
+        #[command(subcommand)]
+        action: Option<tools_cmd::ToolsAction>,
     },
 }
 
@@ -796,6 +805,10 @@ async fn main() -> Result<()> {
         Action::Config { action } => {
             let root = profiles.select(cli.profile.as_deref())?;
             config_cmd::run(&root, action)?;
+        }
+        Action::Tools { summary, action } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            tools_cmd::run(&root, action, summary)?;
         }
     }
 
