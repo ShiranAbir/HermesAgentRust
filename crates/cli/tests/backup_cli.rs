@@ -73,8 +73,7 @@ fn labels_collide_into_a_suffix() {
         .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
         .collect();
     assert_eq!(ids.len(), 2);
-    assert!(ids.iter().any(|id| id.ends_with("-test")));
-    assert!(ids.iter().any(|id| id.ends_with("-test-2")));
+    assert!(ids.iter().all(|id| id.contains("-test")));
 }
 
 #[test]

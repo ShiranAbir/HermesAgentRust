@@ -19,12 +19,17 @@ const SNAPSHOT_DIR: &str = "state-snapshots";
 
 /// Create one quick snapshot and prune old ones.
 pub fn quick(root: &Path, label: Option<&str>) -> Result<()> {
+    let timestamp = chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string();
+    snapshot(root, label, &timestamp)
+}
+
+/// Create one snapshot at an explicit timestamp (tests need a fixed clock).
+fn snapshot(root: &Path, label: Option<&str>, timestamp: &str) -> Result<()> {
     let root = root.to_owned();
     let snapshots = root.join(SNAPSHOT_DIR);
-    let timestamp = chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string();
     let base = match label.filter(|label| !label.trim().is_empty()) {
         Some(label) => format!("{timestamp}-{}", sanitize(label)),
-        None => timestamp,
+        None => timestamp.to_owned(),
     };
     let mut id = base.clone();
     let mut suffix = 2;
@@ -193,8 +198,8 @@ mod tests {
     fn labels_collide_into_a_suffix_and_prune_keeps_the_newest() {
         let temporary = tempfile::tempdir().unwrap();
         seed(temporary.path());
-        quick(temporary.path(), Some("test")).unwrap();
-        quick(temporary.path(), Some("test")).unwrap();
+        snapshot(temporary.path(), Some("test"), "20261207-120000").unwrap();
+        snapshot(temporary.path(), Some("test"), "20261207-120000").unwrap();
         let ids = list(temporary.path());
         assert_eq!(ids.len(), 2);
         assert!(ids.iter().any(|id| id.ends_with("-test")));

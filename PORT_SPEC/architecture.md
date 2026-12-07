@@ -23,7 +23,14 @@ commands over the appropriate transport.
   built-in direct provider (`profiles/`, one module each, listed in
   `profiles::ALL`) and a `Transport` per `ApiMode` (`transports/`, listed in
   `transports::ALL`). Adding a provider plugin means adding a module and a table
-  entry. `hermes-config` owns profile credential lookup (`credentials`). The
+  entry. `hermes-config` owns profile credential lookup (`credentials`), profile
+  selection (`profiles`), the profile config/SOUL file helpers
+  (`profile_config`) and the typed config schema (`schema`: `Config`, generated
+  `schema_sections`, defaults < config.yaml < `${VAR}` expansion from a caller
+  supplied environment, unknown keys ignored). The per-feature parsers
+  (`approval`, `memory`, `model`, `web`, `review`) keep their coercion rules and
+  are cross-checked against the schema defaults in tests; `toolsets` is a view
+  over `Config`. The
   `cli` crate only wires these into the gateway, cron and interactive paths.
 - `hermes-gateway` (`crates/gateway`) owns the OpenAI-compatible API server (`api_server`,
   re-homed as the `api_server` platform), the `Platform` trait (normalized
@@ -51,7 +58,7 @@ commands over the appropriate transport.
   envelopes; execution lives in `hermes-exec`), `todo`, `memory_tool` and the memory
   review core, the skills tools and skill review core, `web` (backends, policy,
   cache, safety), plus `lint`, `threat_scan`, `redact`, `workspace`,
-  `directory`, the profile config/SOUL file helpers (`profile_config`) and the
+  `directory`, and the
   dispatcher (`dispatcher::Tools`). The tool registry (`registry`, modelled on
   upstream `tools/registry.py` + `toolsets.py`) holds one `ToolEntry` per tool in
   `registry::ALL` (request order): name, aliases, toolset, `EffectClass`

@@ -1,27 +1,21 @@
 use std::io;
 
-use saphyr::Scalar;
-
-use crate::yaml::{document_for, field, scalar};
+use crate::schema::{Config, Value};
 
 /// Read `platform_toolsets.<platform>` as an explicit list of toolset names.
 ///
 /// `None` means the platform default applies: the key is absent or is not a list.
+/// A view over [`Config::platform_toolsets`].
 pub fn platform_toolsets(document: &str, platform: &str) -> io::Result<Option<Vec<String>>> {
-    let Some(root) = document_for(document)? else {
-        return Ok(None);
-    };
-    let Some(list) = field(&root, "platform_toolsets")
-        .and_then(|section| field(section, platform))
-        .and_then(|node| node.as_sequence())
-    else {
+    let config = Config::parse(document)?;
+    let Some(Value::Seq(list)) = config.platform_toolsets.get(platform) else {
         return Ok(None);
     };
     Ok(Some(
         list.iter()
-            .filter_map(|item| match scalar(item) {
-                Some(Scalar::String(name)) => Some(name.trim().to_owned()),
-                Some(Scalar::Integer(number)) => Some(number.to_string()),
+            .filter_map(|item| match item {
+                Value::Str(name) => Some(name.trim().to_owned()),
+                Value::Int(number) => Some(number.to_string()),
                 _ => None,
             })
             .collect(),
