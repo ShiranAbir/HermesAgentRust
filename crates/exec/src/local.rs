@@ -1,17 +1,12 @@
-//! Foreground process execution: one process group per command, killed on timeout,
-//! cancellation, or when a pipe holder outlives the shell.
+//! The local backend: spawn-per-call foreground execution on this host, one process group
+//! per command, killed on timeout, cancellation, or when a pipe holder outlives the shell.
 
-#[cfg(not(unix))]
 use std::io;
-#[cfg(not(unix))]
 use std::path::Path;
 
-pub struct RawOutcome {
-    pub output: String,
-    pub exit_code: i64,
-    /// Characters the bounded capture dropped between head and tail.
-    pub dropped_chars: usize,
-}
+use async_trait::async_trait;
+
+use crate::{RawOutcome, TerminalBackend};
 
 #[cfg(not(unix))]
 pub async fn run(_command: &str, _cwd: &Path, _timeout: u64) -> io::Result<RawOutcome> {
@@ -35,7 +30,7 @@ mod unix {
     use tokio::io::AsyncReadExt;
     use tokio::process::Command;
 
-    use super::RawOutcome;
+    use crate::RawOutcome;
 
     const HEAD_BYTES: usize = 80_000;
     const TAIL_BYTES: usize = 120_000;
@@ -187,5 +182,66 @@ mod unix {
                 }
             }
         }
+    }
+}
+
+/// The local backend: spawn-per-call on this host, one process group per command.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LocalBackend;
+
+impl LocalBackend {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+#[async_trait]
+impl TerminalBackend for LocalBackend {
+    fn name(&self) -> &'static str {
+        "local"
+    }
+
+    async fn execute(&self, command: &str, cwd: &Path, timeout: u64) -> io::Result<RawOutcome> {
+        run(command, cwd, timeout).await
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn cwd() -> std::path::PathBuf {
+        std::env::temp_dir()
+    }
+
+    #[tokio::test]
+    async fn reports_stdout_and_a_zero_exit() {
+        let outcome = LocalBackend::new()
+            .execute("printf hello", &cwd(), 5)
+            .await
+            .unwrap();
+        assert_eq!(outcome.output, "hello");
+        assert_eq!(outcome.exit_code, 0);
+        assert_eq!(outcome.dropped_chars, 0);
+    }
+
+    #[tokio::test]
+    async fn reports_a_nonzero_exit_and_stderr() {
+        let outcome = LocalBackend::new()
+            .execute("printf oops >&2; exit 3", &cwd(), 5)
+            .await
+            .unwrap();
+        assert_eq!(outcome.output, "oops");
+        assert_eq!(outcome.exit_code, 3);
+    }
+
+    #[tokio::test]
+    async fn a_timeout_kills_the_group_and_reports_124() {
+        let outcome = LocalBackend::new()
+            .execute("sleep 10", &cwd(), 1)
+            .await
+            .unwrap();
+        assert_eq!(outcome.exit_code, 124);
+        assert!(outcome.output.contains("timed out after 1s"));
     }
 }

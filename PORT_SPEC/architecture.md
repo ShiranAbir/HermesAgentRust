@@ -25,10 +25,13 @@ commands over the appropriate transport.
   `transports::ALL`). Adding a provider plugin means adding a module and a table
   entry. `hermes-config` owns profile credential lookup (`credentials`). The
   `cli` crate only wires these into the gateway, cron and interactive paths.
+- `hermes-exec` (`crates/exec`) owns the execution backend contract
+  (`TerminalBackend`) and the local spawn-per-call runner. Only the local backend
+  exists so far; Docker, SSH, Modal, Daytona and Vercel Sandbox are gaps.
 - `hermes-tools` (`crates/tools`) owns the model-facing tools and no CLI
   rendering, argument parsing or gateway HTTP: `read_file`, `write_file`,
-  `patch` (+V4A), `search_files`, `terminal`/`process` (local execution stays
-  here until a later exec-crate split), `todo`, `memory_tool` and the memory
+  `patch` (+V4A), `search_files`, `terminal`/`process` (the background registry
+  stays here; foreground execution goes through `hermes-exec`), `todo`, `memory_tool` and the memory
   review core, the skills tools and skill review core, `web` (backends, policy,
   cache, safety), plus `lint`, `threat_scan`, `redact`, `workspace`,
   `directory`, the profile config/SOUL file helpers (`profile_config`) and the

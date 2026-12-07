@@ -698,6 +698,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hermes-exec"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "rustix",
+ "tokio",
+]
+
+[[package]]
 name = "hermes-providers"
 version = "0.1.0"
 dependencies = [
@@ -764,6 +773,7 @@ dependencies = [
  "globset",
  "hermes-config",
  "hermes-contracts",
+ "hermes-exec",
  "hermes-runtime",
  "hermes-sqlite",
  "libc",

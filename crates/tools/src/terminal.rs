@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use hermes_config::approval::{ApprovalPolicy, UnattendedMode};
+use hermes_exec::{LocalBackend, RawOutcome, TerminalBackend};
 use hermes_runtime::ApprovalDecision;
 use hermes_runtime::approval::{ApprovalPrompt, ApprovalRequest, ApprovalScope, SessionApprovals};
 use serde_json::{Map, Value, json};
@@ -22,7 +23,6 @@ use crate::write_file::{self, ApprovalContext};
 mod aliases;
 mod allowlist;
 pub mod background;
-mod exec;
 pub mod guard;
 pub mod process;
 
@@ -344,6 +344,8 @@ pub struct Terminal {
     pub profile: PathBuf,
     verdicts: Mutex<HashMap<String, Verdict>>,
     registry: Arc<background::Registry>,
+    /// The execution backend selected for this tool (local until other backends are ported).
+    backend: Arc<dyn TerminalBackend>,
     /// The interactive `/yolo` toggle: approves without asking, below the hardline floor.
     session_yolo: Arc<AtomicBool>,
 }
@@ -386,8 +388,19 @@ impl Terminal {
             profile,
             verdicts: Mutex::default(),
             registry: Arc::default(),
+            backend: Arc::new(LocalBackend::new()),
             session_yolo: Arc::default(),
         }
+    }
+
+    /// Use another execution backend (a sandbox, SSH host, or plugin environment).
+    pub fn use_backend(&mut self, backend: Arc<dyn TerminalBackend>) {
+        self.backend = backend;
+    }
+
+    /// The backend this tool executes commands on.
+    pub fn backend(&self) -> &dyn TerminalBackend {
+        self.backend.as_ref()
     }
 
     /// Share the interactive session's `/yolo` flag.
@@ -571,7 +584,11 @@ impl Terminal {
         if let Some(options) = &request.background {
             return self.spawn_background(&request.command, &cwd, options, note);
         }
-        match exec::run(&request.command, &cwd, request.timeout).await {
+        match self
+            .backend
+            .execute(&request.command, &cwd, request.timeout)
+            .await
+        {
             Ok(outcome) => finalize(&request.command, outcome, note),
             Err(error) => error_json(
                 &crate::redact::file_line(&format!("Command execution failed: {error}")),
@@ -798,7 +815,7 @@ fn exit_meaning(command: &str, code: i64) -> Option<String> {
 }
 
 /// Truncate, strip ANSI, redact, and wrap the outcome as upstream's JSON envelope.
-fn finalize(command: &str, outcome: exec::RawOutcome, approval: Option<String>) -> String {
+fn finalize(command: &str, outcome: RawOutcome, approval: Option<String>) -> String {
     let output = truncate(&outcome.output, 50_000, outcome.dropped_chars);
     let output = strip_ansi(&output);
     let output: String = output
