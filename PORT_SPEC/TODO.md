@@ -51,6 +51,10 @@ upstream tool, command, route and key with its port status.
     multi-select limits, the `(Recommended)` label, redacted display copy, answered/skipped/
     unanswered result JSON, and a plain-REPL stdin prompt with numbered choices, an `Other`
     free-text path and cancel-on-EOF. Gateway/TUI transports remain open.
+  - [x] Port `session_search` discovery and browse: case-insensitive scan over stored message
+    payloads, hidden-source exclusion, cron demotion, role filtering, newest/oldest ordering
+    and marked snippets. Scroll/read/search-in-session shapes, FTS5 ranking, lineage projection
+    and hydration bookends remain open.
   - [x] Gate external invocations on per-call approval and persist refusals
     without starting the tool.
   - [ ] Port approval prompts, policy configuration, and grants.

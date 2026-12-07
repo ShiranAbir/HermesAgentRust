@@ -43,7 +43,7 @@ tool:read_file	tool	tools/file_tools.py	partial	crates/cli/src/read_file.rs	tool
 tool:read_terminal	tool	tools/read_terminal_tool.py	none		toolset=desktop_ui; upstream tools/read_terminal_tool.py; needs desktop client + rpc crate (tui_gateway)
 tool:read_window_below	tool	tools/read_window_tool.py	none		toolset=desktop_ui; upstream tools/read_window_tool.py; needs desktop client + rpc crate (tui_gateway)
 tool:search_files	tool	tools/file_tools.py	partial	crates/cli/src/search_files.rs	toolset=file
-tool:session_search	tool	tools/session_search_tool.py	none		toolset=session_search; upstream tools/session_search_tool.py; needs sqlite FTS search + aux client for summaries
+tool:session_search	tool	tools/session_search_tool.py	partial	crates/tools/src/session_search.rs; crates/sqlite/src/session_search.rs	discovery/browse over a LIKE scan with hidden-source exclusion, cron demotion and snippets; scroll/read/search-in-session, FTS5 and lineage remain open
 tool:set_theme	tool	tools/set_theme_tool.py	none		toolset=desktop_ui; upstream tools/set_theme_tool.py; needs desktop client + rpc crate (tui_gateway)
 tool:setup_beat	tool	tools/setup_beat_tool.py	none		toolset=onboarding; upstream tools/setup_beat_tool.py; needs desktop/TUI client
 tool:show_tip	tool	tools/tip_tool.py	none		toolset=desktop_ui; upstream tools/tip_tool.py; needs desktop client + rpc crate (tui_gateway)

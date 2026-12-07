@@ -15,6 +15,7 @@ pub mod read_file;
 pub mod redact;
 pub mod registry;
 pub mod search_files;
+pub mod session_search;
 pub mod skill_manage;
 pub mod skill_review;
 pub mod skills_list;

@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use crate::clarify::{Clarify, ClarifyPrompt};
 use crate::memory_tool::{self, MemoryStore, Target};
 use crate::registry::{self, BuildEnv, Toolset};
+use crate::session_search::SessionSearch;
 use crate::skill_manage::{self, SkillManage};
 use crate::skills_tool::{self, SkillsTool};
 use crate::terminal::{self, Terminal, background::Registry, process};
@@ -49,6 +50,7 @@ pub enum Tool {
     FixtureEcho,
     TodoList,
     Clarify(Arc<Clarify>),
+    SessionSearch(Arc<SessionSearch>),
     Memory(Arc<Mutex<MemoryStore>>),
     ReadFile(Arc<Workspace>),
     SearchFiles(Arc<Workspace>),
@@ -75,6 +77,7 @@ impl Tool {
             Self::FixtureEcho => "fixture_echo",
             Self::TodoList => "todo_list",
             Self::Clarify(_) => crate::clarify::TOOL,
+            Self::SessionSearch(_) => crate::session_search::TOOL,
             Self::Memory(_) => "memory",
             Self::ReadFile(_) => "read_file",
             Self::SearchFiles(_) => "search_files",
@@ -111,6 +114,7 @@ impl Tool {
             }),
             Self::TodoList => serde_json::from_str(include_str!("todo_schema.json"))?,
             Self::Clarify(_) => crate::clarify::definition(),
+            Self::SessionSearch(_) => crate::session_search::definition(),
             Self::Memory(store) => memory_tool::schema(&lock(store).config()),
             Self::ReadFile(_) => read_file::definition(),
             Self::SearchFiles(_) => search_files::definition(),
@@ -479,6 +483,8 @@ impl ToolDispatcher for Tools {
             Tool::Clarify(_) => {
                 return Ok(ToolPreparation::Ready(ToolEffect::ReplaySafe));
             }
+            // Read-only over the profile store: no approval, and a replay repeats the read.
+            Tool::SessionSearch(_) => Ok(()),
             Tool::Patch { .. } => {
                 return Ok(match patch::preflight(&call.arguments) {
                     Ok(_) => ToolPreparation::Ready(ToolEffect::External),
@@ -516,7 +522,7 @@ impl ToolDispatcher for Tools {
             // Upstream's memory and skill write gates are off by default; an enabled skills
             // gate stages the write inside the tool instead of prompting.
             Some(Tool::Memory(_) | Tool::SkillManage(_)) => ApprovalDecision::Approved,
-            Some(Tool::Clarify(_)) => ApprovalDecision::Unavailable,
+            Some(Tool::Clarify(_) | Tool::SessionSearch(_)) => ApprovalDecision::Unavailable,
             _ => ApprovalDecision::Unavailable,
         }
     }
@@ -531,6 +537,7 @@ impl ToolDispatcher for Tools {
             Some(Tool::FixtureEcho) => echo_text(call).map(str::to_owned),
             Some(Tool::TodoList) => Ok(todo::invoke(&call.arguments, history)),
             Some(Tool::Clarify(clarify)) => Ok(clarify.invoke(&call.arguments).await),
+            Some(Tool::SessionSearch(search)) => Ok(search.invoke(&call.arguments)),
             Some(Tool::Memory(store)) => Ok(lock(store).call(&call.arguments)),
             Some(Tool::ReadFile(workspace)) => {
                 read_file::invoke(Arc::clone(workspace), &call.arguments).await

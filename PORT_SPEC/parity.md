@@ -2615,6 +2615,29 @@ Open gaps: the full zip backup, restore, `--output` handling, the broader upstre
 list (auth.json, gateway/pairing stores, kanban, projects and response stores), SQLite backup()
 copying instead of a plain file copy, and snapshot restore from the CLI.
 
+## Session search
+
+Upstream: `tools/session_search_tool.py` (`_dispatch`, `_discover`, `_list_recent_sessions`) at
+the pinned commit. Rust: `session_search` in `crates/tools/src/session_search.rs`, backed by
+`hermes_sqlite::search_sessions`.
+
+Ported: discovery scans stored message payloads case-insensitively, excludes hidden sources
+(`kanban`, `subagent`, `tool`), demotes `cron` below interactive sessions, filters roles
+(default `user,assistant`), ranks by matches then activity or by newest/oldest, and returns one
+hit per session with a marked snippet and message id. Browse lists recent sessions through the
+read-only inventory. Read/scroll/search-in-session return an explicit "not ported" error.
+Evidence: `session_search::tests::{finds_sessions_and_marks_the_snippet,
+newest_and_oldest_override_relevance,hidden_sources_are_excluded_and_cron_is_demoted,
+a_missing_database_is_empty_and_a_missing_query_is_rejected,a_sidecar_is_refused}`;
+`hermes_tools::session_search::tests::{discovery_returns_ranked_sessions_with_a_snippet,
+browse_lists_recent_sessions_and_read_is_refused,missing_store_returns_empty_results}` and
+`registry::tests::session_search_is_offered_in_its_toolset`.
+
+Open gaps: FTS5 ranking and the index rebuild status, scroll/read/search-in-session shapes,
+compression-lineage projection, bookends and adaptive hydration, title-match discovery,
+`after`/`before`/`exclude_session_ids`, cross-profile reads, the `@session` link, tool-call
+argument search and upstream snippet redaction.
+
 ## Web tools
 
 Upstream: `tools/web_tools.py`, `web_tools_extract.py`, `web_tools_truncate.py`,

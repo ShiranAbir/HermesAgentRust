@@ -13,6 +13,7 @@ use hermes_runtime::ToolEffect;
 use crate::clarify::{self, Clarify};
 use crate::dispatcher::Tool;
 use crate::memory_tool::MemoryStore;
+use crate::session_search::{self, SessionSearch};
 use crate::skill_manage::{self, SkillManage};
 use crate::skills_tool::{self, SkillsTool};
 use crate::terminal::{Terminal, background::Registry, process};
@@ -30,6 +31,7 @@ impl Toolset {
     pub const TERMINAL: Self = Self("terminal");
     pub const MEMORY: Self = Self("memory");
     pub const WEB: Self = Self("web");
+    pub const SESSION_SEARCH: Self = Self("session_search");
     pub const SKILLS: Self = Self("skills");
 
     pub fn name(self) -> &'static str {
@@ -50,6 +52,7 @@ pub const TOOLSETS: &[Toolset] = &[
     Toolset::TERMINAL,
     Toolset::MEMORY,
     Toolset::WEB,
+    Toolset::SESSION_SEARCH,
     Toolset::SKILLS,
 ];
 
@@ -186,6 +189,13 @@ pub static ALL: &[ToolEntry] = &[
             |_| Tool::TodoList,
         )
     },
+    entry(
+        session_search::TOOL,
+        Some(Toolset::SESSION_SEARCH),
+        EffectClass::ReadOnly,
+        always,
+        |env| Tool::SessionSearch(Arc::new(SessionSearch::new(&env.profile))),
+    ),
     entry(
         clarify::TOOL,
         Some(Toolset::CLARIFY),
@@ -326,4 +336,21 @@ pub fn lookup(name: &str) -> Option<&'static ToolEntry> {
 /// The toolset a native tool belongs to, for `fallback_for_toolsets` / `requires_toolsets`.
 pub fn toolset_of(name: &str) -> Option<&'static str> {
     lookup(name)?.toolset.map(Toolset::name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn session_search_is_offered_in_its_toolset() {
+        let temporary = tempfile::tempdir().unwrap();
+        let profile = temporary.path().join("profile");
+        fs::create_dir_all(&profile).unwrap();
+        let mut env = BuildEnv::new(&profile, None, None);
+        let tools = resolve(false, &[Toolset::SESSION_SEARCH], &mut env);
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name(), "session_search");
+    }
 }

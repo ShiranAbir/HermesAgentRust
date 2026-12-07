@@ -4,6 +4,7 @@ mod approval;
 mod cron_claims;
 mod delivery_ledger;
 mod run_idempotency;
+mod session_search;
 
 pub use approval::SqliteApprovalGrants;
 pub use cron_claims::{CronClaim, CronOutcome, SqliteCronClaims};
@@ -12,6 +13,7 @@ pub use delivery_ledger::{
     STALE_AFTER_SECONDS, SqliteDeliveryLedger,
 };
 pub use run_idempotency::{Lookup, RETENTION_SECONDS, Reservation, RunRecord, SqliteRunStore};
+pub use session_search::{SessionSearchHit, search_sessions};
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
