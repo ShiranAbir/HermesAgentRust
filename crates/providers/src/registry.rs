@@ -93,6 +93,29 @@ pub fn route_profile(name: &str) -> Option<&'static ProviderProfile> {
     }
 }
 
+/// Extra credential variables a provider accepts after its primary `key_env`.
+pub fn credential_envs(profile: &ProviderProfile) -> &'static [&'static str] {
+    match profile.name {
+        "meta-ai" => &["MODEL_API_KEY", "META_API_KEY"],
+        "router" => &["RAMP_ROUTER_API_KEY", "ROUTER_API_KEY"],
+        _ => &[],
+    }
+}
+
+/// LM Studio's local server accepts requests without a credential.
+pub fn requires_credential(profile: &ProviderProfile) -> bool {
+    profile.name != "lmstudio"
+}
+
+/// The wire protocol a provider declares when no config/CLI mode overrides it.
+pub fn declared_api_mode(profile: &ProviderProfile) -> Option<ApiMode> {
+    match profile.name {
+        "meta-ai" | "router" => Some(ApiMode::CodexResponses),
+        "xai" => Some(ApiMode::ChatCompletions),
+        _ => None,
+    }
+}
+
 /// Whether `name` (already normalized) is a built-in provider name.
 pub fn is_builtin_name(name: &str) -> bool {
     profile(name).is_some()
@@ -159,6 +182,9 @@ mod tests {
             ("xiaomi", ApiMode::ChatCompletions),
             ("novita", ApiMode::ChatCompletions),
             ("xai", ApiMode::CodexResponses),
+            ("meta-ai", ApiMode::CodexResponses),
+            ("router", ApiMode::CodexResponses),
+            ("lmstudio", ApiMode::ChatCompletions),
         ] {
             let profile = profile(name).expect("registered provider");
             assert_eq!(
@@ -167,5 +193,31 @@ mod tests {
                 "{name} mode"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod cr_tests {
+    use super::*;
+
+    #[test]
+    fn aliases_and_credential_variants_match_upstream() {
+        assert_eq!(route_profile("lm-studio").unwrap().name, "lmstudio");
+        assert_eq!(route_profile("or").unwrap().name, "openrouter");
+        assert_eq!(route_profile("claude-oauth").unwrap().name, "anthropic");
+        let meta = profile("meta-ai").unwrap();
+        assert!(credential_envs(meta).contains(&"META_API_KEY"));
+        let router = profile("router").unwrap();
+        assert!(credential_envs(router).contains(&"ROUTER_API_KEY"));
+        assert!(!requires_credential(profile("lmstudio").unwrap()));
+        assert_eq!(declared_api_mode(meta), Some(ApiMode::CodexResponses));
+        assert_eq!(
+            declared_api_mode(profile("router").unwrap()),
+            Some(ApiMode::CodexResponses)
+        );
+        assert_eq!(
+            declared_api_mode(profile("xai").unwrap()),
+            Some(ApiMode::ChatCompletions)
+        );
     }
 }

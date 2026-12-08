@@ -1768,8 +1768,8 @@ bytes, and continued refusal of a blind overwrite. Size errors remain errors.
 ## Profile details
 
 `hermes profile show NAME` displays the resolved profile name, path, model,
-and regular-file presence for `.env` and `SOUL.md`. It does not open those
-two files. The pinned comparison checks the shared output fields. Provider
+the `profile.yaml` description when set, and regular-file presence for `.env`
+and `SOUL.md`. It does not open those two files. The pinned comparison checks the shared output fields. Provider
 labels, service status, skills, aliases, and distributions remain open.
 
 ## Setup dump
@@ -1803,11 +1803,11 @@ plugins in addition to `openai` (legacy alias of `openrouter`), `anthropic` and
 `openrouter`: DeepSeek, Fireworks, NVIDIA, Hugging Face, Ollama Cloud, Alibaba
 (international and China), Z.AI, MiniMax (global and China), Xiaomi, Novita,
 DeepInfra, GMI, StepFun, Upstage, Arcee, Nebius Token Factory, Vercel AI Gateway,
-Nous, Qwen OAuth, KiloCode, OpenCode Zen/Go and xAI. Each entry records the
+Nous, Qwen OAuth, KiloCode, OpenCode Zen/Go, xAI, LM Studio, Meta Model API and Ramp Router. Each entry records the
 upstream plugin's name, aliases, endpoint, primary credential variable and
 base-URL override where declared. `--provider` routes resolve names and aliases
-through the registry, and the endpoint host selects the wire mode (xAI is
-Responses; MiniMax's `/anthropic` endpoint is Messages). Evidence:
+through the registry, and the endpoint host selects the wire mode (xAI, Meta Model API and Ramp Router are
+Responses; MiniMax's `/anthropic` endpoint is Messages; LM Studio stays Chat Completions). Evidence:
 `registry::tests::{builtin_profiles_have_unique_names_and_routable_aliases,
 provider_hosts_select_the_upstream_wire_mode}`. Upstream sources:
 `plugins/model-providers/*/__init__.py` at the pinned commit. Open gaps: model
@@ -1848,11 +1848,15 @@ environment_settings_route_to_the_profile_env_file,
 bare_model_redirects_and_sections_need_force,
 check_lists_missing_optional_env_and_schema_keys,
 migrate_fills_missing_schema_keys_and_stamps_the_version}`.
-Open gaps: per-version migrations and retired-key removal, managed-scope pins,
-secret references, `${VAR}` expansion, env routing beyond credential-shaped
-names, terminal env bridges, the live-gateway notification, check diagnostics,
-scalar-as-one-item list slots, fresh-file boilerplate on `edit`, and exact
-`show` rendering.
+`config get` and `config show` read `${VAR}` / `${env:VAR}` references expanded from the selected
+profile's `.env` and the process environment; unresolved and non-env sources stay verbatim and
+editing keeps the raw template. Evidence:
+`credentials::tests::config_refs_expand_env_and_keep_unknown_and_non_env_refs` and
+`config_cli::config_get_expands_config_env_refs_and_preserves_templates`.
+Open gaps: per-version migrations and retired-key removal, managed-scope pins, external secret
+sources beyond `${env:VAR}`, env routing beyond credential-shaped names, terminal env bridges, the
+live-gateway notification, check diagnostics, scalar-as-one-item list slots, fresh-file boilerplate
+on `edit`, and exact `show` rendering.
 
 ## Profile credentials and environment
 
@@ -1862,12 +1866,21 @@ ignored, malformed lines skipped. As upstream `load_hermes_dotenv`, a non-blank 
 beats the process environment; a blank or absent one falls through. `HERMES_HOME`,
 `HERMES_MANAGED_DIR`, `GATEWAY_STATUS_REPORT_URL` and `HERMES_INSTALL_STATE_DIR` are launch-only
 and never read from `.env`. Non-ASCII is stripped from `*_API_KEY`/`_TOKEN`/`_SECRET`/`_KEY`
-values. The process environment is never mutated; no other profile's file is opened. All three
-provider adapters, the Firecrawl settings, the gateway `API_SERVER_*` settings and
-`HERMES_YOLO_MODE` resolve through this one resolver; the ambient Anthropic and OpenAI key host
-scoping is unchanged. `profile show` still never opens `.env`. Open gaps: `${VAR}` interpolation,
-project-directory `.env`, `.op.env`, external secret sources, managed `.env`, and credentials
-stored in `config.yaml`.
+values. `${VAR}`, `${VAR:-default}`, `${VAR-default}` and `$VAR` expand in file order against the
+process environment and the file's earlier lines (earlier lines win, `\$` escapes a dollar sign,
+an unresolved reference is empty). The process environment is never mutated; no other profile's
+file is opened. All three provider adapters, the Firecrawl settings, the gateway `API_SERVER_*`
+settings and `HERMES_YOLO_MODE` resolve through this one resolver; the ambient Anthropic and
+OpenAI key host scoping is unchanged. `profile show` still never opens `.env`. Evidence:
+`credentials::tests::{dotenv_values_expand_references_in_file_order,
+dotenv_references_fall_back_to_the_process_and_defaults,
+empty_reference_values_take_the_colon_default,
+a_dash_default_keeps_an_empty_earlier_value_empty,
+forward_references_see_the_process_not_later_lines,
+credential_values_lose_non_ascii_after_interpolation}` and
+`config_cli::config_check_resolves_dotenv_interpolation`. Open gaps: project-directory `.env`,
+`.op.env`, external secret sources, managed `.env`, `${VAR}`/`${env:VAR}` expansion in
+`config.yaml`, and credentials stored in `config.yaml`.
 
 ## Profile persona prompt
 
@@ -2286,7 +2299,7 @@ timestamps. For cron, the stored occurrence must be minute-aligned and reproduci
 from the expression in the job's IANA `timezone` or the profile's configured
 `timezone:`; absent or invalid zones, unsupported cron syntax, and mismatches are
 refused before a claim. The occurrence is normalized to UTC. Rust claims and terminal outcomes prevent
-replaying that occurrence, including after a failure or restart. `cron status JOB`
+replaying that occurrence, including after a failure or restart. `cron outcome JOB`
 shows its Rust outcome without requiring the job to be runnable. Supply
 `--occurrence TIMESTAMP` to inspect a prior occurrence or a deleted job.
 A session setup failure before dispatch releases the exact claim; a failed or
@@ -2637,6 +2650,3022 @@ Open gaps: FTS5 ranking and the index rebuild status, scroll/read/search-in-sess
 compression-lineage projection, bookends and adaptive hydration, title-match discovery,
 `after`/`before`/`exclude_session_ids`, cross-profile reads, the `@session` link, tool-call
 argument search and upstream snippet redaction.
+
+## Doctor command
+
+Upstream: `hermes_cli/doctor.py` (`run_doctor`, `DOCTOR_CHECKS`) and the `doctor_*` modules at
+the pinned commit. Rust: `hermes doctor` in `crates/cli/src/doctor_cmd.rs`.
+
+Ported: banner and checks for config.yaml parse, `.env` presence, the configured terminal
+backend (unported backends are findings), session-store readability and counts, cron-store JSON
+parse, installed skills, profiles on disk and configured provider keys, with a findings summary
+and a non-zero exit code when issues remain. `--fix` reports that repairs are not ported and
+`--ack` refuses. Evidence:
+`doctor_cli::{healthy_profile_passes_every_check,invalid_config_and_unported_backend_are_issues,
+sidecars_and_bad_cron_json_are_issues,fix_and_ack_report_the_unported_paths}`.
+
+Open gaps: security advisories and acknowledgements, MCP server security, Python/SSL/package
+checks, retired-model and auth-provider sections, directory/gateway/checkpoint/plugin/skills-hub
+checks, external-tool discovery, API connectivity probes, automatic fixes and live checks.
+
+## Session export
+
+Upstream: `hermes_cli/sessions_cmd.py::_cmd_export` and `hermes_cli/session_export.py` at the
+pinned commit. Rust: `hermes sessions export` in `crates/cli/src/main.rs`, reusing
+`save_transcript`.
+
+Ported: `--session-id` resolves an exact id, title or unique prefix; the stored session is opened
+and rendered as JSON, JSONL, Markdown or HTML with optional `--redact` (JSON/Markdown/HTML),
+written to `--output` or the default `sessions/exports/<id>.<ext>`. Evidence:
+`sessions_export::{exports_json_and_markdown_with_prefix_resolution,
+missing_sessions_and_bad_formats_fail_with_actionable_text,exports_jsonl_one_line_per_session}`.
+
+Open gaps: qmd/trace formats and upload, jsonl redaction, filters (`--only`, age/source/title), lineage
+selection, `--delete-after-verified`, `--force`, dry-run previews and the upstream export
+projection and redaction module.
+
+## Session delete
+
+Upstream: `hermes_cli/sessions_cmd.py::_cmd_delete` at the pinned commit. Rust:
+`hermes sessions delete` in `crates/cli/src/main.rs`, backed by `SqliteSession::delete`.
+
+Ported: the positional session id resolves an exact id, title or unique prefix; without `--yes` it prompts
+`[y/N]` and aborts on anything else; the session lease is taken before deleting messages,
+compactions, compaction guards, started-tool checkpoints, metadata and model-usage rows.
+Evidence: `sessions_delete::{delete_removes_the_session_with_confirmation,
+delete_resolves_prefixes_and_reports_missing_sessions,deleting_a_pinned_session_warns}`.
+
+Open gaps: gateway/authority refusals for busy or lost turns,
+routing/media cleanup, the confirmation's pinned note and post-delete retention bookkeeping.
+
+## Session pinning
+
+Upstream: `hermes_cli/sessions_cmd.py::{_cmd_pin,_cmd_pinned}` at the pinned commit. Rust:
+`hermes sessions pin|unpin|pinned` in `crates/cli/src/main.rs`, backed by
+`SqliteSession::set_pinned` and the inventory query's `pinned` column.
+
+Ported: `pin`/`unpin` take one or more positional session IDs, resolve each by exact id, title or
+unique prefix, take the session lease and write the durable metadata flag, reporting failures per
+id; `pinned` lists the flagged sessions as a table or JSON (id, title, source, last activity,
+message count). The stored title is echoed on pin/unpin, as upstream does. Evidence:
+`sessions_pin::{pin_lists_json_and_unpin,pin_reports_missing_sessions,
+pin_and_unpin_print_the_session_title,pin_and_unpin_accept_multiple_ids}`.
+
+Open gaps: auto-archive exemption, routing/media retention, pinned notes on delete/prune,
+gateway/TUI pin surfaces and the pinned-aware default listing filters.
+
+## Session rename
+
+Upstream: `hermes_cli/sessions_cmd.py::_cmd_rename` and `hermes_cli/subcommands/sessions.py` at
+the pinned commit. Rust: `hermes sessions rename` in `crates/cli/src/main.rs`, backed by
+`SqliteSession::set_title`.
+
+Ported: the positional session id resolves an exact id, title or unique prefix; the new title is trimmed,
+control characters become spaces, whitespace runs collapse, empty titles and titles over 120
+characters are refused, a duplicate title names the owning session, and the title is persisted
+through the session lease. Evidence: `sessions_rename::rename_sanitizes_and_rejects_duplicates`.
+
+Open gaps: gateway/TUI rename surfaces, the shared upstream title sanitizer's exact rules and
+title ownership across compression lineages.
+
+## Session optimize
+
+Upstream: `hermes_cli/sessions_cmd.py::_cmd_optimize` at the pinned commit. Rust:
+`hermes sessions optimize` in `crates/cli/src/main.rs`, backed by
+`hermes_sqlite::optimize_session_store`.
+
+Ported: `PRAGMA optimize` and `VACUUM` run on an existing profile store; a missing store is a
+no-op and is never created; the store stays readable afterwards. Evidence:
+`sessions_optimize::{optimize_keeps_the_store_readable,
+a_missing_store_is_a_no_op_without_creating_it}`.
+
+Open gaps: the FTS-layout rebuild, held-store force gate for a live gateway/desktop writer,
+storage-size reporting and upstream's post-VACUUM verification.
+
+## Session prune
+
+Upstream: `hermes_cli/sessions_cmd.py::_cmd_prune_or_archive` at the pinned commit. Rust:
+`hermes sessions prune` in `crates/cli/src/main.rs`, deleting through `SqliteSession::delete`.
+
+Ported: `--older-than` accepts bare days or `h`/`d`/`w` durations; candidates are sessions whose
+last activity predates the cutoff; pinned sessions are spared unless `--include-pinned`;
+`--dry-run` lists them; `--yes` skips the confirmation; each candidate is deleted through its
+session lease. Evidence: `sessions_prune::{prune_spares_pinned_and_keeps_recent_sessions,
+invalid_age_is_rejected}`.
+
+Open gaps: source/title/cwd/message-count filters, `archive` (flag-only), lineage pins,
+routing/media retention cleanup, gateway/desktop owner routing, never-active sweeps and the
+pinned-aware default listing.
+
+## Session archive
+
+Upstream: `hermes_cli/sessions_cmd.py::_cmd_prune_or_archive` (archive action) at the pinned
+commit. Rust: `hermes sessions archive` in `crates/cli/src/main.rs`, backed by
+`SqliteSession::set_archived`.
+
+Ported: `--older-than` accepts bare days or `h`/`d`/`w` durations; candidates are sessions whose
+last activity predates the cutoff; pinned sessions are always spared; `--dry-run` lists them;
+`--yes` skips confirmation; each candidate's archived flag is set through its session lease.
+Evidence: `sessions_archive::{archive_spares_pinned_and_sets_the_flag,invalid_age_is_rejected}`.
+
+Open gaps: source/title/cwd/message-count filters, lineage pins, routing/media retention
+cleanup, archived-row listing filters and gateway/desktop owner routing.
+
+## Session journal mode
+
+Upstream: `hermes_cli/sessions_cmd.py::_cmd_set_journal_mode` at the pinned commit. Rust:
+`hermes sessions set-journal-mode` in `crates/cli/src/main.rs`, backed by
+`hermes_sqlite::set_journal_mode`.
+
+Ported: `delete`/`wal` switches an existing store offline through `PRAGMA journal_mode`, verifies
+the mode SQLite reports, accepts `--db PATH` for another store and refuses a missing file without
+creating it; `--force` notes that the holder scan is not ported. Evidence:
+`sessions_journal::{switches_between_wal_and_delete,custom_store_and_missing_store_are_handled}`.
+
+Open gaps: the Hermes-process holder scan, SQLite header verification, the forced quiet-store
+path and refusing while a live gateway/dashboard holds the file.
+
+## Media delivery policy
+
+Upstream: `gateway/platforms/base.py::validate_media_delivery_path` and `gateway/media_policy.py`
+at the pinned commit. Rust: `MediaPolicy` in `crates/gateway/src/media.rs`.
+
+Ported: config-driven `gateway.strict`, `media_delivery_allow_dirs`, `trust_recent_files` and
+`trust_recent_files_seconds`; tilde expansion; symlink resolution; regular-file requirement;
+project `.env`/`.op.env`/`.envrc` refusal; cache-root and operator allowlisting; system prefixes,
+home credential dirs and profile credential stores denied; strict mode requires the recency
+window, non-strict allows anything outside the denylist. Evidence:
+`media::tests::{cache_files_and_operator_dirs_are_allowed,env_files_and_system_paths_are_denied,
+home_credentials_are_denied,strict_mode_requires_recency_and_non_strict_allows_old_files,
+profile_credential_stores_are_denied}`.
+
+Open gaps: remote sandbox media fetch, Docker container path translation, connector download
+roots, kanban attachment roots, platform-specific upload caps and inbound media policy.
+
+## Fallback chain inspection
+
+Upstream: `hermes_cli/fallback_cmd.py` and `hermes_cli/fallback_config.py` at the pinned commit.
+Rust: `hermes fallback` in `crates/cli/src/fallback_cmd.rs`.
+
+Ported: `fallback_providers` entries are normalized (legacy `fallback_model` merged when the new
+key is absent), `list` renders `model (via provider) [base_url]`, `check` verifies the provider is
+registered and its credential variable resolves from the profile `.env` or process environment,
+exiting non-zero when any entry is unusable, and `clear` removes both chain keys while preserving
+unrelated config blocks. Evidence:
+`fallback_cli::{lists_the_configured_chain_and_checks_credentials,
+legacy_fallback_model_and_empty_chain_are_handled,clear_removes_the_chain_and_preserves_other_blocks}`.
+
+Open gaps: the interactive add/remove picker, live inference probes, backend-identity
+deduplication and wiring the chain into the runtime.
+
+## Profile delete
+
+Upstream: `hermes_cli/profiles.py` and `hermes_cli/subcommands/profile.py` (`delete`) at the
+pinned commit. Rust: `hermes profile delete` in `crates/cli/src/main.rs`, backed by
+`Profiles::delete`.
+
+Ported: a named profile's directory is removed after a `[y/N]` prompt or `--yes`; the built-in
+`default` and missing profiles are refused; deleting the active profile clears the active marker
+so `default` becomes active. Evidence:
+`profile_delete::{delete_removes_a_profile_after_confirmation,
+deleting_the_active_profile_falls_back_to_default,default_and_missing_profiles_are_refused}`.
+
+Open gaps: wrapper-script alias removal, clone/describe/rename, refusing a served profile,
+post-delete credential/state cleanup and the Desktop profile surface.
+
+## Profile rename
+
+Upstream: `hermes_cli/profiles.py` and `hermes_cli/subcommands/profile.py` (`rename`) at the
+pinned commit. Rust: `hermes profile rename` in `crates/cli/src/main.rs`, backed by
+`Profiles::rename`.
+
+Ported: the profile directory is renamed, the built-in `default`, missing profiles and an
+existing target are refused, and an active profile's marker follows the new name. Evidence:
+`profile_rename::{rename_moves_the_directory_and_keeps_the_active_marker,
+rename_refuses_default_missing_and_existing_targets}`.
+
+Open gaps: session/routing identity migration, wrapper-script aliases, the default profile's
+display-name behavior and Desktop profile surfaces.
+
+## Profile describe
+
+Upstream: `hermes_cli/profile_cmd.py::_profile_describe` and `hermes_cli/profiles.py`
+(`read_profile_meta`/`write_profile_meta`) at the pinned commit. Rust: `hermes profile describe`
+in `crates/cli/src/main.rs`, backed by `Profiles::{read_description,set_description}`.
+
+Ported: `describe <name>` prints the stored description or `(no description set for '<name>')`;
+`--text` writes a user-authored description to `profile.yaml`, sets `description_auto: false` and
+preserves other top-level keys; `default` maps to the state root. Evidence:
+`profile_describe::{describe_reads_and_writes_the_profile_description,
+describe_handles_default_and_missing_profiles}`.
+
+Open gaps: auxiliary-model auto-generation, `--all`/`--overwrite` sweeps, the `[auto]` tag,
+display names, bot titles and `ui_meta`.
+
+## Auth store inspection
+
+Upstream: `hermes_cli/auth.py` (`_load_auth_store`, provider state and credential pool) and
+`hermes_cli/subcommands/auth.py` at the pinned commit. Rust: `hermes auth list|status` in
+`crates/cli/src/auth_cmd.rs`.
+
+Ported: reads the profile `auth.json`, lists provider state (`logged_in`, type, account/label,
+pool count) and prints one provider's state and pool labels/priorities; `remove` deletes a pool
+entry by index/id/label and `logout` clears a provider's state, both through an atomic 0600
+write; no secret value is ever printed. Evidence:
+`auth_cli::{list_and_status_show_labels_without_secrets,missing_and_invalid_stores_are_handled,
+remove_and_logout_edit_the_store}`.
+
+Open gaps: add/reset/priority/refresh/disconnect, OAuth device and PKCE flows,
+the global-root fallback store, credential-pool locking and wiring the store into providers.
+
+## Shell hooks inspection
+
+Upstream: `hermes_cli/hooks.py` (`list`, `revoke`) and `agent/shell_hooks.py`
+(`iter_configured_hooks`, `allowlisted_pairs`) at the pinned commit. Rust: `hermes hooks` in
+`crates/cli/src/hooks_cmd.rs`.
+
+Ported: the `hooks:` block is parsed into event/command/matcher/timeout entries, grouped by event
+with the `shell-hooks-allowlist.json` consent state and `approved_at`; `revoke <command>` removes
+every approval for that exact command atomically. Evidence:
+`hooks_cli::{list_groups_hooks_and_shows_consent,revoke_removes_approvals_and_empty_config_is_reported,
+doctor_checks_scripts_and_allowlist}`.
+
+Open gaps: `test`, hook execution and registration, mtime drift, outbound webhooks,
+event validation and the plugin-only hook list.
+
+## Cron job edits
+
+Upstream: `hermes_cli/subcommands/cron.py` and `cron/jobs.py` at the pinned commit. Rust:
+`hermes cron remove|enable|disable` in `crates/cli/src/cron_edit.rs`.
+
+Ported: a job is found by exact id or unique prefix; `remove` deletes it, `enable`/`disable`
+flip the `enabled` flag (disable also marks it paused), `pause` stamps `paused_at`/`state`, and
+`resume` clears them; the store is rewritten atomically preserving the array or
+`{"jobs": [...]}` shape. Evidence:
+`cron_edit::{remove_enable_and_disable_jobs,prefixes_arrays_and_errors_are_handled,
+pause_and_resume_jobs}`.
+
+Open gaps: `create`/`edit`, resume re-arming, schedule parsing and next-run computation, scripts,
+skills/toolsets, delivery and catch-up flags.
+
+## Local usage summary
+
+Upstream: `hermes_cli/subcommands/usage.py` and the session/model usage repositories at the
+pinned commit. Rust: `hermes usage` in `crates/cli/src/usage_cmd.rs`, backed by
+`hermes_sqlite::usage_summary`.
+
+Ported: aggregates `session_metadata` counters and the `session_model_usage` ledger into totals
+(API calls, input/output/cache/reasoning tokens, estimated cost) plus a per-model breakdown,
+with `--json` output; a missing store is empty and is never created. Evidence:
+`usage_cli::{usage_reports_totals_and_models,usage_json_and_empty_store}`.
+
+Open gaps: account usage/billing views, live pricing catalogs, actual cost, auxiliary-task
+breakdown, a seed for older sessions and session retention interplay.
+
+## Model display
+
+Upstream: `hermes_cli/subcommands/model.py` and `hermes_cli/models.py` at the pinned commit. Rust:
+`hermes model` in `crates/cli/src/model_cmd.rs`.
+
+Ported: prints the configured `model.default` and `model.provider` (with empty/missing values
+falling back to `(not set)`/`(auto)`) and the built-in provider registry with aliases and
+endpoints; `--refresh` notes that live catalogs and the picker are not ported. Evidence:
+`model_cli::{shows_the_current_model_and_registered_providers,defaults_and_refresh_are_reported}`.
+
+Open gaps: the interactive picker, live `/v1/models` catalogs and disk cache, Nous login,
+capability/context tables, provider labels and model switching.
+
+## Approval verdict test
+
+Upstream: `hermes_cli/approvals_cmd.py` (`test`) and `approval/gate.py` at the pinned commit.
+Rust: `hermes approvals test` in `crates/cli/src/approvals_cmd.rs`.
+
+Ported: evaluates a command without executing or prompting: hardline blocklist, dangerous
+patterns, the profile `command_allowlist`, and `approvals.mode: off` / `HERMES_YOLO_MODE`;
+prints allow/ask-approval/deny with exit codes 0/2/3 and JSON. Evidence:
+`approvals_test::{verdicts_and_exit_codes_follow_the_guards,
+allowlist_and_mode_off_bypass_dangerous_patterns,json_output_reports_the_verdict}`.
+
+Open gaps: user `approvals.deny` rules, the normalized-command trace, env-type backend isolation,
+compound-command complexity under yolo/off and the suggestion miner.
+
+## Profile list
+
+Upstream: `hermes_cli/profile_cmd.py::_profile_list` at the pinned commit. Rust: `hermes profile
+list` in `crates/cli/src/main.rs`.
+
+Ported: lists each profile with its active marker and configured `model.default` (falling back to
+`—`). Evidence: `profile_list::{list_reports_each_profile_model,list_marks_a_missing_model}`.
+
+Open gaps: gateway running/stopped, alias names, distribution name/version, shared-credential
+warnings and unfinished deletes.
+
+## Clean tool-call markers
+
+Upstream: `hermes_cli/sessions_cmd.py::_cmd_clean_markers` and
+`persistence/sqlite/conversation/_store/messages.py::purge_stale_tool_call_markers` at the pinned
+commit. Rust: `hermes sessions clean-markers` in `crates/cli/src/main.rs`, backed by
+`hermes_sqlite::clean_stale_tool_call_markers`.
+
+Ported: finds active assistant tool-call payloads whose `content` is a bare `[marker]`, reports
+ids under `--dry-run`, takes a `VACUUM INTO` backup before writing, clears only the `content`
+field and leaves the calls intact; `--no-backup` skips the snapshot. Evidence:
+`sessions_clean_markers::{dry_run_reports_and_apply_clears_with_a_backup,
+no_backup_and_missing_store_are_handled}`.
+
+Open gaps: the upstream `role`/`tool_calls` column shape (Rust payload JSON), the exact marker
+regex boundary and backup retention.
+
+## Profile clone
+
+Upstream: `hermes_cli/profile_cmd.py` (`create --clone`) and `hermes_cli/profiles.py` at the
+pinned commit. Rust: `hermes profile create --clone` in `crates/cli/src/main.rs`, backed by
+`Profiles::create_cloned`.
+
+Ported: creates the profile and copies the selected profile's `config.yaml`, `.env`, `SOUL.md`
+and `skills/` tree; sessions, auth and messaging channels are not copied. Evidence:
+`profile_clone::{clone_copies_config_env_soul_and_skills,plain_create_does_not_copy}`.
+
+Open gaps: `--clone-all`, `--clone-from`, `--clone-channels`, `--no-skills`, `--no-credentials`,
+`--isolated-auth`, `--sync-imports` and wrapper aliases.
+
+## Cron create
+
+Upstream: `hermes_cli/cron.py::cron_create` and `cron/jobs.py::{parse_schedule,create_job,
+compute_next_run}` at the pinned commit. Rust: `hermes cron create` in
+`crates/cli/src/cron_edit.rs`.
+
+Ported: parses interval (`30m`, `every 2h`), one-shot (`in 30m`, ISO timestamp) and five-field
+cron schedules; computes the first `next_run_at` in the profile timezone (UTC when unset);
+rejects one-shots outside the 120s grace window; defaults `deliver` to `local`, derives the name
+from the prompt, normalizes `--repeat` (once defaults to 1) and appends a prompt-only job to
+`cron/jobs.json` atomically while preserving the array or `{"jobs": [...]}` shape; `--paused`
+creates a paused job. Evidence:
+`cron_create::{interval_create_appends_a_prompt_only_job,cron_expression_and_one_shot_schedules_are_stored,
+paused_repeat_and_the_add_alias_are_supported,existing_store_shapes_are_preserved,
+invalid_and_unsupported_inputs_are_rejected}`.
+
+Open gaps: natural weekday phrases (`every monday 9am`), six-field cron expressions, skills,
+scripts, monitors, model/provider pins, workdir, catch-up/wrap knobs, per-job timezone and
+grace overrides, non-local delivery, gateway-lifecycle guards and the scheduler ownership check.
+
+## Cron edit
+
+Upstream: `hermes_cli/cron.py::cron_edit` and `cron/jobs.py::{update_job,
+_apply_schedule_update,_rederive_repeat_for_schedule_change}` at the pinned commit. Rust:
+`hermes cron edit` in `crates/cli/src/cron_edit.rs`.
+
+Ported: resolves a job by exact id or unique prefix; updates `prompt`, `name` and local `deliver`;
+reparses an edited schedule, refreshes `schedule_display` and recomputes `next_run_at` in the
+profile timezone (paused jobs keep `next_run_at`); rejects past one-shots outside the grace
+window; re-derives the repeat default when the schedule kind flips (once -> 1, recurring ->
+forever) unless `--repeat` is given, preserving the completed counter; refuses schedule edits on
+finished jobs. Evidence:
+`cron_edit_job::{prompt_name_and_deliver_update_without_touching_the_schedule,
+schedule_edits_recompute_the_next_run_and_rederive_repeat,explicit_repeat_wins_and_keeps_the_completed_counter,
+paused_jobs_accept_schedules_without_a_next_run,rejected_edits_and_prefix_resolution,
+finished_jobs_refuse_schedule_edits}`.
+
+Open gaps: skills add/remove/clear, scripts, monitors, model/provider pins, continuity,
+workdir, catch-up/wrap knobs, per-job timezone and grace overrides, non-local delivery and the
+pending-slot/quota-hold cleanup.
+
+## Cron doctor
+
+Upstream: `hermes_cli/cron.py::{cron_doctor,_cron_doctor_issues_for_job}` at the pinned commit.
+Rust: `hermes cron doctor` in `crates/cli/src/cron_doctor.rs`.
+
+Ported: scans enabled jobs read-only and reports failed last runs, delivery errors and unverified
+targets, late/catch-up dispatches with formatted lateness, missed fires, missing or overdue
+`next_run_at` (15-minute grace, invalid timestamps called out), no-agent jobs without a script,
+missing/out-of-tree scripts, missing workdirs, invalid IANA timezones and unusable
+`grace_minutes` (including the non-cron warning); prints a summary and exits non-zero on
+findings. Evidence:
+`cron_doctor::{healthy_and_empty_stores_report_no_issues,
+failures_delivery_and_overdue_runs_are_reported,
+missing_next_run_missed_fire_and_scripts_are_reported,
+healthy_scripts_and_disabled_jobs_are_skipped,timezone_workdir_and_grace_values_are_checked,
+invalid_next_run_timestamps_are_reported}`.
+
+Open gaps: gateway liveness/pid checks, quota holds, incident records, script interpreter
+checks, legacy naive timestamps and the store-health probe.
+
+## Cron notepad
+
+Upstream: `cron/notepad.py` and `hermes_cli/cron.py::cron_notepad` at the pinned commit. Rust:
+`hermes cron notepad` in `crates/cli/src/cron_notepad_cmd.rs`, backed by
+`hermes_sqlite::CronNotepad`.
+
+Ported: durable per-job key/value storage in `cron/notepad.db`; `list` prints entries sorted by
+key with their updated timestamp, `get` prints a value (exit 1 when absent), `set` upserts with
+the upstream caps (128-character keys, 16 KiB values, 64 KiB per job, oversized writes leave the
+store untouched) and `delete` removes a key (exit 1 when absent); `cron remove` clears the
+removed job's keys. Evidence:
+`cron_notepad::{set_get_list_and_delete_round_trip,usage_errors_are_reported,
+size_caps_reject_oversized_writes_and_leave_the_store_untouched,
+removing_a_job_clears_its_notepad}`.
+
+Open gaps: injecting the notepad section into the job prompt, profile-zone timestamps, the
+Python store's transaction/lock wrapper and multiplexed-profile path resolution.
+
+## Cron status
+
+Upstream: `hermes_cli/cron.py::{cron_status,_print_active_jobs_summary}` at the pinned commit.
+Rust: `hermes cron status` in `crates/cli/src/cron_status.rs`.
+
+Ported: prints the number of due runs not fired, a liveness gap note, the active-job count and
+the earliest upcoming `next_run_at` ordered by instant (an OVERDUE warning after the 15-minute
+grace), and late/catch-up dispatches with their lateness. Disabled jobs are excluded. Evidence:
+`cron_status::{empty_stores_report_no_active_jobs,healthy_jobs_report_the_earliest_next_run,
+overdue_jobs_are_called_out_with_lateness,late_and_catch_up_dispatches_are_listed,
+invalid_next_run_stamps_do_not_hide_the_active_count}`.
+
+Open gaps: gateway pid/lock/multiplexer liveness, ticker heartbeat freshness, external cron
+providers, store-health reporting and the profile's scheduler restart guidance.
+
+## Cron list
+
+Upstream: `hermes_cli/cron.py::{cron_list,_job_rows,_job_warnings,_next_run_row,
+_last_run_display,_dispatch_display}` at the pinned commit. Rust: `hermes cron list` in
+`crates/cli/src/cron_list.rs`.
+
+Ported: lists active jobs (or every job with `--all`) with an effective state badge, name,
+schedule, repeat budget (`completed/times` or `∞`), a next-run row that turns into an Overdue
+warning after the 15-minute grace, delivery target, optional skills/script/monitor/no-agent/
+timezone/grace/workdir/interpreter rows, last-run status (ok, queued, delivery-failed or
+error plus a failure streak), dispatch timing (on time or late/catch-up with lateness), the
+latest execution summary, and delivery/fire warnings; `--json` exposes the extended fields.
+Evidence: `cron_list::{rows_include_repeat_deliver_and_optional_fields,
+forever_repeat_and_overdue_rows_are_rendered,last_run_dispatch_and_execution_rows_are_rendered,
+delivery_and_fire_warnings_are_printed,json_output_includes_the_extended_fields,
+all_flag_includes_disabled_jobs}`.
+
+Open gaps: the boxed banner, the gateway-not-running warning, store-health probing, monitor
+`last_changed_at`, and Python's rich color rendering.
+
+## MCP add and remove
+
+Upstream: `hermes_cli/mcp_config.py::{cmd_mcp_add,cmd_mcp_remove,_save_mcp_server}` at the pinned
+commit. Rust: `hermes mcp add|remove` in `crates/cli/src/mcp_cmd.rs`.
+
+Ported: `add` writes one `mcp_servers.<name>` entry with either an http(s) `url` or a stdio
+`command` plus optional `args`, marks it enabled and preserves unrelated config blocks and
+comments; it refuses duplicate names, conflicting transports, non-http(s) URLs, empty commands,
+`--args` with `--url` and names outside `[A-Za-z0-9_-]`. `remove`/`rm` deletes exactly one entry
+and errors when the name is absent. Evidence:
+`mcp_add_remove::{add_url_and_stdio_entries_then_list_them,remove_deletes_only_the_named_entry,
+invalid_and_conflicting_adds_are_rejected,removing_a_missing_server_is_rejected}`.
+
+Open gaps: connection probing and tool discovery/selection, `--auth`/OAuth tokens and login,
+presets, `--env`, `--connect-timeout`, suspicious-entry validation, overwrite confirmation,
+catalog installs, plugin/run-elsewhere guards and OAuth cleanup on remove.
+
+## Auth reset and priority
+
+Upstream: `hermes_cli/auth_commands.py::{auth_reset_command,auth_priority_command}` and
+`agent/credential_pool_admin.py::{reset_status,reset_statuses,move_entry,resolve_target}` at the
+pinned commit. Rust: `hermes auth reset` and `auth priority` in `crates/cli/src/auth_cmd.rs`.
+
+Ported: `reset` clears `last_status`, timestamps, error codes/messages, model cooldowns/kinds
+and `extra.failure_reason` on every stale entry (or one target resolved by exact id, 1-based
+digit index or unique case-insensitive label), stamps `status_cleared_at` and reports the count
+or credential. `priority` resolves the same targets, moves the entry to a clamped zero-based
+position, renumbers the pool contiguously and warns on stderr when the request was clamped.
+Evidence: `auth_reset_priority::{reset_all_clears_every_stale_entry,
+reset_one_target_by_index_id_and_label,priority_reorders_and_renumbers_the_pool,
+priority_clamps_and_rejects_bad_targets}`.
+
+Open gaps: the disk-recency merge and `status_cleared_ids`, provider-specific seed ordering
+(anthropic manual-first), pool-strategy notes, OAuth grant healing, plugin dispatch and secret
+scope handling.
+
+## Sessions list filters
+
+Upstream: `hermes_cli/sessions_cmd.py::_cmd_list` and `hermes_cli/timefmt.py::relative_time` at
+the pinned commit. Rust: `hermes sessions list` in `crates/cli/src/main.rs`, backed by
+`hermes_sqlite::list_sessions`.
+
+Ported: bounded read-only listing ordered by last activity with the default automated/empty
+filter and `--all`/`--source`; `--title` case-insensitive substring filtering; `--workspace`
+matching the git repo root or cwd by path substring or basename, with a Workspace column shown
+when any row carries one; and relative last-active rendering (`just now`, `Nm ago`, `Nh ago`,
+`yesterday`, `Nd ago`, older dates). Evidence:
+`sessions_list::{lists_recent_human_sessions_and_respects_all_source_and_limit,
+workspace_and_title_filters_and_columns,last_active_uses_relative_time,
+missing_database_is_empty_and_named_profile_is_scoped,
+rejects_bad_limits_and_sqlite_sidecars_without_creating_database}`.
+
+Open gaps: preview text, workspace-aware title layouts, message-count/token/cost filters,
+`--newer-than`/`--before`/`--after`, branch/model/provider/user/chat filters and lineage
+deduplication.
+
+## Credential-pool key presence
+
+Upstream: `hermes_cli/credential_presence.py::pool_holds_credential_for` and its use in
+`hermes_cli/dump.py::_api_key_lines` at the pinned commit. Rust: shared
+`dump_cmd::pool_holds_credential`, used by `hermes dump`, `hermes status` and `hermes doctor`.
+
+Ported: when an env variable is absent, the provider behind it is resolved through the built-in
+profile registry (plus the OpenRouter/Nous special cases) and the profile `auth.json`
+credential pool is checked for a non-empty `access_token` or `agent_key`. Matching keys render
+`set (auth pool)` in dump (also under `--show-keys`), count as configured providers/keys in
+status, and contribute to doctor's configured-key count; secrets are never printed. A missing or
+unreadable `auth.json` degrades to env-only reporting. Evidence:
+`auth_pool_presence::{dump_reports_auth_pool_keys_without_secrets,
+status_and_doctor_count_auth_pool_providers,missing_or_unreadable_auth_json_falls_back_to_env_only}`.
+
+Open gaps: persisted `env:VAR` references that outlive the variable, exhaustion cooldowns,
+custom/plugin providers and the shell-versus-`.env` warning.
+
+## Hooks doctor mtime drift
+
+Upstream: `hermes_cli/hooks.py::{_doctor_one,_mtime_drift}` at the pinned commit. Rust:
+`hermes hooks doctor` in `crates/cli/src/hooks_cmd.rs`.
+
+Ported: in addition to script presence/exec bit and allowlist status, doctor compares the
+approval entry's `script_mtime_at_approval` ISO stamp with the script's current mtime and reports
+`script modified since approval (was ..., now ...)` when the file is newer; unchanged or unstamped
+entries stay clean. Evidence: `hooks_cli::doctor_reports_script_mtime_drift`.
+
+Open gaps: interpreter-prefixed script paths, synthetic JSON smoke tests, hook execution,
+approval-time mtime stamping, drift warnings in `hooks list` and outbound webhooks.
+
+## Sessions JSONL redaction
+
+Upstream: `hermes_cli/sessions_cmd.py::_cmd_export` (`_redact`) and
+`hermes_cli/session_export_md.py::redact_session_data` at the pinned commit. Rust:
+`hermes sessions export --format jsonl --redact` in `crates/cli/src/main.rs`, reusing
+`save_transcript::redact_value`.
+
+Ported: JSONL exports now accept `--redact`, walking every string in the snapshot through
+`hermes_tools::redact::file_line` (provider tokens such as `sk-...` and credential headers)
+before writing the single-line session object; the id and message structure are preserved.
+Evidence: `sessions_export::exports_jsonl_one_line_per_session`.
+
+Open gaps: the prompt-only `--only user-prompts` projection, qmd/trace formats, multi-session
+filters, upload and delete-after-verified.
+
+## Hooks test
+
+Upstream: `hermes_cli/hooks.py::{_cmd_test,_print_run_result,_DEFAULT_PAYLOADS}` and
+`agent/shell_hooks.py::{run_once,_spawn,_serialize_payload}` at the pinned commit. Rust:
+`hermes hooks test` in `crates/cli/src/hooks_cmd.rs`.
+
+Ported: fires the configured hooks for 17 synthetic events (tool calls, LLM/API/auxiliary
+calls, session lifecycle, verification, curator and subagent stop), building the wire payload
+(`hook_event_name`, `tool_name`, `tool_input`, `session_id`, `cwd`, `profile`, `extra`) and
+merging `--payload-file` objects; `--for-tool` overrides the tool name and applies full-match
+regex matchers on tool-call events; each hook reports exit code, elapsed time, stdout/stderr
+(capped at 400 characters) or timeout. Unknown events and missing hooks print an actionable
+message. Evidence: `hooks_cli::{test_fires_the_hook_with_the_synthetic_payload,
+test_applies_tool_matchers_and_payload_files,test_reports_unknown_events_and_missing_hooks,
+test_enforces_the_hook_timeout}`.
+
+Open gaps: the remaining `VALID_HOOKS` events, parsed hook directives (block/modify/approve),
+quoted command-line splitting, secret-scrubbed environments, process-group kills and the full
+`_evaluate_result` wire-shape rendering.
+
+## Hooks doctor smoke test
+
+Upstream: `hermes_cli/hooks.py::_doctor_one` (steps 3-4) at the pinned commit. Rust:
+`hermes hooks doctor` in `crates/cli/src/hooks_cmd.rs`.
+
+Ported: after script presence/exec bit, allowlist status and mtime drift, doctor fires
+allowlisted runnable scripts once with the event's synthetic payload and flags a timeout,
+execution error or non-empty stdout that is not valid JSON; empty stdout is accepted as
+observer-only. Unapproved hooks print `skipped JSON smoke test — not allowlisted yet` and are
+never executed. Evidence: `hooks_cli::{doctor_smoke_tests_allowlisted_runnable_hooks,
+doctor_skips_smoke_tests_for_unapproved_hooks,doctor_reports_script_mtime_drift}`.
+
+Open gaps: interpreter-prefixed script detection, the per-check detail lines, parsed directives
+and secret scrubbing/process-group kills.
+
+## Config show display and backend details
+
+Upstream: `hermes_cli/config_show.py::{_show_model_section,_show_display_section,
+_show_terminal_section,_show_compression_section}` at the pinned commit. Rust: `hermes config
+show` in `crates/cli/src/config_cmd.rs`.
+
+Ported: adds the active `display.personality` (or `none`), the `user_message_preview`
+first/last line counts, and backend-specific terminal lines: docker image, modal image/token,
+daytona image/API key, vercel image/auth and ssh host/user, with defaults from the bundled
+config. Evidence: `config_cli::show_reports_personality_preview_and_backend_details`.
+
+Open gaps: the managed-scope banner, stale `HERMES_MAX_ITERATIONS` warnings, voice/other
+sections, active-personality plugin lookup and `config show` color rendering.
+
+## Sessions archive and prune filters
+
+Upstream: `hermes_cli/sessions_cmd.py` archive/prune handlers and
+`hermes_cli/session_filters.py::build_prune_filters` at the pinned commit. Rust:
+`hermes sessions archive/prune --source/--title` in `crates/cli/src/main.rs`.
+
+Ported: both commands accept `--source` (exact) and `--title` (case-insensitive substring)
+filters before the age cutoff, pinned sparing, dry-run preview and confirmation/`--yes`; archive
+sets the flag through each session lease and prune deletes matching sessions through theirs.
+Evidence: `sessions_archive::archive_filters_by_source_and_title`,
+`sessions_prune::prune_filters_by_source_and_title`.
+
+Open gaps: `--cwd`, message/token/cost/model/provider/user/chat filters, `--include-archived`,
+`--never-active`, lineage pins and routing/media cleanup.
+
+## Sessions user-prompts export
+
+Upstream: `hermes_cli/session_export.py::{iter_user_prompt_records,render_sessions_export}`
+and `hermes_cli/subcommands/sessions.py` (`--only`) at the pinned commit. Rust:
+`hermes sessions export --format jsonl --only user-prompts` in `crates/cli/src/main.rs`.
+
+Ported: filters the loaded session to user-authored messages and builds one prompt record with
+`session_id`, one-based `index`, `created_at` (null when the Rust message carries no timestamp),
+`role: "user"` and `text`; `--redact` scrubs provider tokens in each record. JSONL writes one
+record per line, JSON writes the record array, markdown writes `# User prompts for session <id>`
+with numbered `timestamp unavailable` sections, and HTML writes the same view as escaped
+articles. Evidence: `sessions_export::exports_only_user_prompts_as_jsonl_records`.
+
+Open gaps: `created_at` from message timestamps, `message_id`/`event_id` fields, multi-session
+filters and trace/qmd exports.
+
+## Auth add API key
+
+Upstream: `hermes_cli/auth_commands.py::{auth_add_command,_add_api_key_credential}` at the
+pinned commit. Rust: `hermes auth add --type api-key` in `crates/cli/src/auth_cmd.rs`.
+
+Ported: appends a manual API-key credential to the provider's `auth.json` pool, canonicalizing
+provider aliases through the built-in registry, defaulting the label to `api-key-N`, storing the
+provider, id, label, `auth_type`, priority, source, access token and base URL, and printing
+`Added <provider> credential #N: "<label>"` without echoing the key; `--priority` moves the new
+entry and renumbers the pool. `auth list`/`status` now include pool-only providers. Evidence:
+`auth_add::{add_creates_auth_json_and_stores_the_api_key_entry,
+add_canonicalizes_aliases_and_defaults_the_label,add_with_priority_reorders_the_pool,
+add_rejects_oauth_missing_keys_and_unknown_providers}`.
+
+Open gaps: OAuth add flows, interactive key/label prompts, custom/plugin providers, OAuth-default
+type selection, active-provider marking, source suppression and provider-specific warnings.
+
+## Completion profile directory
+
+Upstream: `hermes_cli/completion.py` at the pinned commit. Rust: `hermes completion
+bash|zsh|fish` in `crates/cli/src/completion.rs`.
+
+Ported: the generated bash/zsh/fish scripts complete profile names under
+`<state-dir>/profiles` when `--state-dir` is given (or `$HOME/.hermes/profiles` otherwise),
+embedding the directory as a shell-quoted literal so paths with spaces work; the parser walk,
+top-level commands, subcommands, flags and profile-action completion remain unchanged.
+Evidence: `completion_cli::{scripts_complete_profiles_under_the_selected_state_dir,
+without_a_state_dir_the_home_default_is_used}`.
+
+Open gaps: runtime switching when `--state-dir` differs from the generation-time value,
+custom profile roots and shell-specific escaping beyond single quotes.
+
+## Doctor fixes
+
+Upstream: `hermes_cli/doctor_config.py::{_drift_stale_root_keys,_drift_max_iterations_ghost,
+_drift_config_version}` at the pinned commit. Rust: `hermes doctor --fix` in
+`crates/cli/src/doctor_cmd.rs`.
+
+Ported: detects and repairs three local config drifts: stale root-level `provider`/`base_url`
+keys are moved into the `model:` section when it is a mapping (comment-preserving edits), a stale
+`HERMES_MAX_ITERATIONS` value in the `.env` file that disagrees with `agent.max_turns` is removed,
+and an outdated `_config_version` runs the existing schema-filling migration. Without `--fix`
+each drift is reported as an issue; fixed drifts print a success line and count toward the
+summary. Evidence: `doctor_cli::{fix_migrates_stale_root_keys_and_the_env_ghost,
+fix_leaves_current_configs_untouched,fix_and_ack_report_the_unported_paths}`.
+
+Open gaps: seeding a missing config from the template/defaults, `.env` ghost repair for a scalar
+`model`, deprecation sweeps, advisory acknowledgement and the full upstream fix report.
+
+## Quick backup auth state
+
+Upstream: `hermes_cli/backup.py::_QUICK_STATE_FILES` at the pinned commit. Rust:
+`hermes backup --quick` in `crates/cli/src/backup_cmd.rs`.
+
+Ported: the quick snapshot's critical-file set now includes `auth.json` alongside config.yaml,
+.env, sessions.sqlite3 and cron/jobs.json, so pooled credentials survive the snapshot; the
+manifest records its size and missing files are skipped. Evidence:
+`backup_cli::quick_snapshot_copies_state_files`.
+
+Open gaps: the wider upstream quick set (`state.db`, gateway/pairing JSONs, kanban/project
+stores), WAL-safe SQLite snapshots, the full zip backup and restore.
+
+## Journal mode header and sidecar checks
+
+Upstream: `hermes_cli/sessions_cmd_journal_mode.py` at the pinned commit. Rust:
+`hermes sessions set-journal-mode` in `crates/cli/src/main.rs`, backed by
+`hermes_sqlite::set_journal_mode`.
+
+Ported: before switching, the store must start with the `SQLite format 3\0` header and must not
+have a non-empty `-wal`/`-shm`/`-journal` sidecar unless `--force`; a missing store is refused
+and never created. The switch then verifies SQLite's reported mode. Evidence:
+`sessions_journal::{switches_between_wal_and_delete,custom_store_and_missing_store_are_handled,
+sidecars_and_non_sqlite_files_are_refused}`.
+
+Open gaps: the full cross-process holder scan (live writers/locks), managed backends and header
+variants from encrypted stores.
+
+## Skills taps
+
+Upstream: `hermes_cli/skills_hub.py::{do_tap,_tap_cli}` and `tools/skills_hub.py::TapsManager`
+at the pinned commit. Rust: `hermes skills tap` in `crates/cli/src/skills_tap.rs`.
+
+Ported: reads and atomically rewrites `skills/.hub/taps.json`; `list` prints repo/path rows (or
+the default-source note), `add owner/repo [--path]` appends a tap and reports duplicates, and
+`remove|rm <repo>` drops it and reports a missing tap. Evidence:
+`skills_tap::{list_add_and_remove_taps,invalid_repos_and_stores_are_rejected}`.
+
+Open gaps: hub browse/search/install/update/audit, trust/opt-in flags, snapshots, publishing and
+the hub's cross-process lock file.
+
+## Dump git provenance
+
+Upstream: `hermes_cli/dump.py::{_version_line,_get_git_commit,_get_git_commit_date}` at the
+pinned commit. Rust: `crates/cli/build.rs` stamps `HERMES_GIT_COMMIT`/`HERMES_GIT_COMMIT_DATE`,
+rendered by `hermes dump` in `crates/cli/src/dump_cmd.rs`.
+
+Ported: the version line reads `Hermes Agent v<version> [<short commit>] (<commit date>)` with
+the running code's git identity, falling back to `[unknown]` when git is unavailable or the
+build is not in a repository; the Rust OS/arch suffix is retained. Evidence:
+`dump_cli::dump_reports_the_supported_setup_fields_without_secrets`.
+
+Open gaps: tag-derived version numbers, dirty-tree markers, packaged builds without `.git` and
+rebuild invalidation when HEAD moves.
+
+## Dump shell-only key warning
+
+Upstream: `hermes_cli/dump.py::_api_key_lines` at the pinned commit. Rust: `hermes dump` in
+`crates/cli/src/dump_cmd.rs`.
+
+Ported: a key resolved from the process environment but absent from the profile `.env` file is
+annotated `(shell only — not in .env; managed/desktop backend may not see it)`, both under
+`--show-keys` (after masking) and in the plain `set` form; `.env` keys stay unannotated and
+credential-pool keys keep `set (auth pool)`. Evidence:
+`dump_cli::shell_only_keys_are_flagged_but_dotenv_keys_are_not`.
+
+Open gaps: managed `.env` layers, project `.env`, `${VAR}` references and platform/plugin
+discovery.
+
+## Logs home-directory routing
+
+Upstream: `hermes_cli/logs.py` (update/handoff log names) at the pinned commit. Rust:
+`hermes logs update|handoff` in `crates/cli/src/logs_cmd.rs`.
+
+Ported: `update` and `handoff` resolve `update.log` and `desktop-update-handoff.log` under the
+Hermes home (`<state-dir>/logs`) instead of a named profile's `logs/`, while agent/errors/
+gateway/gui/desktop/mcp logs stay profile-scoped. Evidence:
+`logs_cli::update_and_handoff_logs_read_the_home_directory`.
+
+Open gaps: writing the logs, managed-home routing, global `--follow` across rotated files and
+the remaining upstream log names.
+
+## Config show API keys, timezone and platforms
+
+Upstream: `hermes_cli/config_show.py::{show_config,_SHOW_CONFIG_API_KEYS,
+_show_aux_overrides}` at the pinned commit. Rust: `hermes config show` in
+`crates/cli/src/config_cmd.rs`.
+
+Ported: prints a masked API-key section (OpenRouter, voice OpenAI, Exa, Parallel, Firecrawl,
+Tavily, Perplexity, Browserbase, Browser Use, FAL, Anthropic), a Timezone section (`(server-local)`
+when unset), an auxiliary Vision override row when provider/model differ from `auto`, and
+Telegram/Discord configured state from the profile environment. Evidence:
+`config_cli::show_reports_api_keys_timezone_messaging_and_aux_overrides`.
+
+Open gaps: voice and skill-settings sections, the managed-scope banner, stale-env warnings and
+the config/edit footer.
+
+## Config show stale-env warning and footer
+
+Upstream: `hermes_cli/config_show.py::_show_model_section` and `show_config` footer at the
+pinned commit. Rust: `hermes config show` in `crates/cli/src/config_cmd.rs`.
+
+Ported: when `agent.max_turns` and a `.env` `HERMES_MAX_ITERATIONS` disagree, the model section
+prints `⚠ .env has stale HERMES_MAX_ITERATIONS=<value> (run 'hermes doctor --fix' to remove)`;
+the output ends with the upstream edit/set/setup footer. Evidence:
+`config_cli::show_warns_about_a_stale_max_iterations_ghost_and_prints_the_footer`.
+
+Open gaps: the managed-scope banner, voice/skill sections and the remaining footer hints.
+
+## Quick backup WAL-safe snapshot
+
+Upstream: `hermes_cli/backup.py::{_snapshot_db,_zip_sqlite_snapshot}` at the pinned commit. Rust:
+`hermes backup --quick` in `crates/cli/src/backup_cmd.rs`, backed by
+`hermes_sqlite::snapshot_database`.
+
+Ported: when a SQLite store has active `-wal`/`-shm`/`-journal` sidecars, the quick snapshot
+uses `VACUUM INTO` to write a consistent self-contained copy instead of refusing the backup;
+clean stores keep the fast file copy. Evidence:
+`backup_cli::{quick_snapshot_snapshots_a_live_wal_store,quick_snapshot_copies_state_files,
+an_invalid_store_with_a_sidecar_and_the_full_backup_fail}`.
+
+Open gaps: the wider quick file set, the full zip backup, restore, and store-admin backup
+semantics.
+
+## Prune archived-session exclusion
+
+Upstream: `hermes_cli/subcommands/sessions.py` prune `--include-archived` at the pinned commit.
+Rust: `hermes sessions prune` in `crates/cli/src/main.rs`, backed by
+`hermes_sqlite::list_sessions`.
+
+Ported: prune now excludes already-archived sessions by default and deletes them only with
+`--include-archived`; the listing query exposes the `archived` flag alongside pin and workspace
+state. Evidence: `sessions_prune::archived_sessions_are_excluded_unless_requested`.
+
+Open gaps: `--never-active`, message/token/cost filters, `--force` live-writer coordination and
+routing/media cleanup.
+
+## Prune never-active sessions
+
+Upstream: `hermes_cli/subcommands/sessions.py` prune `--never-active` at the pinned commit. Rust:
+`hermes sessions prune --never-active` in `crates/cli/src/main.rs`, backed by
+`hermes_sqlite::delete_session_records`.
+
+Ported: `--never-active` restricts candidates to sessions with zero messages and no title,
+spares pinned/archived rows by default, previews under `--dry-run` and deletes through the row
+deletion path (empty sessions cannot be opened as resumable). Evidence:
+`sessions_prune::never_active_prunes_only_unused_sessions`.
+
+Open gaps: the default 30-day age when omitted, keyed-gateway-only selection, token/tool-call
+checks, `--force` writer coordination and routing/media cleanup.
+
+## Hooks list mtime drift
+
+Upstream: `hermes_cli/hooks.py::_cmd_list` at the pinned commit. Rust: `hermes hooks list` in
+`crates/cli/src/hooks_cmd.rs`.
+
+Ported: for an approved absolute-path hook, list compares the approval's
+`script_mtime_at_approval` stamp with the current file mtime and prints
+`⚠ script modified since approval (was ..., now ...) — run hermes hooks doctor to re-validate`.
+Evidence: `hooks_cli::list_reports_mtime_drift_for_approved_scripts`.
+
+Open gaps: interpreter-prefixed commands, outbound webhook targets and the colorized layout.
+
+## Cron runs
+
+Upstream: `hermes_cli/cron.py::cron_runs` and `cron/executions.py::list_executions` at the
+pinned commit. Rust: `hermes cron runs` in `crates/cli/src/main.rs`, backed by
+`hermes_sqlite::cron_run_history`.
+
+Ported: merges durable `cron_claims` (status `claimed`, with the claim timestamp) and
+`cron_outcomes` (`succeeded`/`failed`), sorts newest-first by occurrence, filters by exact job ID
+and truncates to `--limit` (default 20); a missing store reports no attempts. Evidence:
+`cron_runs::{lists_claims_and_outcomes_newest_first,missing_store_reports_no_attempts}`.
+
+Open gaps: the upstream executions ledger (execution id, source, pid, running/cancelled states,
+errors) and the scheduler's claim TTL recovery view.
+
+## Skills project trust
+
+Upstream: `hermes_cli/main_agent_cmds.py::_cmd_skills_trust` and
+`agent/skill_utils.py::is_project_root_trusted` at the pinned commit. Rust:
+`hermes skills trust|untrust` in `crates/cli/src/skills_trust.rs`.
+
+Ported: resolves an explicit project root (canonicalized, must be a directory) or the nearest
+ancestor holding `.git`, then appends/removes it from `skills.trusted_project_dirs` with
+comment-preserving config edits; `trust` reports how many `SKILL.md` files the project's
+`.hermes/skills`/`.agents/skills` trees hold, duplicates print `Already trusted`, and untrusting
+an absent root prints `was not trusted`. Evidence:
+`skills_trust::{trust_and_untrust_manage_the_config_list,
+trust_defaults_to_the_enclosing_git_checkout}`.
+
+Open gaps: runtime loading of trusted project skills, precedence over profile skills, symlink
+resolution differences and the hub remainder.
+
+## Hooks outbound webhook listing
+
+Upstream: `agent/outbound_webhooks.py::iter_configured_targets` and
+`hermes_cli/hooks.py::_cmd_list` at the pinned commit. Rust: `hermes hooks list` in
+`crates/cli/src/hooks_cmd.rs`.
+
+Ported: parses `hooks.outbound` entries into url, label (name or url), events, optional matcher,
+timeout clamped to 1-60 seconds and signed state (`secret`/`secret_env` present); list prints a
+separate outbound section and an empty store reports both kinds. Evidence:
+`hooks_cli::list_reports_outbound_webhook_targets`.
+
+Open gaps: event validation against the full hook set, delivery/signing/HMAC retries, safe-mode
+gating and deduplication.
+
+## Skills bundled-skill opt-out marker
+
+Upstream: `hermes_cli/skills_hub.py::{do_opt_out,do_opt_in}` and
+`tools/skills_sync_bundled_ops.py::set_bundled_skills_opt_out` at the pinned commit. Rust:
+`hermes skills opt-out|opt-in` in `crates/cli/src/skills_opt.rs`.
+
+Ported: `opt-out` writes `.no-bundled-skills` with the upstream explanation and leaves existing
+skills untouched; `opt-in` removes it (or reports no marker) and notes that re-seeding is not
+ported. `--remove`/`--sync` are accepted with an explicit not-ported note. Evidence:
+`skills_opt::opt_out_writes_and_opt_in_removes_the_marker`.
+
+Open gaps: pristine-bundled removal, bundled re-seeding, cache invalidation and confirmation.
+
+## Insights
+
+Upstream: `agent/insights.py::InsightsEngine` and `hermes_cli/main_agent_cmds.py::cmd_insights`
+at the pinned commit. Rust: `hermes insights` in `crates/cli/src/main.rs`, backed by
+`hermes_sqlite::insights_report`.
+
+Ported: for the last N days (default 30, optional exact source filter), reports session/message
+counts from session metadata, token totals and cost from `session_model_usage` (actual cost when
+present, else estimated), per-model call/token/cost breakdowns, per-platform session counts and
+the five top sessions by tokens; a missing store or no data prints the upstream empty message.
+Evidence: `insights_cli::{reports_overview_models_platforms_and_top_sessions,
+empty_or_missing_stores_report_no_data,days_filter_excludes_older_usage}`.
+
+Open gaps: tool/skill pattern analysis, hourly/day activity charts, cost buckets, session
+previews, pricing status labels and JSON output.
+
+## Monitoring status
+
+Upstream: `hermes_cli/main_agent_cmds.py::cmd_monitoring` (status) at the pinned commit. Rust:
+`hermes monitoring status` in `crates/cli/src/monitoring_cmd.rs`.
+
+Ported: reads `monitoring.gateway_health_export` (enabled, metrics/diagnostic/warning-error
+switches, export and log intervals) and `monitoring.export.otlp` (enabled, endpoint), prints the
+content-safety scope, and reports the OTel SDK as not installed because the exporter is not
+ported. Evidence: `monitoring_cli::{defaults_report_disabled_export,
+enabled_export_reports_intervals_and_endpoint,enabled_without_an_endpoint_is_called_out}`.
+
+Open gaps: the live OTLP exporter, SDK availability detection, resource attributes and the
+gateway health/diagnostic event emitters.
+
+## Debug share local report
+
+Upstream: `hermes_cli/debug.py::{collect_debug_report,_capture_dump}` at the pinned commit.
+Rust: `hermes debug share --local` in `crates/cli/src/debug_cmd.rs`.
+
+Ported: prints the setup dump followed by tails of agent/errors/gateway/gui/desktop/update/
+handoff logs (`--lines`, default 200), redacting provider tokens and credential headers per line
+unless `--no-redact`; missing logs are skipped. Uploading to paste.rs/Nous and paste deletion are
+explicitly refused as unported. Evidence:
+`debug_cli::{local_share_prints_the_dump_and_redacted_log_tails,
+upload_and_delete_are_reported_as_unported,missing_logs_leave_only_the_dump}`.
+
+Open gaps: paste/Nous uploads, URL credential redaction, sanitizer heal counters and paste
+deletion.
+
+## Auth status pool state
+
+Upstream: `hermes_cli/auth_commands.py::auth_status_command` and
+`_active_model_cooldowns` at the pinned commit. Rust: `hermes auth status` in
+`crates/cli/src/auth_cmd.rs`.
+
+Ported: each pool entry prints label, auth type, priority, `last_status`, the last error message/
+reason/code and a `cooling down for N model(s)` line when `model_cooldowns` is non-empty; secret
+tokens are never printed. Evidence: `auth_cli::status_reports_pool_exhaustion_and_cooldowns`.
+
+Open gaps: live cooldown expiry times, OAuth provider rows, free-tier labeling and external-login
+notices.
+
+## Auth list pool exhaustion
+
+Upstream: `hermes_cli/auth_commands.py::auth_list_command` at the pinned commit. Rust:
+`hermes auth list` in `crates/cli/src/auth_cmd.rs`.
+
+Ported: each provider row now appends `exhausted=N` when any pool entry has
+`last_status: exhausted`, and prints the upstream reset hint when model cooldowns are active;
+clean pools keep the plain `pool=N` summary. Evidence:
+`auth_cli::list_reports_pool_exhaustion_and_reset_hints`.
+
+Open gaps: per-entry rows, free-tier labels, external-login notices and live cooldown expiry.
+
+## Sessions repair check
+
+Upstream: `hermes_cli/sessions_cmd.py::_cmd_repair` at the pinned commit. Rust:
+`hermes sessions repair --check-only` in `crates/cli/src/main.rs`, backed by
+`hermes_sqlite::session_store_health`.
+
+Ported: a missing store reports nothing to repair; an existing store is opened read-only, checked
+with `PRAGMA integrity_check`, required `messages`/`session_metadata` tables are verified and a
+sample row is read; a clean store prints `opens cleanly — no repair needed`, while a failing store
+exits 1. A non-check-only run refuses the schema rebuild as unported. Evidence:
+`sessions_repair::{healthy_store_passes_the_check,corrupt_store_and_missing_store_are_handled}`.
+
+Open gaps: schema-drift detection, declarative repair, timestamped backups, recovery routing and
+`--no-backup`.
+
+## Profile alias wrappers
+
+Upstream: `hermes_cli/profile_cmd.py::_profile_alias` and
+`hermes_cli/profiles.py::{create_wrapper_script,remove_wrapper_script,check_alias_collision}` at
+the pinned commit. Rust: `hermes profile alias` in `crates/cli/src/profile_alias.rs`.
+
+Ported: creates or removes a `~/.local/bin/<alias>` POSIX wrapper that execs
+`hermes -p <profile> "$@"` (custom `--name` points at the positional profile), validates alias
+names, rejects collisions with non-Hermes commands or other profile names, and warns when the
+wrapper directory is not on PATH. Evidence:
+`profile_alias::{creates_custom_and_default_wrappers,
+rejects_collisions_invalid_names_and_missing_profiles}`.
+
+Open gaps: Windows `.bat` wrappers, `shutil.which` resolution parity and alias listing in
+`profile list/show`.
+
+## Profile info
+
+Upstream: `hermes_cli/profile_cmd.py::_profile_info` and
+`hermes_cli/profile_distribution.py::describe_distribution` at the pinned commit. Rust:
+`hermes profile info` in `crates/cli/src/profile_info.rs`.
+
+Ported: reads a profile's `distribution.yaml`, prints name/version plus description, author,
+license, Hermes requirement, source and installed-at, and lists `env_requires` with required/
+optional tags, descriptions and defaults; a plain profile reports it is not a distribution.
+Evidence: `profile_info::{prints_distribution_metadata_and_env_requirements,
+plain_profiles_and_errors_are_reported}`.
+
+Open gaps: distribution install/update/export, manifest validation, distribution-owned path
+tracking and managed identity.
+
+## Status auth providers
+
+Upstream: `hermes_cli/status_auth.py` and `hermes_cli/status.py` auth rows at the pinned commit.
+Rust: `hermes status --full` in `crates/cli/src/status_cmd.rs`.
+
+Ported: a `◆ Auth Providers` section lists `auth.json` providers and pool-only providers with
+logged-in/stored state, an account/email/label when present and the credential-pool size; tokens
+are never printed and an empty store reports `none stored`. Evidence:
+`status_cli::full_status_reports_auth_providers_without_secrets`.
+
+Open gaps: Nous/Codex/MiniMax/xAI OAuth rows, Anthropic token resolution, free-tier labels and
+external-login notices.
+
+## Doctor auth providers
+
+Upstream: `hermes_cli/doctor.py::_check_auth_providers` at the pinned commit. Rust:
+`hermes doctor` in `crates/cli/src/doctor_cmd.rs`.
+
+Ported: lists stored `auth.json` providers and pool-only providers with logged-in/stored state and
+pool size, never printing tokens; an empty store reports `no stored auth providers`. Evidence:
+`doctor_cli::reports_auth_providers_without_secrets`.
+
+Open gaps: Nous/Codex/MiniMax/xAI OAuth status rows, Anthropic token resolution and error hints.
+
+## Config check toolset diagnostics
+
+Upstream: `hermes_cli/config_check_diagnostics.py::config_check_diagnostics` at the pinned
+commit. Rust: `hermes config check` in `crates/cli/src/config_cmd.rs`.
+
+Ported: reports unknown names in `platform_toolsets.<platform>` lists and the top-level
+`toolsets` list against the registry, treating `hermes-cli` as the bundled default alias; valid
+configs print no diagnostics. Evidence: `config_cli::check_reports_unknown_toolsets`.
+
+Open gaps: voice validation, disabled platform-plugin credential notices and per-version
+diagnostics.
+
+## Fallback check JSON
+
+Upstream: `hermes_cli/fallback_check.py::cmd_fallback_check` at the pinned commit. Rust:
+`hermes fallback check --json` in `crates/cli/src/fallback_cmd.rs`.
+
+Ported: emits `{profile, live: false, ready, checked_at, results}` where each result carries
+provider/model/base_url, `configured`, `auth_ready`, `inference_ready: null`, `ready` and
+`status` (`ready`/`auth`/`config`); auth honors an inline `api_key`, then `key_env`/`api_key_env`,
+then the provider profile's key variable. Exits 1 when any entry is not ready, including an empty
+chain (ready true). `--live` is refused as unported. Evidence:
+`fallback_cli::{json_check_reports_static_readiness,json_check_handles_an_empty_chain,check_honors_inline_api_keys_and_key_env}`.
+
+Open gaps: live inference probes, model-returned evidence, latency and runtime provider
+resolution.
+
+## Cron cancel
+
+Upstream: `hermes_cli/cron.py::cron_cancel` and `cron/cancellation.py::cancel_run` at the pinned
+commit. Rust: `hermes cron cancel` in `crates/cli/src/main.rs`, backed by
+`SqliteCronClaims::cancel`.
+
+Ported: releases one job's durable claim and records a cancellation (occurrence, optional reason,
+timestamp), printing the job and occurrence; a job with nothing in flight reports
+`Nothing to cancel`. `cron runs` lists cancellations alongside claims/outcomes. Evidence:
+`cron_runs::cancel_releases_the_claim_and_records_a_cancellation`.
+
+Open gaps: interrupting a live process, execution ids/pids, cancel checks and the upstream
+executions ledger.
+
+## Cron notepad prompt injection
+
+Upstream: `cron/notepad.py::render_notepad_section` and `cron/scheduler_prompt.py` at the pinned
+commit. Rust: `notepad_prompt` in `crates/cli/src/cron_run.rs`.
+
+Ported: before a claimed run, a non-empty notepad is rendered as the upstream
+`## Job notepad (persistent across runs)` section with `- key: value` bullets and prepended to the
+job prompt; an empty notepad leaves the prompt byte-identical. Evidence:
+`cron_run::notepad_tests::prepends_non_empty_notepads_and_leaves_empty_ones_alone`.
+
+Open gaps: profile-zone timestamps, notepad injection for gateway/scheduler runs and the
+Python store's transaction wrapper.
+
+## Cron natural weekday schedules
+
+Upstream: `cron/jobs.py::{_natural_every_to_cron,_parse_clock_time}` at the pinned commit. Rust:
+`hermes cron create`/`edit` in `crates/cli/src/cron_edit.rs`.
+
+Ported: converts `every <day> [at] <time>` and bare `<day> at <time>` phrases into five-field
+cron expressions: keyword days (day/daily/everyday, weekday(s), weekend(s)), comma/`and`-separated
+weekday names, and clock forms (`9am`, `9:30pm`, `14:00`, bare 24h hour, noon/midday/midnight);
+the original phrase is kept as the display string. Evidence:
+`cron_create::natural_weekday_phrases_become_cron_schedules`.
+
+Open gaps: six-field cron, locale-specific day names and croniter's full named-month/weekday
+surface.
+
+## Cron resume re-arm
+
+Upstream: `cron/jobs.py::rearm_oneshot` and `hermes_cli/cron.py::cron_resume` at the pinned
+commit. Rust: `hermes cron resume --at/--run-now` in `crates/cli/src/cron_edit.rs`.
+
+Ported: re-arms a one-shot job by parsing the supplied timestamp/`in` form (or now), refreshing
+schedule/display/next_run_at, enabling the job, clearing pause stamps and run/fire claims, and
+resetting the repeat completed counter; recurring jobs, past one-shots and `--at`+`--run-now`
+are refused. Evidence: `cron_edit::rearm_oneshot_jobs_with_at_and_run_now`.
+
+Open gaps: live claim checks, timezone pinning and delivery re-arm side effects.
+
+## Cron create paused reason
+
+Upstream: `hermes_cli/subcommands/cron.py` (`--paused-reason`) and `cron/jobs.py::create_job` at
+the pinned commit. Rust: `hermes cron create --paused-reason` in `crates/cli/src/cron_edit.rs`.
+
+Ported: records a trimmed paused reason when the job is created paused, falling back to the
+default `Created paused; awaiting operator approval.`; a reason without `--paused` is refused.
+Evidence: `cron_create::paused_reason_is_recorded_and_requires_paused`.
+
+Open gaps: reason validation length, paused delivery and live-run claims.
+
+## Cron create timezone pin
+
+Upstream: `hermes_cli/subcommands/cron.py` (`--timezone`) and `cron/jobs.py::create_job` at the
+pinned commit. Rust: `hermes cron create --timezone` in `crates/cli/src/cron_edit.rs`.
+
+Ported: validates the IANA zone, computes the cron schedule's first `next_run_at` in that wall
+clock, stores `timezone` on the job and refuses a zone on non-cron schedules. Evidence:
+`cron_create::timezone_pins_cron_schedules_and_is_validated`.
+
+Open gaps: profile-zone inheritance edge cases, `grace_minutes` and catch-up/wrap knobs.
+
+## Cron create schedule knobs
+
+Upstream: `hermes_cli/subcommands/cron.py` and `cron/jobs_invariants.py::validate_schedule_knobs`
+at the pinned commit. Rust: `hermes cron create` in `crates/cli/src/cron_edit.rs`.
+
+Ported: `--grace-minutes` accepts 0-1440 and only on cron schedules, `--catch-up`/
+`--no-catch-up` and `--wrap-response`/`--no-wrap-response` store boolean overrides, and conflicting
+pairs are refused. Evidence:
+`cron_create::grace_catch_up_and_wrap_knobs_are_stored_and_validated`.
+
+Open gaps: profile inheritance and pruning of inherited knobs, plus delivery-side effects.
+
+## Cron edit schedule knobs
+
+Upstream: `cron/jobs.py::update_job` and `validate_schedule_knobs` at the pinned commit. Rust:
+`hermes cron edit --timezone/--grace-minutes/--catch-up/--wrap-response` in
+`crates/cli/src/cron_edit.rs`.
+
+Ported: edits a cron job's pinned IANA timezone (recomputing `next_run_at` when the schedule is
+unchanged and the job is not paused), validates `--grace-minutes` (0-1440, cron only), stores
+catch-up/wrap overrides and refuses conflicting pairs and knobs on non-cron schedules. Evidence:
+`cron_edit_job::schedule_knobs_are_edited_and_validated`.
+
+Open gaps: inherited-knob pruning, live claims and delivery-side effects.
+
+## Cron model pins
+
+Upstream: `hermes_cli/subcommands/cron.py` (`--model`/`--provider`/`--base-url`) and
+`cron/jobs.py::create_job/update_job` at the pinned commit. Rust: `hermes cron create|edit
+--model/--provider/--base-url` in `crates/cli/src/cron_edit.rs`.
+
+Ported: stores trimmed model/provider/base_url pins on create and edit without validating the
+model; the job record then carries them for the runtime route. Evidence:
+`cron_create::model_provider_and_base_url_pins_are_stored`,
+`cron_edit_job::model_pins_are_edited`.
+
+Open gaps: `--pin` main-model capture, capability validation and delivery-side routing.
+
+## Cron main-model pin
+
+Upstream: `cron/jobs_model_pin.py::_main_model_pin` and `_apply_pin_update` at the pinned commit.
+Rust: `hermes cron create --pin` and `cron edit --pin/--unpin` in `crates/cli/src/cron_edit.rs`.
+
+Ported: `--pin` locks the configured main `model.default`/`model.provider` onto the job when no
+explicit `--model` is given, an explicit model wins, and `--unpin` clears both fields; conflicting
+pin flags are refused and a missing main model errors. Evidence:
+`cron_create::pin_locks_the_main_model_and_explicit_models_win`,
+`cron_edit_job::pin_and_unpin_edit_model_fields`.
+
+Open gaps: provider capability validation, delivery-side routing and the cronjob tool's pin
+guards.
+
+## Cron skills
+
+Upstream: `hermes_cli/subcommands/cron.py` (`--skill`, `--add-skill`, `--remove-skill`,
+`--clear-skills`) and `_apply_skill_fields` at the pinned commit. Rust: `hermes cron create
+--skill` and `cron edit --skill/--add-skill/--remove-skill/--clear-skills` in
+`crates/cli/src/cron_edit.rs`.
+
+Ported: create normalizes/deduplicates repeated `--skill` names and stores `skills` plus the first
+as `skill`; edit replaces, appends, removes or clears skills with clear > replace > add/remove
+precedence and refreshes the first-skill field. Evidence:
+`cron_create::skills_are_normalized_on_create`,
+`cron_edit_job::skills_can_be_replaced_added_removed_and_cleared`.
+
+Open gaps: skill execution in cron runs, script/monitor mode invariants and delivery.
+
+## Cron script and no-agent mode
+
+Upstream: `hermes_cli/subcommands/cron.py` (`--script`, `--no-agent`, `--agent`) and
+`cron/jobs_invariants.py` at the pinned commit. Rust: `hermes cron create --script/--no-agent`
+and `cron edit --script/--no-agent/--agent` in `crates/cli/src/cron_edit.rs`.
+
+Ported: stores a trimmed script path/command, sets/clears `no_agent`, refuses no-agent mode
+without a script (including after clearing the script) and rejects conflicting `--no-agent`/
+`--agent`; an empty `--script` clears it. Evidence:
+`cron_create::scripts_and_no_agent_mode_are_stored_and_validated`,
+`cron_edit_job::scripts_and_no_agent_mode_are_edited`.
+
+Open gaps: script execution/no-agent delivery, monitor scripts/URLs and mode invariants with
+toolsets.
+
+## Cron monitor, workdir and interpreter
+
+Upstream: `hermes_cli/subcommands/cron.py` (`--monitor-script`, `--monitor-url`, `--workdir`,
+`--interpreter`) and `cron/jobs_invariants.py` at the pinned commit. Rust: `hermes cron
+create|edit` in `crates/cli/src/cron_edit.rs`.
+
+Ported: stores a monitor script or URL (mutually exclusive, incompatible with no-agent), requires
+an absolute `--workdir`, stores an interpreter path, and lets edit clear each field with an empty
+value while validating the merged record. Evidence:
+`cron_create::monitor_workdir_and_interpreter_are_stored_and_validated`,
+`cron_edit_job::monitor_workdir_and_interpreter_are_edited`.
+
+Open gaps: monitor hash suppression, workdir context injection, interpreter execution and
+delivery.
+
+## Cron continuity, failure delivery and reasoning
+
+Upstream: `cron/job_args.py::_apply_continuity` and `hermes_cli/subcommands/cron.py` at the pinned
+commit. Rust: `hermes cron create/edit --continuity/--no-continuity/--failure-deliver/
+--reasoning-effort` in `crates/cli/src/cron_edit.rs`.
+
+Ported: continuity adds/removes the `self` entry in `context_from` while preserving other refs
+(create sets `["self"]`), failure delivery and reasoning effort store trimmed values and edit can
+clear them with an empty value; conflicting continuity flags are refused. Evidence:
+`cron_create::continuity_failure_delivery_and_reasoning_are_stored`,
+`cron_edit_job::continuity_preserves_other_refs_and_clears_optional_fields`.
+
+Open gaps: reasoning-effort capability validation/clamping, continuity prompt injection and
+failure delivery.
+
+## Cron incidents
+
+Upstream: `hermes_cli/cron.py::cron_incidents` and `cron/incidents.py` at the pinned commit. Rust:
+`hermes cron incidents` in `crates/cli/src/main.rs`, backed by
+`crates/sqlite/src/cron_incidents.rs`.
+
+Ported: a failed claim outcome creates a durable incident keyed by `(job_id, occurrence)` in
+`detected`; `incidents [--state] [--json]` lists them newest-first and `incidents ack <id>` closes
+one (`closed` + acked timestamp), reporting already-closed/missing ids. Evidence:
+`cron_incidents::{failed_runs_create_and_ack_incidents,empty_store_reports_no_incidents}`.
+
+Open gaps: normalized error signatures, `alerted`/`resolved` transitions, repeat-alert windows,
+incident ids hashed from errors and outbound failure pings.
+
+## Insights tool usage
+
+Upstream: `agent/insights.py::_get_tool_usage` at the pinned commit. Rust: `hermes insights` in
+`crates/cli/src/main.rs`, backed by `hermes_sqlite::insights_report`.
+
+Ported: counts tool names from `assistant_tool_calls` payloads in sessions active within the
+window (and optional source filter) and prints a `Tools` section sorted by call count. Evidence:
+`insights_cli::reports_tool_usage_from_tool_call_messages`.
+
+Open gaps: skill-specific breakdowns, tool success/failure status, hourly/day activity charts,
+cost buckets and JSON output.
+
+## Insights skill usage
+
+Upstream: `agent/insights.py::_get_skill_usage` at the pinned commit. Rust: `hermes insights` in
+`crates/cli/src/main.rs`, backed by `hermes_sqlite::insights_report`.
+
+Ported: counts skill names from `skill_view`/`skill_manage` call arguments (`name` or `skill`) in
+active sessions and prints a `Skills` section sorted by use count. Evidence:
+`insights_cli::reports_tool_usage_from_tool_call_messages`.
+
+Open gaps: skill-invocation text parsing, per-skill success/failure, hourly/day activity charts
+and cost buckets.
+
+## Insights daily activity
+
+Upstream: `agent/insights.py` activity aggregation at the pinned commit. Rust: `hermes insights`
+in `crates/cli/src/main.rs`, backed by `hermes_sqlite::insights_report`.
+
+Ported: groups sessions by their metadata `started_at` date within the window/source filter and
+prints an `Activity` section with `%b %d` labels and a 20-column bar. Evidence:
+`insights_cli::reports_daily_activity`.
+
+Open gaps: hourly buckets, message-level activity, weekday trends and cost buckets.
+
+## Sessions export stdout
+
+Upstream: `hermes_cli/subcommands/sessions.py` `--output -` at the pinned commit. Rust:
+`hermes sessions export --output -` in `crates/cli/src/main.rs`.
+
+Ported: `--output -` prints JSONL snapshots and every `--only user-prompts` view to stdout without
+creating a file; the other single-session formats refuse stdout until a render-to-string path is
+ported. Evidence: `sessions_export::jsonl_and_prompt_views_can_write_to_stdout`.
+
+Open gaps: stdout for json/md/html single-session exports, trace/qmd formats and multi-session
+filters.
+
+## Sessions list zero limit
+
+Upstream: `hermes_cli/subcommands/sessions.py` (`--limit 0` is `LIMIT 0`) at the pinned commit.
+Rust: `hermes sessions list --limit 0` in `crates/cli/src/main.rs`, backed by
+`hermes_sqlite::list_sessions`.
+
+Ported: a zero limit is accepted and returns no rows (`No sessions found.`), while limits above
+200 are refused; the query still probes one extra row only when a positive limit is requested.
+Evidence: `sessions_list::zero_limit_returns_no_rows`.
+
+Open gaps: preview text and message/token/cost filters.
+
+## Logs home listing
+
+Upstream: `hermes_cli/logs.py` list surface at the pinned commit. Rust: `hermes logs list` in
+`crates/cli/src/logs_cmd.rs`.
+
+Ported: for a named profile, the listing keeps the profile `logs/` section and adds a `Home logs`
+section for the Hermes-home log directory (update/handoff logs), with sizes and ages; the default
+profile lists one directory. Evidence: `logs_cli::list_includes_home_logs_for_named_profiles`.
+
+Open gaps: a log writer, rotated-file handling and managed-home routing.
+
+## Auth refresh/disconnect/upgrade paths
+
+Upstream: `hermes_cli/auth_commands.py::{auth_refresh_command,auth_disconnect_command,
+auth_upgrade_command}` at the pinned commit. Rust: `crates/cli/src/auth_cmd.rs` and
+`crates/cli/src/main.rs`.
+
+Ported: `auth refresh` resolves the pool target (1-based index/id/label, single-entry default),
+reports non-OAuth entries and ambiguous pools, then refuses the actual refresh as unported;
+`auth disconnect` points to `auth logout`, and `auth upgrade` reports the unported free-tier
+upgrade. Evidence: `auth_cli::refresh_disconnect_and_upgrade_report_the_unported_paths`.
+
+Open gaps: OAuth token refresh/rotation, remote grant revocation, Nous account upgrade and
+plugin-dispatched auth handlers.
+
+## Auth remove env-source cleanup
+
+Upstream: `hermes_cli/auth_commands.py::auth_remove_command` and
+`agent/credential_sources.py::find_removal_step` at the pinned commit. Rust: `hermes auth remove` in
+`crates/cli/src/auth_cmd.rs`.
+
+Ported: after removing a pool row whose `source` is `env`, the provider's registry `key_env` is
+deleted from the profile `.env` (other keys untouched) and the removal is reported; manual rows
+do not touch `.env`. Evidence:
+`auth_cli::removing_an_env_sourced_credential_cleans_the_env_file`.
+
+Open gaps: external OAuth/login-file cleanup, canonical alias suppression, custom-provider sources
+and removal hints.
+
+## Profile rename/delete wrapper aliases
+
+Upstream: `hermes_cli/profiles.py::{rename_profile,delete_profile}` wrapper handling at the pinned
+commit. Rust: `hermes profile rename|delete` in `crates/cli/src/main.rs`, backed by
+`profile_alias::remove_for_profile`.
+
+Ported: renaming a profile removes its default `~/.local/bin` wrapper and creates a new one for
+the new name when a wrapper existed; deleting a profile removes its default wrapper. Evidence:
+`profile_alias::rename_and_delete_follow_wrapper_aliases`.
+
+Open gaps: session/routing identity migration, custom aliases on rename/delete and Windows
+wrappers.
+
+## Gateway run and status
+
+Upstream: `hermes_cli/subcommands/gateway.py` and `hermes_cli/gateway.py` status paths at the
+pinned commit. Rust: `hermes gateway run` and `gateway status` in `crates/cli/src/main.rs`,
+backed by `hermes_gateway::api_server` and `crates/cli/src/gateway_status.rs`.
+
+Ported: `gateway run` (and bare `gateway`) starts the foreground API server; `gateway status`
+probes `API_SERVER_HOST:API_SERVER_PORT/health` with a 2-second timeout and reports running,
+responding with a non-success status, or not running. Evidence:
+`gateway_status::{reports_running_when_the_health_endpoint_answers,
+reports_not_running_when_nothing_listens}`.
+
+Open gaps: service install/start/stop/restart, pid/runtime-lock scans, multiplexer topology,
+heartbeat/ticker health and platform adapters.
+
+## Status gateway probe
+
+Upstream: `hermes_cli/status.py` gateway rows at the pinned commit. Rust: `hermes status` in
+`crates/cli/src/status_cmd.rs`, backed by `gateway_status::probe`.
+
+Ported: the summary gateway row probes `API_SERVER_HOST:API_SERVER_PORT/health` (2-second
+timeout) and reports running, responding with a non-success status, or not running. Evidence:
+`gateway_status::status_summary_probes_the_gateway_health_endpoint`.
+
+Open gaps: pid/runtime-lock scans, multiplexer topology, heartbeat freshness and ticker health.
+
+## Dump gateway port state
+
+Upstream: `hermes_cli/dump.py::_gateway_status` at the pinned commit. Rust: `hermes dump` in
+`crates/cli/src/dump_cmd.rs`, backed by `gateway_status::probe_blocking`.
+
+Ported: the features gateway row performs a 2-second blocking TCP connect to
+`API_SERVER_HOST:API_SERVER_PORT` and reports `running (port open at host:port)` or `not running
+at host:port`. Evidence: `gateway_status::dump_reports_gateway_port_state`.
+
+Open gaps: pid/runtime-lock checks, health verification and platform/plugin discovery.
+
+## Status deep store checks
+
+Upstream: `hermes_cli/status.py` deep section at the pinned commit. Rust: `hermes status --deep` in
+`crates/cli/src/status_cmd.rs`.
+
+Ported: deep checks run `session_store_health` (clean open/integrity/tables) and parse the cron
+store, reporting job counts; network probes remain marked unported. Evidence:
+`status_cli::deep_marks_the_unported_probes`.
+
+Open gaps: API connectivity probes, auth provider rows and package/version checks.
+
+## CLI chat log writer
+
+Upstream: `hermes_cli/logs.py` consumers and the agent log writer at the pinned commit. Rust:
+`logs_cmd::append` called by `run_one_turn` in `crates/cli/src/main.rs`.
+
+Ported: each CLI chat turn appends `YYYY-MM-DD HH:MM:SS <LEVEL> agent session=<id> ...` lines to
+`logs/agent.log` for turn start, commit (response character count) and failure; log writes never
+fail the turn. Evidence: `scripted_turn::chat_turns_append_agent_log_lines`.
+
+Open gaps: gateway/cron writers, rotation/retention, structured JSON logs and log-level config.
+
+## Cron run log writer
+
+Upstream: cron scheduler log lines at the pinned commit. Rust: `logs_cmd::append` in
+`crates/cli/src/cron_run.rs`.
+
+Ported: explicit cron runs append `INFO cron session=<job> run started` and
+`INFO/ERROR cron session=<job> run committed|failed` to `logs/agent.log`; log errors never fail the
+run. Evidence: `cron_run::{cron_runs_write_agent_log_lines,failed_cron_runs_log_an_error}`.
+
+Open gaps: gateway/scheduler tick logs, rotation/retention and structured log levels.
+
+## Cron tick log writer
+
+Upstream: cron scheduler log lines at the pinned commit. Rust: `logs_cmd::append` in
+`crates/cli/src/cron_tick.rs`.
+
+Ported: each scheduler-tick event line is appended as
+`INFO cron session=tick <event>` to `logs/agent.log`; log errors never fail the tick. Evidence:
+`cron_tick::due_interval_runs_advances_and_is_not_replayed`.
+
+Open gaps: gateway log writer, rotation/retention and structured log levels.
+
+## Gateway log writer
+
+Upstream: gateway API log lines at the pinned commit. Rust: `hermes_gateway::logging::append`
+called from `api_server` chat completions and runs create.
+
+Ported: gateway chat-completion requests and `/v1/runs` creations append
+`INFO gateway session=<id> ...` lines to `logs/gateway.log`; logging errors never fail the
+request. Evidence: `gateway_runs::a_run_streams_its_events_and_settles_to_a_pollable_record`.
+
+Open gaps: run lifecycle/error logging, rotation/retention, request bodies and structured levels.
+
+## Config migration 38 → 39 (retired bfl toolset)
+
+Upstream: `hermes_cli/config_migrations.py::_migrate_to_39` at the pinned commit. Rust: `hermes
+config migrate` in `crates/cli/src/config_cmd.rs`.
+
+Ported: for configs below version 39 (including unversioned files), `bfl` is removed from every
+list under `platform_toolsets` and `known_builtin_toolsets`, preserving comments and the other
+entries, with the upstream "Removed the retired BFL FLUX 3 toolset" notice. A config already at a
+newer version is not rewritten by this step. Evidence:
+`config_cli::migrate_strips_the_retired_bfl_toolset_from_old_configs`.
+
+Open gaps: the rest of the per-version migration ladder (other retired keys, image/runtime
+updates, plugin/SOUL migrations), migration retry semantics and interactive prompts.
+
+## CLI command aliases
+
+Upstream: argparse `aliases=` on the subcommands at the pinned commit. Rust: clap
+`visible_alias`/`visible_aliases` on the `cron`, `hooks`, `mcp` and `fallback` subcommand enums in
+`crates/cli/src/main.rs`.
+
+Ported: `cron add`→create, `cron rm`/`delete`→remove, `cron history`→runs, `hooks ls`→list,
+`hooks remove`/`rm`→revoke, `mcp ls`→list, `mcp rm`→remove and `fallback ls`→list, all shown in
+help. Evidence: `command_aliases::{aliases_are_listed_in_help,
+cron_add_delete_and_history_match_their_canonical_commands,
+hooks_and_mcp_aliases_match_their_canonical_commands, fallback_ls_matches_the_list_command}`.
+
+Open gaps: aliases whose canonical command is unported (connectors, plugins, secrets, webhook,
+worktree, peer, moa, journey, gui, mcp config, fallback rm).
+
+## Fallback chain normalization and removal
+
+Upstream: `hermes_cli/fallback_cmd.py::{cmd_fallback_remove,_load_chain}` and
+`hermes_cli/fallback_config.py::get_fallback_chain` at the pinned commit. Rust: `hermes fallback
+remove` and the shared `chain` helper in `crates/cli/src/fallback_cmd.rs`.
+
+Ported: the chain merges `fallback_providers` then legacy `fallback_model`, deduplicating by
+provider/model/base_url and trimming provider/model/base URLs. `fallback remove` prints a numbered
+menu (the curses menu's text fallback, also reachable as `rm`), takes Enter as the first entry,
+treats the Cancel row, invalid input and EOF as a no-op, then writes the remaining entries to
+`fallback_providers` and drops `fallback_model` while preserving other config blocks. `clear`
+prints the chain, asks for confirmation (or takes `--yes`) and cancels on EOF/no. Evidence:
+`fallback_cli::{remove_picks_an_entry_and_folds_the_legacy_chain,
+remove_defaults_to_the_first_entry_and_reports_an_empty_chain,
+remove_cancel_and_eof_leave_the_chain_untouched,clear_requires_confirmation_and_rm_is_an_alias}`.
+
+Open gaps: provider-alias collapse during dedup, the curses picker, `fallback add`'s model picker,
+live inference probes and the runtime fallback chain.
+
+## Foreign session import
+
+Upstream: `hermes_cli/foreign_sessions.py` and `hermes_cli/sessions_cmd.py::_cmd_import` at the
+pinned commit. Rust: `hermes sessions import` in `crates/cli/src/sessions_import.rs`, writing
+through `SqliteSession::append` and `hermes_sqlite::set_session_identity`.
+
+Ported: Claude Code (`~/.claude/projects/*/*.jsonl`, `CLAUDE_CONFIG_DIR`) and Codex CLI
+(`~/.codex/sessions`, recursive `rollout-*.jsonl`, `CODEX_HOME`) logs are discovered newest-first,
+parsed into user/assistant text with `[ran tool: …]` markers, wrapper-tag and sidechain messages
+skipped, consecutive same-role turns merged, and a leading assistant turn given a user stub. A
+path infers its source (Codex wins), the numbered picker prints a non-interactive hint without a
+terminal, and the chosen conversation lands as a `cli` session with its cwd and an
+`Imported from <tool>: <first line>` title (unique-title collisions are ignored). Foreign files
+are only read. Evidence: `sessions_import::{imports_a_claude_session_with_merged_turns,
+imports_a_codex_session_and_stubs_a_leading_assistant_turn,
+missing_inferable_and_empty_files_report_errors,
+picker_lists_discovered_sessions_and_honors_env_roots}`.
+
+Open gaps: gateway-mediated `session.mutate import`, desktop foreign-session browser, re-import
+title dedupe, symlink containment and the foreign session id metadata column.
+
+## Session prompt repair
+
+Upstream: `hermes_cli/sessions_cmd.py::_cmd_repair_prompts` at the pinned commit. Rust: `hermes
+sessions repair-prompts` in `crates/cli/src/sessions_repair_prompts.rs`, backed by
+`hermes_sqlite::stored_prompts` and `clear_session_system_prompt`.
+
+Ported: a scan reports stored prompts lacking the `skill_manage` guidance. Because the port does
+not persist upstream's `tools[]` pin, every such row is reported as unverifiable and is never
+changed by a scan, matching upstream's evidence requirement. An explicit session id resolves by
+id/title/prefix and clears that row even when its prompt is healthy (`--apply`, with `--json`
+skipping the confirmation); a session without a stored prompt reports nothing to clear. JSON
+payloads carry `findings`, `unverifiable`, `apply` and `cleared`. Evidence:
+`sessions_repair_prompts::{targeted_clear_removes_a_stored_prompt,
+targeted_session_without_a_prompt_reports_nothing_to_clear, unknown_targets_exit_non_zero,
+scan_reports_prompt_rows_without_pin_evidence_as_unverifiable}`.
+
+Open gaps: persisted `tools[]` pins for evidence-based scan repair, the skill-safety heading
+check, prompt-refresh epochs and gateway-mediated mutations.
+
+## Skill bundles
+
+Upstream: `hermes_cli/bundles.py` and `agent/skill_bundles.py` at the pinned commit. Rust:
+`hermes bundles` in `crates/cli/src/bundles_cmd.rs`.
+
+Ported: bundles are YAML files under `<profile>/skill-bundles` (or `HERMES_BUNDLES_DIR`) with a
+name, one or more skills, an optional description and instruction. Names slugify like upstream
+(`Clean Work` -> `/clean-work`), listing/show/delete resolve by slug, create writes atomically and
+refuses an existing bundle without `--force`, malformed files are skipped, and a duplicate slug
+keeps the first file alphabetically. Evidence: `bundles_cli::{creates_lists_shows_and_deletes_bundles,
+invalid_bundles_are_refused_and_duplicate_slugs_collapse, bundles_directory_env_override_is_honored}`.
+
+Open gaps: `/bundle` invocation and skill loading, gateway hot reload, interactive skill entry,
+and bundle reload diffs within a running process.
+
+## Clipboard image
+
+Upstream: `hermes_cli/clipboard_cmd.py` and the Linux slice of `hermes_cli/clipboard.py` at the
+pinned commit. Rust: `hermes clipboard image` in `crates/cli/src/clipboard_cmd.rs`.
+
+Ported: with `WAYLAND_DISPLAY` set, `wl-paste --list-types` picks a preferred image MIME and
+`wl-paste --type` extracts it; otherwise (or when Wayland has no image) X11 `xclip` reads
+`TARGETS` and `image/png`. The bytes are staged beside `--out` and atomically renamed over it;
+the reply carries the path, magic-byte MIME type and byte count. Exit codes match upstream (0
+written, 1 no image, 3 no tool, 4 write failed) and `--json` prints one object. Evidence:
+`clipboard_cli::{wayland_and_x11_images_are_written_atomically,
+no_image_no_tool_and_write_failures_use_upstream_exit_codes}`.
+
+Open gaps: macOS pngpaste/osascript, Windows and WSL PowerShell extraction, Finder file-url
+copies, non-PNG normalization and clipboard text writes.
+
+## Session listing preview and numeric filters
+
+Upstream: `hermes_cli/sessions_cmd.py::_cmd_list` and the `--min-messages`/`--max-messages`,
+`--min-tokens`/`--max-tokens`, `--min-cost`/`--max-cost`, `--min-tool-calls`/`--max-tool-calls`
+flags at the pinned commit. Rust: `hermes sessions list` in `crates/cli/src/main.rs`, backed by
+`hermes_sqlite::list_sessions_filtered`.
+
+Ported: a session without a title shows its first active user message (payload or role/content
+stores) truncated to 48 characters. Message-count bounds use the live message total; token bounds
+use stored input+output counters; cost bounds use actual or estimated USD; tool-call bounds use
+the stored counter, defaulting to zero when a column is absent. Evidence:
+`sessions_list::preview_fills_missing_titles_and_numeric_filters_apply`.
+
+Open gaps: end-reason, cwd, model/provider, user/chat/branch filters and lineage projection;
+`--newer-than`/`--before`/`--after` are ported.
+
+## Insights hourly activity
+
+Upstream: `agent/insights.py::_compute_activity_patterns` and the `format_terminal` peak-hours
+lines at the pinned commit. Rust: `hermes insights` in `crates/cli/src/main.rs`, backed by
+`hermes_sqlite::insights_report`.
+
+Ported: session start times feed a 24-hour histogram alongside the daily activity bars. The CLI
+prints the five busiest hours as `9AM (12), …`, the number of active days, and the longest
+consecutive-day streak when above one. Evidence: `insights_cli::reports_daily_activity`.
+
+Open gaps: weekday breakdowns, estimated/included/unknown cost buckets, notable-session metrics
+beyond tokens and JSON output.
+
+## Log rotation
+
+Upstream: `hermes_logging.py` rotation at the pinned commit (`logging.max_size_mb` /
+`logging.backup_count`, stdlib `.1`/`.2` naming). Rust: `logs_cmd::append` and
+`hermes_gateway::logging::append`.
+
+Ported: before appending, the current file's size plus the new line is compared with
+`logging.max_size_mb` (default 5); when it would exceed the limit, `.N` generations shift up,
+the current file becomes `.1`, and a `backup_count` of 0 truncates the current file instead.
+Missing or malformed config falls back to 5 MB / 3 backups. Evidence:
+`logs_cmd::tests::{appends_rotate_when_the_size_limit_is_crossed,
+zero_backups_truncate_the_current_log}` and `logging::tests::gateway_logs_rotate_at_the_configured_limit`.
+
+Open gaps: age-based retention, concurrent-writer locking (upstream uses
+ConcurrentRotatingFileHandler), compression and Windows-specific swaps.
+
+## Approval allowlist suggestions
+
+Upstream: `hermes_cli/approvals_suggest.py` at the pinned commit. Rust: `hermes approvals suggest`
+in `crates/cli/src/approvals_suggest.rs`, backed by `hermes_sqlite::message_payloads_since`/
+`message_payloads_from_db`.
+
+Ported: stored `terminal` tool calls whose tool result lacks a block/denial marker are treated as
+implied approvals. Hardline commands and unsafe dangerous classes are skipped; simple commands
+derive a narrow glob (`git push --force origin main` -> `git push *`) that the runtime allowlist
+matcher accepts, compound commands fall back to the class key. Patterns are aggregated, existing
+`command_allowlist` entries excluded, and `--apply 1,3` merges selected patterns into config.yaml
+atomically; `--json`, `--days`, `--min-count`, `--limit` and `--db` are supported. Evidence:
+`approvals_suggest::{ranks_approved_dangerous_commands_and_excludes_blocked_or_unsafe_ones,
+text_report_and_invalid_apply_are_handled, alternate_database_path_is_scanned}`.
+
+Open gaps: resolved home-prefix folding, redaction-driven class fallback, concurrent config
+locking and command allowlist aliases.
+
+## Webhook subscription store
+
+Upstream: `hermes_cli/webhook.py` at the pinned commit. Rust: `hermes webhook` in
+`crates/cli/src/webhook_cmd.rs`.
+
+Ported: every subcommand refuses unless `platforms.webhook.enabled`. `subscribe` validates the
+route name, updates an existing route in place (keeping its secret/signature unless the profile
+changes), generates a secret when omitted, refuses `--deliver-only` with `log` or together with
+`--cron-job`, and stores description, events, prompt, skills, delivery target/chat ID, profile,
+signature, mirror/script/cron fields and `created_at` in `webhook_subscriptions.json`, written
+atomically with mode 0600. `list` prints the URL/profile/events/delivery/script, and `remove`
+deletes a stored route. Evidence: `webhook_cli::{disabled_platform_reports_the_setup_hint,
+subscribe_list_update_and_remove_routes, invalid_names_delivery_modes_and_profile_rebinds_are_refused}`.
+
+Open gaps: gateway reception and HMAC verification, `test` POSTs, dispatchable-target and
+route-profile existence checks, cron-job reference resolution, signature-specific headers and
+concurrent mutation locking.
+
+## Mixture-of-Agents presets
+
+Upstream: `hermes_cli/moa_cmd.py` and `hermes_cli/moa_config.py::normalize_moa_config` at the
+pinned commit. Rust: `hermes moa list|delete` in `crates/cli/src/moa_cmd.rs`.
+
+Ported: named presets (or a legacy flat section, or built-in defaults) are listed with reference
+models, reasoning effort, aggregator, the default/active preset and the provider-billing mismatch
+note. Deleting a preset removes it, moves the default to the next preset, clears an active match,
+refuses the only preset, and writes `moa.presets`/`default_preset`/`active_preset` atomically.
+Evidence: `moa_cli::{lists_presets_with_default_active_and_mismatch_note,
+deletes_presets_and_updates_default_and_active, defaults_and_legacy_flat_configs_are_listed}`.
+
+Open gaps: the interactive `configure` picker, full preset normalization (temperature, timeout,
+fan-out, degraded-reference policy, privacy filter), `/moa` runtime and JSON output.
+
+## Global emergency stop
+
+Upstream: `agent/estop.py` and `hermes_cli/subcommands/pause.py` at the pinned commit. Rust:
+`hermes_config::estop` plus `hermes pause`/`hermes resume` in `crates/cli/src/main.rs`.
+
+Ported: `pause` writes `<profile>/ESTOP` as JSON (`reason`, `engaged_at`), is idempotent, honors
+an operator sentinel at the enclosing Hermes home, and reports still-paused with the reason.
+`resume` removes every visible sentinel and reports resumed or not paused. A corrupt sentinel
+still counts as engaged (fail safe). `cron run` and `cron tick` print the paused reply and skip
+dispatch while engaged. Evidence: `estop::tests::{engage_state_reply_and_disengage,
+corrupt_and_fleet_root_sentinels_still_pause}` and
+`pause_cli::{pause_and_resume_manage_the_sentinel, fleet_root_sentinel_is_honored_and_removed,
+cron_dispatch_is_held_while_paused}`.
+
+Open gaps: gateway/CLI/TUI turn gating and paused reply, kanban dispatch, per-component
+once-per-engagement logging and the `agent.estop.paused_reply` config string.
+
+## Gateway emergency-stop gating
+
+Upstream: `agent/estop.py::paused_reply` checked before new gateway turns at the pinned commit.
+Rust: `hermes_config::estop::paused_reply` in the gateway `chat_completions` handler and
+`/v1/runs` creation.
+
+Ported: while any profile/fleet `ESTOP` sentinel exists, new chat completions return HTTP 503 with
+`service_unavailable` and new runs return 503 with `paused`, both carrying the
+`⏸️ Hermes is paused (reason)` notice. Removing the sentinel lets requests proceed again.
+Evidence: `gateway_runs::paused_gateway_refuses_new_turns_and_runs`.
+
+Open gaps: kanban dispatch, interactive CLI/TUI turn gating, the paused-reply config string and
+per-component once-per-engagement logging.
+
+## Skin management
+
+Upstream: `hermes_cli/skin_cmd.py` and the built-in catalog in `hermes_cli/skin_engine.py` at the
+pinned commit. Rust: `hermes skin list|use|set` in `crates/cli/src/skin_cmd.rs`.
+
+Ported: nine built-in skin names/descriptions and user `skins/*.yaml` entries are listed with
+source and the active marker (a user skin never shadows a built-in). `use` validates the name and
+persists `display.skin`. `set` validates `#rrggbb`, edits an existing user skin in place, or forks
+a built-in to `<name>-custom.yaml` carrying the changed color and activates the fork. Evidence:
+`skin_cli::{lists_builtin_and_user_skins_and_switches,
+set_forks_builtins_and_edits_user_skins_in_place}`.
+
+Open gaps: full built-in palette forking, rendering/TUI/gateway live reload, spinner/branding/CSS
+fields, light/dark palettes and skin file validation.
+
+## Prompt size
+
+Upstream: `hermes_cli/prompt_size.py::compute_prompt_breakdown` at the pinned commit. Rust:
+`hermes prompt-size` in `crates/cli/src/prompt_size.rs`.
+
+Ported: the profile prompt is assembled offline with `Tools::rebuilt_system_prompt`, the
+`<available_skills>` block is measured separately, tool schemas are serialized and totaled, and
+each schema is attributed to its toolset (largest-first). Human and `--json` output report
+bytes/chars for the prompt, skills index and tool JSON, plus `--platform`. Evidence:
+`prompt_size::{reports_prompt_and_tool_schema_bytes, platform_flag_is_echoed}`.
+
+Open gaps: platform-specific toolsets beyond the CLI defaults, stable/context/volatile section
+tiers, per-skill `SKILL.md` byte tables, memory/user-profile attribution, disabled-toolset
+filtering and exact wire parity.
+
+## Profile display names
+
+Upstream: `hermes_cli/profiles.py::{rename_profile,set_profile_display_name,format_profile_label}` at
+the pinned commit. Rust: `hermes profile rename` plus `Profiles::read_display_name`/
+`set_display_name` in `crates/config/src/profiles.rs`.
+
+Ported: `rename default <name>` no longer moves the installation root; it writes a
+presentation-only `display_name` into `profile.yaml` and reports
+`✓ Display name set: … (canonical id remains 'default')`. Named renames still move the directory
+and wrapper. `profile list` renders `display_name (id)` when set, and `profile show` prints the
+display name. Evidence: `profile_rename::{rename_moves_the_directory_and_keeps_the_active_marker,
+rename_refuses_default_missing_and_existing_targets}` and
+`profile_show::show_reports_supported_profile_fields_without_reading_secrets`.
+
+Open gaps: session/routing identity migration, display names in gateway/Bot Mode surfaces,
+`profile.yaml` metadata beyond description/display_name and service/wrapper teardown.
+
+## Insights weekday activity
+
+Upstream: `agent/insights.py::_compute_activity_patterns` weekday breakdown at the pinned commit.
+Rust: `hermes insights` in `crates/cli/src/main.rs`, backed by `hermes_sqlite::insights_report`.
+
+Ported: session start times also feed a Monday..Sunday histogram; the CLI prints the non-zero
+weekdays as `Weekdays: Mon (3), Tue (1)` alongside peak hours, active days and the streak.
+Evidence: `insights_cli::reports_daily_activity`.
+
+Open gaps: estimated/included/unknown cost buckets, notable-session metrics beyond tokens and
+JSON output.
+
+## Status deep network probes
+
+Upstream: `hermes_cli/status.py::_render_deep` at the pinned commit. Rust: `hermes status --deep`
+in `crates/cli/src/status_cmd.rs`.
+
+Ported: when an OpenRouter key is configured, a 10-second bearer request to
+`https://openrouter.ai/api/v1/models` reports reachable or the HTTP/error status; without a key it
+reports `no key configured`. A 1-second TCP connect to `127.0.0.1:18789` reports `in use` or
+`available`. Evidence: `status_cli::deep_reports_store_and_network_probes`.
+
+Open gaps: other provider reachability probes, pid/runtime-lock liveness, OAuth provider rows and
+gateway slot usage.
+
+## Config check version and edit seeding
+
+Upstream: `hermes_cli/config.py::{_cmd_config_check,edit_config,seed_config_file}` at the pinned
+commit. Rust: `hermes config check` and `config edit` in `crates/cli/src/config_cmd.rs`.
+
+Ported: `config check` prints `Config version: N ✓` or `N → M (update available)` before the
+optional-env/schema/toolset diagnostics. `config edit` creates a missing config.yaml from the
+bundled defaults before opening `$EDITOR`/`$VISUAL` or the platform editor candidates.
+Evidence: `config_cli::{check_lists_missing_optional_env_and_schema_keys,
+edit_seeds_a_missing_config_file}`.
+
+Open gaps: required-env grouping, deeper saved-config diagnostics, managed-scope refusal,
+template-based seeding (`cli-config.yaml.example`) and editor exit-code policy.
+
+## Session recovery inspection
+
+Upstream: `hermes_cli/sessions_cmd.py::_cmd_recover` and `inspect_session_database` at the pinned
+commit. Rust: `hermes sessions recover --inspect-only` in `crates/cli/src/main.rs`, backed by
+`hermes_sqlite::inspect_session_database`.
+
+Ported: the source must be a regular file; the store runs the read-only clean-open/integrity check
+and reports `operation`, `source`, `recoverable`, `error` and row counts for canonical tables as
+JSON (stdout or a new `--report` path, refusing overwrite). Incompatible flags (`--output` or
+`--allow-partial` with `--inspect-only`) exit 2; a non-recoverable source exits 1. Evidence:
+`sessions_recover::{inspect_reports_readable_canonical_tables,
+corrupt_sources_and_unported_rebuilds_fail, incompatible_flags_are_refused}`.
+
+Open gaps: chunked canonical rebuild into a separate output database, disposable source copies,
+rowid-range salvage, recovery verdicts and active-database replacement policy.
+
+## Skill-scaffolded title repair
+
+Upstream: `hermes_cli/sessions_cmd.py::_cmd_retitle_skills` at the pinned commit. Rust: `hermes
+sessions retitle-skills` in `crates/cli/src/sessions_retitle.rs`, backed by
+`hermes_sqlite::skill_scaffolded_sessions`.
+
+Ported: sessions whose user message is a `/skill` or bundle scaffold are scanned newest-first;
+the typed instruction is recovered with the native scaffold parser, leading slash commands are
+dropped, and the first line becomes a deterministic title (60 characters). Dry-run prints each
+old → new pair; `--apply` writes through the session lease, trying `#2`, `#3`, … when the title is
+taken. Sessions with plain text are ignored. Evidence:
+`sessions_retitle::{dry_run_and_apply_retitle_skill_scaffolded_sessions, duplicate_titles_are_deduped,
+plain_sessions_report_no_candidates}`.
+
+Open gaps: upstream's auxiliary-model title generator, title lineage dedupe (`next_title_in_lineage`),
+non-title response guards and JSON output.
+
+## Search-index storage optimization
+
+Upstream: `hermes_cli/sessions_cmd.py::_cmd_optimize_storage` at the pinned commit. Rust: `hermes
+sessions optimize-storage` in `crates/cli/src/main.rs`, backed by
+`hermes_sqlite::fts_storage_compact`.
+
+Ported: a store with no expanded FTS tables reports
+`Search index is already on the compact layout — nothing to do.` and exits 0; a missing store
+exits 1, and an expanded FTS layout is refused until the rebuild is ported. `--no-vacuum`/`--yes`
+are accepted for compatibility. Evidence:
+`sessions_optimize_storage::{compact_layout_reports_nothing_to_do,
+expanded_fts_layout_and_missing_store_are_reported}`.
+
+Open gaps: expanded-FTS rebuild, progress reporting, disk preflight, VACUUM/`--no-vacuum`
+semantics, writer pacing and size reporting.
+
+## Prompt refresh requests
+
+Upstream: `hermes_cli/sessions_cmd.py::_cmd_refresh_prompts` at the pinned commit. Rust: `hermes
+refresh-prompts` in `crates/cli/src/refresh_prompts.rs`, backed by
+`hermes_sqlite::clear_stored_prompts`.
+
+Ported: a session target resolves by id/title/prefix and counts its stored prompt; otherwise every
+stored prompt is counted. The prompts are cleared so the next turn rebuilds them from the current
+SOUL.md, skills and context files, and the command prints the scope/count or a JSON
+`{epoch, session_id, sessions}` reply. A missing target exits 1. Evidence:
+`refresh_prompts::{refreshes_every_stored_prompt_and_reports_json,
+one_session_refresh_and_text_scope}`.
+
+Open gaps: upstream's restart-surviving refresh epoch, per-turn consumption, lineage-tip targeting
+and gateway-mediated refresh.
+
+## Doctor advisory acknowledgement
+
+Upstream: `hermes_cli/doctor.py::_ack_advisory` and `security_advisories.py::ack_advisory` at the
+pinned commit. Rust: `hermes doctor --ack <id>` in `crates/cli/src/doctor_cmd.rs`.
+
+Ported: the known advisory catalog (currently `shai-hulud-2026-05`) is acknowledged into
+`security.acked_advisories` as a list, idempotently; unknown IDs print the known set and exit 2.
+Evidence: `doctor_cli::{ack_persists_advisory_and_unknown_ids_exit_two,
+fix_is_local_and_unknown_advisories_exit_two}`.
+
+Open gaps: compromised-package detection and startup banners, the remaining advisory catalog,
+config seeding and OAuth/network probes.
+
+## Gateway pid file and stop
+
+Upstream: gateway runtime pid/lock handling at the pinned commit. Rust:
+`hermes_config::gateway_pid`, written by `gateway run` and used by `gateway status`/`gateway stop`.
+
+Ported: `gateway run` writes `<profile>/gateway.pid` (`pid`, `started_at`) before serving and
+removes it when `serve` returns. `gateway status` reports `running (pid N)` when the pid is alive
+and otherwise probes the configured `/health`. `gateway stop` sends SIGTERM, waits up to five
+seconds (Linux treats zombies as dead), removes the pid file, and reports missing/stale files.
+Evidence: `gateway_pid::tests::pid_file_round_trips_and_stale_pids_are_removed` and
+`gateway_status::{stop_terminates_a_live_pid_file_gateway, stop_reports_a_missing_or_stale_pid_file}`.
+
+Open gaps: service install/start/restart, runtime-lock scans, multiplexer topology and graceful
+shutdown acknowledgement.
+
+## Insights cost buckets
+
+Upstream: `agent/insights.py::_cost_lines` cost buckets at the pinned commit. Rust: `hermes
+insights` in `crates/cli/src/main.rs`, backed by `hermes_sqlite::insights_report`.
+
+Ported: session `cost_status` values are counted into estimated, included (subscription — no
+provider invoice) and unknown buckets. The overview prints the included and unknown counts when
+non-zero next to the estimated cost. Evidence:
+`insights_cli::reports_included_and_unknown_cost_buckets`.
+
+Open gaps: actual-cost totals, per-model cost status, JSON output and notable-session metrics
+beyond tokens.
+
+## Gateway start and restart
+
+Upstream: gateway lifecycle commands at the pinned commit. Rust: `hermes gateway start|restart` in
+`crates/cli/src/gateway_status.rs`, on top of the pid-file gateway.
+
+Ported: `gateway start` refuses a live pid, spawns the current binary as a detached
+`gateway run` (state dir/profile preserved, stdout/stderr to `logs/gateway.stdout.log`) and waits
+up to five seconds for a live pid file. `gateway restart` stops a running gateway then starts a
+fresh one; both report the pid and log path. Evidence:
+`gateway_status::start_spawns_a_detached_gateway_and_restart_replaces_it`.
+
+Open gaps: service install/start/restart units, runtime-lock scans, multiplexer topology and
+graceful shutdown acknowledgement.
+
+## Session listing metadata filters
+
+Upstream: `hermes_cli/sessions_cmd.py::_cmd_list` and `session_filters` at the pinned commit.
+Rust: `hermes sessions list` in `crates/cli/src/main.rs`, backed by
+`hermes_sqlite::list_sessions_filtered`.
+
+Ported: `--newer-than`, `--before` and `--after` accept durations (`5h`, `2d`) or ISO/RFC3339
+timestamps; `--end-reason`, `--cwd`, `--model`, `--provider`, `--branch` use equality or
+case-insensitive substring matching, and `--user`, `--chat-id`, `--chat-type` use equality. Invalid
+time filters are refused. Evidence: `sessions_list::metadata_filters_select_sessions`.
+
+Open gaps: lineage projection, pagination beyond the limit probe, source-label provenance and
+preview/token/cost filters beyond the stored counters.
+
+## Session recovery rebuild
+
+Upstream: `hermes_cli/sessions_cmd.py::_cmd_recover` and `recover_session_database` at the pinned
+commit. Rust: `hermes sessions recover` in `crates/cli/src/main.rs`, backed by
+`hermes_sqlite::{inspect_session_database,recover_session_database}`.
+
+Ported: `--inspect-only` reports clean-open/integrity and canonical table counts. With `--output`,
+the source and its sidecars are copied to a temporary directory, a fresh canonical schema is
+initialized, and canonical tables are copied with column intersection; the active database is
+never replaced, existing outputs/reports are refused, and the JSON report carries source, output
+and copied row counts. Evidence: `sessions_recover::{inspect_reports_readable_canonical_tables,
+corrupt_sources_and_unported_rebuilds_fail, incompatible_flags_are_refused}`.
+
+Open gaps: chunked progress, rowid-range salvage (`--allow-partial`), `--work-dir`, FTS index
+recreation, recovery verdicts and active-database replacement policy.
+
+## Cron status liveness
+
+Upstream: `hermes_cli/cron.py` status/gateway-liveness lines at the pinned commit. Rust: `hermes
+cron status` in `crates/cli/src/cron_status.rs`.
+
+Ported: after the due-run count, the command reports the emergency-stop reply when `ESTOP` is
+engaged, `Gateway running (pid N)` when the gateway pid file is alive, or a
+`Gateway not running; run hermes gateway start` hint. Evidence:
+`cron_status::{empty_stores_report_no_active_jobs, reports_paused_state_and_gateway_liveness}`.
+
+Open gaps: ticker heartbeat markers, runtime locks and external provider liveness.
+
+## Cron list gateway warning
+
+Upstream: `hermes_cli/cron.py::_warn_if_gateway_not_running` at the pinned commit. Rust: `hermes
+cron list` in `crates/cli/src/cron_list.rs`.
+
+Ported: after the job rows, an engaged `ESTOP` prints the paused reply; otherwise a live
+`gateway.pid` suppresses the warning and a missing/dead pid prints
+`No gateway appears to be running for profile '<name>'; start it with hermes gateway start`.
+Evidence: `cron_list::warns_when_no_gateway_runs_and_reports_the_pause`.
+
+Open gaps: runtime-lock and ticker-heartbeat liveness, shared multiplexer detection and the
+service-install hints.
+
+## Profile clone-all and clone-from
+
+Upstream: `hermes_cli/profile_cmd.py::_profile_create` clone modes at the pinned commit. Rust:
+`hermes profile create --clone-all|--clone-from` in `crates/cli/src/main.rs`, backed by
+`Profiles::create_cloned_all`.
+
+Ported: `--clone-from <name>` selects the source instead of the active profile and clones
+config/.env/SOUL.md/skills. `--clone-all` copies the source's full tree except
+`sessions.sqlite3*`, `cron`, `backups`, `state-snapshots`, `logs` and `sessions`, so plugins,
+profile.yaml and other user files carry over. Evidence:
+`profile_clone::{clone_all_copies_full_state_except_history_cron_and_snapshots,
+clone_from_selects_another_profile}`.
+
+Open gaps: `--no-skills`, channel/import sync, automatic aliases, credential mirroring and
+gateway-mediated creation.
+
+## Doctor config seeding
+
+Upstream: `hermes_cli/doctor.py` config-file checks and `seed_config_file` at the pinned commit.
+Rust: `hermes doctor` in `crates/cli/src/doctor_cmd.rs`.
+
+Ported: a missing `config.yaml` is a finding; `doctor --fix` writes the bundled defaults before
+the remaining checks, reporting `config.yaml seeded from bundled defaults`. Evidence:
+`doctor_cli::missing_config_is_reported_and_fix_seeds_it`.
+
+Open gaps: template-based seeding (`cli-config.yaml.example`), advisory detection/banners,
+OAuth provider status and package/network probes.
+
+## MCP stdio environment
+
+Upstream: `hermes_cli/subcommands/mcp.py::--env` and the install path at the pinned commit. Rust:
+`hermes mcp add --env` in `crates/cli/src/mcp_cmd.rs`.
+
+Ported: repeated `--env KEY=VALUE` assignments become an `env` mapping on a stdio
+`mcp_servers.<name>` entry; malformed assignments, empty keys, and `--env` with `--url` are
+refused. Evidence: `mcp_add_remove::stdio_env_assignments_are_written_and_malformed_ones_refused`.
+
+Open gaps: connection probes, discovery/auth, presets, catalog installs and env expansion.
+
+## MCP auth and connect timeout
+
+Upstream: `hermes_cli/subcommands/mcp.py::{--auth,--connect-timeout}` at the pinned commit. Rust:
+`hermes mcp add` in `crates/cli/src/mcp_cmd.rs`.
+
+Ported: `--auth oauth|header` and a positive `--connect-timeout` are written onto URL or stdio
+entries; zero/negative timeouts are refused. Evidence:
+`mcp_add_remove::auth_and_connect_timeout_are_written`.
+
+Open gaps: connection probes, tool discovery/selection, OAuth flows, presets, catalog installs
+and header values.
+
+## Config scalar list slots
+
+Upstream: `hermes_cli/config.py::_SCALAR_AS_ONE_ITEM_LIST_KEYS` at the pinned commit. Rust:
+`hermes config set` in `crates/cli/src/config_cmd.rs`.
+
+Ported: a scalar assigned to `agent.disabled_toolsets` or `skills.disabled` is wrapped as a
+one-item list before the shape guard, while other list slots still refuse a string. Evidence:
+`config_cli::scalar_values_wrap_for_the_list_slots`.
+
+Open gaps: other scalar-to-list slots, managed-scope pins and `${VAR}` expansion.
+
+## Profile show metadata
+
+Upstream: `hermes_cli/profile_cmd.py::_profile_show` at the pinned commit. Rust: `hermes profile
+show` in `crates/cli/src/main.rs`, with `profile_alias::alias_for_profile`.
+
+Ported: the report includes display name, model with provider, gateway pid status, profile skill
+count, `distribution.yaml` name@version/source, the wrapper alias, description, `.env` and
+`SOUL.md` presence. Evidence:
+`profile_show::show_reports_provider_skills_distribution_and_alias`.
+
+Open gaps: gateway supervision/multiplexer status, distribution install/update and alias
+enumeration beyond the first matching wrapper.
+
+## Profile list table
+
+Upstream: `hermes_cli/profile_cmd.py::_profile_list` at the pinned commit. Rust: `hermes profile
+list` in `crates/cli/src/main.rs`.
+
+Ported: a Profile/Model/Gateway/Alias/Distribution table with display names and the active `◆`
+marker; gateway is the pid-file liveness, alias is the matching wrapper, and distribution is
+`name@version` from `distribution.yaml`. Evidence:
+`profile_list::{list_reports_each_profile_model, list_marks_a_missing_model,
+list_reports_gateway_alias_and_distribution_columns}`.
+
+Open gaps: gateway supervision/multiplexer status, unfinished-delete rows and shared-credential
+warnings.
+
+## Profile create description and skill opt-out
+
+Upstream: `hermes_cli/profile_cmd.py::_profile_create` flags at the pinned commit. Rust: `hermes
+profile create --description|--no-skills` in `crates/cli/src/main.rs`.
+
+Ported: `--description` writes the user-authored `profile.yaml` description, and `--no-skills`
+writes the `.no-bundled-skills` opt-out marker and reports it. Evidence:
+`profile_clone::create_description_and_no_skills_flags_are_written`.
+
+Open gaps: channel cloning, import sync, credential mirroring, automatic aliases and bundled-skill
+seeding.
+
+## Login deprecation and logout
+
+Upstream: `hermes_cli/auth.py::{login_command,logout_command}` at the pinned commit. Rust:
+`hermes login`/`hermes logout` in `crates/cli/src/main.rs`, backed by `auth_cmd::logout`.
+
+Ported: `login` accepts the legacy flags and prints the auth/model/setup redirect. `logout`
+clears a named provider or the active/config provider's stored auth state, reporting
+`No auth state found for <provider>` when nothing is stored and `No provider is currently logged
+in` when no provider is selected. Evidence: `login_logout::{login_is_a_deprecation_notice,
+logout_clears_the_named_or_active_provider}`.
+
+Open gaps: OAuth token revocation, config-provider reset, cross-profile Nous cleanup and the
+known-provider allowlist.
+
+## Config-enabled platform discovery
+
+Upstream: status/dump platform discovery at the pinned commit. Rust: `status` and `dump` in
+`crates/cli/src/{status_cmd,dump_cmd}.rs`, with `dump_cmd::config_platforms`.
+
+Ported: platform names come from credential env vars and from `platforms.<name>.enabled: true`
+in config.yaml, deduplicated and sorted; disabled platforms are omitted. Evidence:
+`status_cli::config_enabled_platforms_are_reported` and
+`dump_cli::dump_reports_config_enabled_platforms`.
+
+Open gaps: plugin discovery, gateway-connected platform labels and platform capability probes.
+
+## Dump enabled plugins
+
+Upstream: dump plugin discovery at the pinned commit. Rust: `hermes dump` in
+`crates/cli/src/dump_cmd.rs`, with `config_plugins`.
+
+Ported: `plugins.enabled` names are trimmed, sorted, deduplicated and printed as
+`plugins: <names>` (or `none`). Evidence: `dump_cli::dump_reports_enabled_plugins`.
+
+Open gaps: manifest-based installed/bundled plugin discovery, plugin versions and source
+annotations.
+
+## Claude Code trace export
+
+Upstream: `agent/trace_upload.py::build_trace_jsonl` and `sessions export --format trace` at the
+pinned commit. Rust: `hermes sessions export --format trace` in `crates/cli/src/main.rs`, backed
+by `crates/cli/src/trace_export.rs`.
+
+Ported: one JSONL line per non-system message with `parentUuid` chaining, `uuid`, `sessionId`,
+`cwd`, timestamp, Claude Code `type`, user/assistant/tool-result/tool-use blocks and redacted text
+and tool inputs by default. `--output -` writes to stdout; `--only` is refused for trace. Evidence:
+`sessions_export_trace::trace_export_emits_claude_code_jsonl_with_redaction`.
+
+Open gaps: Hugging Face upload, `--no-redact` opt-out, git branch detection and multi-session
+trace directories.
+
+## Session store repair
+
+Upstream: `hermes_cli/sessions_cmd.py::_cmd_repair` at the pinned commit. Rust: `hermes sessions
+repair` in `crates/cli/src/main.rs`, backed by `session_store_health`,
+`initialize_session_store` and `recover_session_database`.
+
+Ported: a damaged store is backed up (`sessions.sqlite3.bak-<timestamp>` plus sidecars unless
+`--no-backup`), missing schema tables are initialized in place, and if the store still fails the
+canonical tables are rebuilt into `sessions.sqlite3.repaired` and renamed over the active store
+after sidecar cleanup. Corrupt stores preserve the backup and exit 1; `--check-only` refuses
+without changes. Evidence: `sessions_repair::{repair_initializes_missing_schema_and_takes_a_backup,
+check_only_refuses_and_no_backup_skips_the_copy, corrupt_stores_keep_the_backup_and_fail}`.
+
+Open gaps: rowid-range salvage, FTS index recreation, multi-strategy repair and live-writer
+coordination.
+
+## Config check saved-configuration diagnostics
+
+Upstream: `hermes_cli/config.py::_cmd_config_check` and `config_check_diagnostics` at the pinned
+commit. Rust: `hermes config check` in `crates/cli/src/config_cmd.rs`.
+
+Ported: besides the version/optional-env/schema/toolset checks, the diagnostics section reports
+stale root-level `provider`/`base_url` keys and a `HERMES_MAX_ITERATIONS` env ghost, both pointing
+at `hermes doctor --fix`. Evidence: `config_cli::check_reports_stale_root_keys_and_the_env_ghost`.
+
+Open gaps: deeper saved-config diagnostics (managed scope, `${VAR}` references, retired keys and
+platform-plugin checks).
+
+## Doctor external tools
+
+Upstream: `hermes_cli/doctor_platform.py::_check_git_and_rg` at the pinned commit. Rust: `hermes
+doctor` in `crates/cli/src/doctor_cmd.rs`.
+
+Ported: `git --version`, `rg --version` and `node --version` are probed and reported as found
+versions or `not found` (informational, not a failing finding). Evidence:
+`doctor_cli::reports_external_tool_versions`.
+
+Open gaps: package/npm audit, browser/node install checks, network connectivity and advisories.
+
+## QMD/Markdown export
+
+Upstream: `hermes_cli/session_export_md.py::render_session_markdown` at the pinned commit. Rust:
+`hermes sessions export --format qmd` in `crates/cli/src/main.rs`, backed by
+`crates/cli/src/qmd_export.rs`.
+
+Ported: one session renders as YAML frontmatter (id/title/source/timestamps/model/provider/cwd/
+archived/counts/format/exporter), a titled transcript with message headings and tool-call JSON,
+and an export-verification section whose SHA256 covers the body with the digest line set to
+`pending`. `--redact` masks message bodies and tool arguments. Evidence:
+`sessions_export_qmd::qmd_export_writes_frontmatter_and_a_verifiable_digest`.
+
+Open gaps: directory exports, manifests, force/delete-after-verified, lineage segments and
+multi-session exports.
+
+## Profile use output
+
+Upstream: `hermes_cli/profile_cmd.py::_profile_use` at the pinned commit. Rust: `hermes profile
+use` in `crates/cli/src/main.rs`.
+
+Ported: switches the active profile marker and prints `Switched to: <name>`. Evidence:
+`profile_list::use_reports_the_switched_profile`.
+
+Open gaps: gateway routing/multiplexer activation and default-profile display.
+
+## Auth logout active-provider cleanup
+
+Upstream: `hermes_cli/auth.py::logout_command` at the pinned commit. Rust: `hermes auth logout` in
+`crates/cli/src/auth_cmd.rs`.
+
+Ported: removing a provider's stored auth also clears `active_provider` when it names that
+provider. Evidence: `auth_cli::remove_and_logout_edit_the_store`.
+
+Open gaps: OAuth token revocation, `--sub` logout, config-provider reset and plugin routing.
+
+## Auth logout config-provider reset
+
+Upstream: `hermes_cli/auth.py::{logout_command,_reset_config_provider}` at the pinned commit. Rust:
+`hermes auth logout` in `crates/cli/src/auth_cmd.rs`.
+
+Ported: when config `model.provider` matches the logged-out provider, it is reset to `auto` and a
+present `model.base_url` to the OpenRouter endpoint, with the upstream follow-up line depending on
+`OPENROUTER_API_KEY`. A non-matching config reports `Model provider configuration was unchanged`.
+Evidence: `auth_cli::logout_resets_a_matching_config_provider`.
+
+Open gaps: OAuth token revocation, `--sub` logout, plugin routing and known-provider validation.
+
+## Doctor retired-model check
+
+Upstream: `hermes_cli/model_retirement.py` and `doctor_config.py::_check_retired_primary_model` at
+the pinned commit. Rust: `hermes doctor` in `crates/cli/src/doctor_cmd.rs`.
+
+Ported: the configured primary (`model.provider` + `model.default`, stripping the `-900k` suffix)
+is matched against the retired Codex models (`gpt-5.5`, `gpt-5.3-codex-spark`, `gpt-5.4`,
+`gpt-5.4-mini`) and reported as a failing finding with the retirement date, scope, suggested
+replacement and documentation URL; healthy models report the ok line. Evidence:
+`doctor_cli::retired_codex_models_are_reported`.
+
+Open gaps: xAI retirement, session-reset retirement, retired auxiliary models and startup banners.
+
+## Doctor xAI retirement check
+
+Upstream: `hermes_cli/xai_retirement.py` and `doctor_config.py::_check_xai_retirement` at the
+pinned commit. Rust: `hermes doctor` in `crates/cli/src/doctor_cmd.rs`.
+
+Ported: `principal.model`, every `auxiliary.<slot>.model`, `delegation.model`, `tts.xai.model` and
+`plugins.image_gen.xai.model` are scanned for the May 15, 2026 retired Grok models (provider
+prefixes `x-ai/`/`xai/` stripped), reported as failing findings with replacements and the
+migration-guide URL; healthy configs report the ok line. Evidence:
+`doctor_cli::retired_xai_model_references_are_reported`.
+
+Open gaps: applying the xAI migration, session-reset retirement and startup banners.
+
+## Doctor session-reset retirement
+
+Upstream: `hermes_cli/session_reset_retirement.py` and
+`doctor_config.py::_check_retired_session_reset` at the pinned commit. Rust: `hermes doctor` in
+`crates/cli/src/doctor_cmd.rs`.
+
+Ported: top-level and `gateway.session_reset` blocks with `mode: idle|daily|both` are reported as
+failing findings with the plugin install hint and the move-to-top-level hint for the gateway form;
+healthy configs report the ok line. Evidence:
+`doctor_cli::retired_session_reset_policies_are_reported`.
+
+Open gaps: plugin-enabled detection, applying the migration and startup banners.
+
+## Doctor directory structure
+
+Upstream: `hermes_cli/doctor_state.py::_check_directory_structure` at the pinned commit. Rust:
+`hermes doctor` in `crates/cli/src/doctor_cmd.rs`.
+
+Ported: the profile root and `cron/`, `sessions/`, `logs/`, `skills/` (and `memories/` when
+memory is enabled) are checked; `--fix` creates missing dirs. SOUL.md is reported as configured,
+empty or missing, and `--fix` writes a basic persona template. Evidence:
+`doctor_cli::directory_structure_is_reported_and_fixed`.
+
+Open gaps: scratch dirs, legacy desktop checkout detection, memory-file migration and
+directory permission policy.
+
+## Doctor gateway state
+
+Upstream: gateway supervision checks at the pinned commit. Rust: `hermes doctor` in
+`crates/cli/src/doctor_cmd.rs`.
+
+Ported: the Gateway section reports the emergency-stop reply, `gateway running (pid N)` when the
+pid file is alive, or a `gateway not running` hint. Evidence:
+`doctor_cli::reports_gateway_liveness_and_pause_state`.
+
+Open gaps: systemd/launchd service supervision, multiplexer ownership and heartbeat checks.
+
+## Config migration 32 → 33 (delegation async children)
+
+Upstream: `hermes_cli/config_migrations.py::_migrate_to_33` at the pinned commit. Rust: `hermes
+config migrate` in `crates/cli/src/config_cmd.rs`.
+
+Ported: for configs below version 33, `delegation.max_async_children` is removed; when it is a
+positive number above the default 3 and above the current `max_concurrent_children`, that value is
+folded into `max_concurrent_children` first. Evidence:
+`config_cli::migrate_folds_deprecated_max_async_children`.
+
+Open gaps: the rest of the migration ladder, personality reset, Relay plugin removal and
+per-version retry semantics.
+
+## Config migration 37 → 38 (legacy Relay plugin)
+
+Upstream: `hermes_cli/config_migrations.py::_migrate_to_38` at the pinned commit. Rust: `hermes
+config migrate` in `crates/cli/src/config_cmd.rs`.
+
+Ported: for configs below version 38, `nemo_relay` and `observability/nemo_relay` are removed from
+`plugins.enabled` while other entries are kept, with the upstream warning naming the removed
+plugins and the Relay plugins.toml/env override. Evidence:
+`config_cli::migrate_removes_legacy_relay_plugins`.
+
+Open gaps: the rest of the migration ladder, personality reset and per-version retry semantics.
+
+## Config migrations 45 → 46 and 49 → 50
+
+Upstream: `hermes_cli/config_migrations.py::{_migrate_to_46,_migrate_to_50}` at the pinned commit.
+Rust: `hermes config migrate` in `crates/cli/src/config_cmd.rs`.
+
+Ported: for configs below version 46, an MCP server's truthy editor `disabled` becomes
+`enabled: false` and the inert key is dropped (falsy `disabled` is left as-is); for configs below
+version 50, `security.tirith_enabled/path/timeout/fail_open` are removed while other security keys
+stay. Evidence: `config_cli::migrate_carries_mcp_disabled_and_drops_tirith_keys`.
+
+Open gaps: the rest of the migration ladder (personality reset, sandbox/Vercel defaults, curator
+windows, prompt-cache template, left-core plugins, MoA advisor) and per-version retries.
+
+## Config migration 55 → 56 (retired MoA Codex advisor)
+
+Upstream: `hermes_cli/config_migrations.py::_migrate_to_56` at the pinned commit. Rust: `hermes
+config migrate` in `crates/cli/src/config_cmd.rs`.
+
+Ported: for configs below version 56, every named MoA preset and the legacy flat
+`moa.reference_models` mapping has an `openai-codex` slot on `gpt-5.5` rewritten to `gpt-6.1-sol`;
+other slots and aggregators are preserved. Evidence:
+`config_cli::migrate_moves_the_retired_moa_codex_advisor`.
+
+Open gaps: the rest of the migration ladder and per-version retry semantics.
+
+## Config migrations 44 → 45 and 48 → 49
+
+Upstream: `hermes_cli/config_migrations.py::{_migrate_to_44,_migrate_to_49}` at the pinned commit.
+Rust: `hermes config migrate` in `crates/cli/src/config_cmd.rs`.
+
+Ported: for configs below version 45, curator `stale_after_days` 30 and `archive_after_days` 90
+are rewritten to 14/30 while explicit values stay; for configs below version 49, a saved
+`terminal.vercel_runtime: node24` and its matching `.env` `TERMINAL_VERCEL_RUNTIME` are dropped so
+the managed image default applies, while a chosen runtime (node22) stays. Evidence:
+`config_cli::migrate_updates_curator_defaults_and_drops_the_old_vercel_runtime`.
+
+Open gaps: the rest of the migration ladder (personality reset, connections toolset, sandbox
+images, prompt-cache template, left-core plugins) and per-version retry semantics.
+
+## Config migration 44 → 45 (Connections toolset and curator defaults)
+
+Upstream: `hermes_cli/config_migrations.py::{_migrate_to_45,_migrate_to_44}` at the pinned commit.
+Rust: `hermes config migrate` in `crates/cli/src/config_cmd.rs`.
+
+Ported: for configs below version 45, explicit non-empty `platform_toolsets` lists gain
+`connections` (sorted) unless the platform's `known_builtin_toolsets` already names it or
+`agent.disabled_toolsets` disables it globally; curator `stale_after_days` 30 and
+`archive_after_days` 90 are rewritten to 14/30 while explicit values stay. Evidence:
+`config_cli::{migrate_enables_the_connections_toolset,
+migrate_updates_curator_defaults_and_drops_the_old_vercel_runtime}`.
+
+Open gaps: composite toolset detection, plugin toolset keys and the rest of the migration ladder.
+
+## Config migration 47 → 48 (sandbox image defaults)
+
+Upstream: `hermes_cli/config_migrations.py::_migrate_to_48` at the pinned commit. Rust: `hermes
+config migrate` in `crates/cli/src/config_cmd.rs`.
+
+Ported: for configs below version 48, `terminal.docker_image`, `modal_image`, `daytona_image`
+and `singularity_image` values equal to the legacy plain sandbox images are unset so the
+desktop-stack default applies; custom pins are preserved. Evidence:
+`config_cli::migrate_drops_legacy_sandbox_image_defaults`.
+
+Open gaps: the rest of the migration ladder and per-version retry semantics.
+
+## Config migration 53 → 54 (prompt-cache template TTL)
+
+Upstream: `hermes_cli/config_migrations.py::_migrate_to_54` at the pinned commit. Rust: `hermes
+config migrate` in `crates/cli/src/config_cmd.rs`.
+
+Ported: for configs below version 54, `prompt_caching.cache_ttl: "5m"` is removed only when its
+line still carries the installer template comment (`# use "1h" for long sessions with pauses
+between turns`); a bare `5m` is kept with an informational notice. Evidence:
+`config_cli::migrate_drops_the_template_seeded_prompt_cache_ttl`.
+
+Open gaps: the rest of the migration ladder and per-version retry semantics.
+
+## Config migration 12 → 13 (dead model env keys)
+
+Upstream: `hermes_cli/config_migrations.py::_migrate_to_13` at the pinned commit. Rust: `hermes
+config migrate` in `crates/cli/src/config_cmd.rs`.
+
+Ported: for configs below version 13, `LLM_MODEL` and `OPENAI_MODEL` are removed from the profile
+`.env` while other keys stay. Evidence: `config_cli::migrate_clears_dead_model_env_keys`.
+
+Open gaps: the rest of the migration ladder and per-version retry semantics.
+
+## Config migration 15 → 16 (tool-progress overrides)
+
+Upstream: `hermes_cli/config_migrations.py::_migrate_to_16` at the pinned commit. Rust: `hermes
+config migrate` in `crates/cli/src/config_cmd.rs`.
+
+Ported: for configs below version 16, `display.tool_progress_overrides` entries move to
+`display.platforms.<platform>.tool_progress` unless the platform already has a value; the legacy
+key is removed. Evidence: `config_cli::migrate_moves_tool_progress_overrides_into_platforms`.
+
+Open gaps: the rest of the migration ladder and per-version retry semantics.
+
+## Config migration 16 → 17 (compression summary keys)
+
+Upstream: `hermes_cli/config_migrations.py::_migrate_to_17` at the pinned commit. Rust: `hermes
+config migrate` in `crates/cli/src/config_cmd.rs`.
+
+Ported: for configs below version 17, non-empty `compression.summary_model`, `summary_provider`
+(skipping `auto`) and `summary_base_url` move to `auxiliary.compression` unless the target slot has
+an explicit value; the legacy keys are removed. Evidence:
+`config_cli::migrate_moves_compression_summary_keys_to_auxiliary`.
+
+Open gaps: the rest of the migration ladder and per-version retry semantics.
+
+## Config migration 28 → 29 (write_mode → write_approval)
+
+Upstream: `hermes_cli/config_migrations.py::_migrate_to_29` at the pinned commit. Rust: `hermes
+config migrate` in `crates/cli/src/config_cmd.rs`.
+
+Ported: for configs below version 29, `memory.write_mode` and `skills.write_mode` become boolean
+`write_approval` (`approve` → true, anything else → false) and the legacy key is removed.
+Evidence: `config_cli::migrate_renames_write_mode_to_write_approval`.
+
+Open gaps: the rest of the migration ladder and per-version retry semantics.
+
+## Config migration 33 → 34 (personality reset)
+
+Upstream: `hermes_cli/config_migrations.py::_migrate_to_34` at the pinned commit. Rust: `hermes
+config migrate` in `crates/cli/src/config_cmd.rs`.
+
+Ported: for configs below version 34, a saved `display.personality` name is reset to an empty
+string with the upstream notice; an unrelated `agent.system_prompt` is preserved. Evidence:
+`config_cli::migrate_resets_the_saved_personality`.
+
+Open gaps: scrubbing `agent.system_prompt` when it verbatim matches a rendered personality (needs
+the personality catalog) and the rest of the migration ladder.
+
+## Dump installed plugin manifests
+
+Upstream: plugin discovery at the pinned commit. Rust: `hermes dump` in
+`crates/cli/src/dump_cmd.rs`, with `config_plugins`.
+
+Ported: `plugins.enabled` names plus directories under `<profile>/plugins` carrying a
+`plugin.yaml`/`plugin.yml` manifest (name from the manifest or directory) are merged, sorted and
+deduplicated into the `plugins:` line. Evidence:
+`dump_cli::dump_discovers_installed_plugin_manifests`.
+
+Open gaps: plugin versions/source annotations, bundled plugin discovery and catalog provenance.
+
+## Doctor MCP server security
+
+Upstream: `hermes_cli/mcp_security.py::validate_mcp_server_entry` and
+`doctor_config.py::_check_mcp_security` at the pinned commit. Rust: `hermes doctor` in
+`crates/cli/src/dashboard/doctor_cmd.rs` (actually `crates/cli/src/doctor_cmd.rs`).
+
+Ported: each `mcp_servers` entry is checked for known IOC substrings, a shell interpreter with an
+inline `-c`/`-Command` script, OS persistence paths (`authorized_keys`, `.ssh/`, `/etc/sudoers`,
+cron/systemd/rc/shell-rc) and egress tools (`curl`, `wget`, `nc`, `socat`, `/dev/tcp/`), reported
+as failing findings; safe entries report an ok line. Evidence:
+`doctor_cli::mcp_server_security_checks_flag_suspicious_entries`.
+
+Open gaps: wrapper peeling (`env`/`sudo`/`timeout`), exfil-hint correlation, structured argument
+redaction and save/spawn-time enforcement.
+
+## Doctor toolset availability
+
+Upstream: `doctor.py::_check_tool_availability` at the pinned commit. Rust: `hermes doctor` in
+`crates/cli/src/doctor_cmd.rs`.
+
+Ported: `platform_toolsets.<platform>` lists and the root `toolsets` list are checked against the
+native registry plus `hermes-cli`/`hermes`/`connections`; unknown names are failing findings, and
+all-known selections report an ok line. Evidence: `doctor_cli::reports_unknown_toolsets`.
+
+Open gaps: plugin-provided toolsets, platform-specific toolset capability checks and tool schema
+probes.
+
+## Config migration 22 → 23 (curator directory)
+
+Upstream: `hermes_cli/config_migrations.py::_migrate_to_23` at the pinned commit. Rust: `hermes
+config migrate` in `crates/cli/src/config_cmd.rs`.
+
+Ported: for configs below version 23, `logs/curator/` is created for curator runs; the curator and
+`auxiliary.curator` default keys are supplied by the existing schema filling. Evidence:
+`config_cli::migrate_creates_the_curator_logs_directory`.
+
+Open gaps: explicit per-key seed reporting and the rest of the migration ladder.
+
+## Config migration 20 → 21 (plugin opt-in grandfathering)
+
+Upstream: `hermes_cli/config_migrations.py::_migrate_to_21` at the pinned commit. Rust: `hermes
+config migrate` in `crates/cli/src/config_cmd.rs`.
+
+Ported: when `plugins.enabled` is absent for configs below version 21, installed
+`plugins/*/plugin.yaml|yml` manifests are grandfathered into the allow-list unless listed in
+`plugins.disabled`; no installed plugins yields an empty allow-list with the opt-in notice.
+Evidence: `config_cli::migrate_grandfathers_installed_plugins`.
+
+Open gaps: bundled-plugin handling, plugin provenance and the rest of the migration ladder.
+
+## Config migration 40 → 41 (legacy Bot Mode SOUL section)
+
+Upstream: `hermes_cli/config_migrations.py::_migrate_to_41` and
+`bots/roster_probe.py::strip_legacy_protocol` at the pinned commit. Rust: `hermes config migrate`
+in `crates/cli/src/config_cmd.rs`, with `strip_legacy_protocol` and `roster_souls`.
+
+Ported: for configs below version 41, the `## Messaging other agents` section through the next
+`## ` heading (or EOF), plus the blank lines before it, is removed from every roster `SOUL.md`
+(default profile and live named profiles), leaving later headings intact and reporting the
+cleaned profile names. Files without the heading are untouched. Evidence:
+`config_cli::migrate_strips_the_legacy_bot_mode_section_from_roster_souls`.
+
+Open gaps: tombstone/staging-dir filtering in roster enumeration and BOM-preserving rewrites.
+
+## Config migration 13 → 14 (legacy stt.model)
+
+Upstream: `hermes_cli/config_migrations.py::_migrate_to_14` at the pinned commit. Rust: `hermes
+config migrate` in `crates/cli/src/config_cmd.rs`.
+
+Ported: for configs below version 14, a flat `stt.model` moves into `stt.local` when the provider
+is `local`/`local_command` and the value is a known faster-whisper model, or into
+`stt.<provider>` otherwise; an explicit nested `model` is preserved and the flat key is removed.
+Evidence: `config_cli::migrate_moves_legacy_stt_model_to_the_provider_section`.
+
+Open gaps: the remaining migration ladder (24→25 catalog TTL, 30→32 verify-on-stop, 54→55
+left-core) and the post-migration suspicious-MCP disable pass.
+
+## Config stale-default rewrite ladder
+
+Upstream: the `_rewrite_key`/`_rewrite_stale_default` entries in `hermes_cli/config_migrations.py`
+at the pinned commit. Rust: `hermes config migrate` in `crates/cli/src/config_cmd.rs`, with
+`section_value`, `text_section_value` and `write_config_key`.
+
+Ported (only while the raw config still holds the old default; explicit user values are kept):
+`model_catalog.ttl_hours` 24 → 1, `agent.verify_on_stop` missing/`auto` → false and literal true
+→ false, `display.background_process_notifications` `all` → `concise`,
+`delegation.max_iterations` 50 → 250, `delegation.max_concurrent_children` 3 → 10, drop the
+seeded `model_catalog.ttl_hours: 1` unless `ttl_minutes` is explicit, drop
+`cron.model_drift_guard`, `gateway.multiplex_profile_allowlist` and
+`cron.bot_chat_delivery_timeout_seconds`, drop `compression.threshold_tokens: 256000`, and
+`agent.clarify_timeout` 3600 → 90. Evidence:
+`config_cli::migrate_rewrites_the_stale_defaults_ladder` and
+`config_cli::migrate_preserves_explicit_values_on_the_stale_default_ladder`.
+
+Open gaps: 11→12 custom providers, 52→53 browser migration, 54→55 left-core recording, the
+post-migration suspicious-MCP disable pass and per-step failure retries.
+
+## Config post-migration suspicious-MCP disable
+
+Upstream: `hermes_cli/config_migrations.py::disable_suspicious_mcp_servers` at the pinned commit.
+Rust: `hermes config migrate` in `crates/cli/src/config_cmd.rs`, using the shared
+`crates/cli/src/mcp_security.rs` heuristics.
+
+Ported: after the migration ladder, every `mcp_servers` entry flagged by the MCP heuristics is
+marked `enabled: false` with per-issue warnings, keeping the stanza for auditability. The pass
+also runs when the config is already at the latest version. Evidence:
+`config_cli::migrate_disables_suspicious_mcp_servers`.
+
+Open gaps: wrapper peeling, exfil-hint correlation, dot-carrying server names in the document
+writer and save/spawn-time enforcement.
+
+## Config migration 51 → 52 (browser retirement)
+
+Upstream: `hermes_cli/config_migrations_browser.py::migrate_to_52` at the pinned commit. Rust:
+`hermes config migrate` in `crates/cli/src/config_cmd.rs`.
+
+Ported: for configs below version 52, `browser.backend` is dropped (with the off opt-out notice or
+the backend-specific reason) and `browser.extension_control` removed. `AGENT_BROWSER_EXECUTABLE_PATH`,
+`PROFILE`, `ARGS`, `HEADED` and `ENGINE` from the profile `.env` move into `browser.executable_path`,
+`user_data_dir`, `chromium_args`, `headed` and `engine` unless the config value already won; a
+relative profile is pinned to an absolute path with the startup note. Evidence:
+`config_cli::migrate_moves_agent_browser_env_and_drops_the_retired_keys` and
+`config_cli::migrate_keeps_browser_values_that_already_won_over_the_env`.
+
+Open gaps: exact `pm` store roots (approximated), served-profile env routing, tilde/cwd fidelity,
+Camofox left-core recording and deferred startup notices.
+
+## Config migration floor, unversioned gating and step 55
+
+Upstream: `hermes_cli/config.py::run_migrations` and `hermes_cli/config_migrations.py` at the
+pinned commit. Rust: `hermes config migrate` in `crates/cli/src/config_cmd.rs`.
+
+Ported: an explicit `_config_version` below 12 is refused without writing (support-floor
+message); an unversioned config runs only the legacy-key steps (`12, 14, 16, 17, 29, 33, 38, 39,
+42, 43, 46, 50, 51, 52, 56`) and is then stamped; steps 46/50 re-run past their stamp. Missing
+schema defaults are reported, not materialised. Step 54 → 55 records core-era DingTalk/WeCom use
+in `_left_core_used` (platform block enabled, credentials in `extra`/`.env`, selected toolsets, or
+the DingTalk webhook). Evidence: `config_cli::migrate_refuses_configs_below_the_support_floor`,
+`config_cli::migrate_runs_only_legacy_steps_on_an_unversioned_config` and
+`config_cli::migrate_records_labs_platform_use_for_step_55`.
+
+Open gaps: per-step failure retries/stamping (a failed step aborts without a partial stamp),
+merged gateway config for platform use, and interactive required-key prompts.
+
+## Config migration 11 → 12 (custom providers)
+
+Upstream: `hermes_cli/config_migrations.py::_migrate_to_12` plus
+`hermes_cli/config_providers.py::_custom_provider_entry_to_provider_config` at the pinned commit.
+Rust: `hermes config migrate` in `crates/cli/src/config_cmd.rs`, with
+`legacy_custom_provider_to_provider`.
+
+Ported: the legacy `custom_providers` list becomes `providers:` entries keyed by the kebab-case
+display name (or URL hostname, or `endpoint-<n>`), with collision suffixes; camelCase aliases map
+to snake_case, `api_mode`/`transport` canonicalizes, models (list or mapping) and headers normalize,
+`context_length`/`rate_limit_delay`/`discover_models`/`extra_body`/SSL/capabilities carry over,
+`api_key` `no-key` placeholders drop, an empty display name drops `name`, and the legacy list is
+removed. Evidence: `config_cli::migrate_converts_custom_providers_to_the_providers_section`.
+
+Open gaps: unknown-key/camelCase warnings, `gemini_api` passthrough, URL-parse edge cases and the
+54→55 left-core recording.
+
+## Plugins list/show/enable/disable
+
+Upstream: `hermes_cli/plugins_cmd.py` (`_discover_all_plugins`, `_scan_level`,
+`_plugin_status`) and `hermes_cli/plugins_cmd_listing.py` (`cmd_list`, `cmd_show`) at the pinned
+commit. Rust: `hermes plugins` in `crates/cli/src/plugins_cmd.rs`.
+
+Ported: discovery scans `plugins/` at depth 0 (skipping `memory`, `context_engine`,
+`computer_use`, `model-providers`, `config_backends`) and one nested level, reading `plugin.yaml`/
+`plugin.yml` or portable `plugin.json`; keys are the manifest name at the top level and
+`<dir>/<child>` for nested plugins. Status resolves `plugins.disabled` first, then
+`plugins.enabled`, matching key, manifest name and bare leaf. `list` renders a table, `--plain` and
+`--json`, with `--enabled`, `--user` and `--no-bundled` filters; `show` prints name, version,
+description, status, source, key, emits/listens and the declared settings count; `enable`/`disable`
+move the canonical key between the two selection lists. Evidence:
+`plugins_cli::plugins_list_reports_status_version_and_source`,
+`plugins_cli::plugins_show_reports_key_emits_and_settings`,
+`plugins_cli::plugins_enable_and_disable_update_the_selection`,
+`plugins_cli::plugins_config_prints_declared_settings_without_a_terminal` and
+`plugins_cli::plugins_capabilities_report_declared_grants_and_legacy_keys` and
+`plugins_cli::plugins_auto_update_shows_and_sets_the_flag` and
+`plugins_cli::plugins_remove_deletes_the_tree_and_clears_the_selection` and
+`plugins_cli::plugins_idle_tasks_list_pause_and_resume` and
+`plugins_cli::plugins_validate_reports_manifest_checks` and
+`plugins_cli::plugins_pack_export_pins_git_plugins_and_warns_on_local_ones` and
+`plugins_cli::plugins_pack_show_reviews_a_pack_and_rejects_invalid_entries`.
+
+`config` (aliases `configure`/`settings`) prints each `config_schema` field with its current
+`plugins.entries.<id>.settings` value or default, secret env presence (never the value), declared
+`requires_env` entries and the storage location; without fields it reports that the plugin has no
+settings.
+
+`capabilities` prints declared manifest capabilities (dropping unknown ids) against
+`plugins.entries.<id>.granted_capabilities`, marks deprecated legacy `allow_*` gates, and shows
+extra grants not declared in the manifest; a named plugin without capabilities reports
+`declared: (none)`.
+
+`auto-update` (alias `autoupdate`) reads `plugins.auto_apply` and `plugins.auto_update_check_hours`
+(default 24), prints the state and interval, and writes `plugins.auto_apply` for `on`/`off`,
+clearing `plugin-update-checks/last-run` when enabled so the gateway checks on its next tick.
+
+`remove` (aliases `rm`/`uninstall`) resolves a manifest name, key or unique leaf, unlinks a
+top-level symlink without touching its target, otherwise deletes the plugin tree, and clears the
+key/name/leaf aliases from `plugins.enabled`/`plugins.disabled` plus `plugins.entries.<key>`.
+
+`idle-tasks` reads `<profile>/plugin-data/*/idle-tasks/*.json`, fills missing state fields, lists
+`plugin:task  status  runs=…  last=…  next=…` (computing the next due time from `last_run_at` plus
+`interval_hours`) with the last summary/error, filters by plugin, and writes `paused` for
+`--pause`/`--resume`.
+
+`validate` checks a plugin directory's manifest parse and required fields, `requires_hermes`
+spec syntax, `config_schema` types/required flags, `requires_env` UPPER_SNAKE entries, known
+capability ids and a loadable entry (`__init__.py`, `desktop/plugin.js`, `plugin.json` or
+`provides_locales` + `locales/`), printing plain checks or a JSON report and exiting non-zero on
+failure.
+
+`pack export` emits a `hermes-pack.yaml` with the pack name/description/version and one
+`repo`/`ref` entry per top-level plugin that has a `.git` origin remote and a HEAD commit,
+normalizing git/HTTPS URLs to `owner/repo`; `--enabled-only` filters by the selection lists and
+local-only plugins become warning comments instead of entries.
+
+`pack show` parses a local pack, accepts the nested `pack:` form, requires a name and a non-empty
+`plugins` list, validates each entry's `name`/`repo` and exact 40-hex `ref` (plus optional
+`subdir`), refuses reserved (`granted_capabilities`, `allow_*`) and secret-shaped config keys, and
+prints the review table with config seeds, skills and the third-party-code warning.
+
+Open gaps: bundled and entry-point plugins, install/update/remove/search/pack, capability consent
+and admission, dependency resolution, provenance pins, gateway reload hints, toolset toggles, the
+interactive editor and the settings writer.
+
+## Config show compression limits and skill settings
+
+Upstream: `hermes_cli/config_show.py` (`_show_compression_section`, `_show_skill_settings`) at the
+pinned commit. Rust: `hermes config show` in `crates/cli/src/config_cmd.rs`.
+
+Ported: the compression section prints a positive `compression.threshold_tokens` as a thousands-
+separated token cap and the `compression.target_ratio` percentage. Skill config declarations under
+`metadata.hermes.config` in profile `SKILL.md` files are discovered (depth-limited, symlinks
+skipped), deduplicated by key, filtered by `skills.disabled`, and rendered with the stored
+`skills.config.<key>` value or declared default and the owning skill name. Evidence:
+`config_cli::show_reports_compression_limits_and_skill_settings`.
+
+Open gaps: bundled skill roots, platform-compatibility filtering, `~`/`$HOME` path expansion in
+skill defaults, the managed-scope banner and the install path line.
+
+## Sessions bulk export with age filter and manifest
+
+Upstream: `hermes_cli/sessions_cmd.py::_cmd_export`/`_export_markdown` and
+`hermes_cli/session_export_md.py::append_manifest_entry` at the pinned commit. Rust:
+`hermes sessions export` in `crates/cli/src/main.rs`.
+
+Ported: without `--session-id`, `--format md|qmd` requires at least one filter, accepts
+`--older-than` (bare days or `s`/`m`/`h`/`d`/`w` durations), `--newer-than`, `--before`/`--after`
+(durations or ISO dates), `--source` and `--title`, previews candidates with `--dry-run`, writes
+`<id>.<ext>` into the output directory (default `sessions/exports/`), skips existing files unless
+`--force`, and appends `manifest.jsonl` entries carrying session id, path, format, message count,
+SHA256 and export time. Other formats still require `--session-id`. Evidence:
+`sessions_export::bulk_markdown_export_filters_by_age_and_writes_a_manifest` and
+`sessions_export::bulk_export_supports_dry_run_and_time_filters` and
+`sessions_export::qmd_export_deletes_the_session_after_verification`.
+
+Single-session qmd exports accept `--delete-after-verified --yes`: the digest and identity lines
+are verified and only then are the session's rows deleted; md deletion verification is not ported.
+
+Open gaps: `--upload`, `--delete-after-verified`, lineage export, other filters, title-slug
+filenames and the 200-row listing bound.
+
+## Checkpoints status and clear
+
+Upstream: `hermes_cli/checkpoints.py` and `agent/checkpoints/maintenance.py::store_status`/
+`clear_all`/`clear_legacy` at the pinned commit. Rust: `hermes checkpoints` in
+`crates/cli/src/checkpoints_cmd.rs`.
+
+Ported: bare `checkpoints` (and `status`/`list`) reports the profile's checkpoint base, total and
+store/legacy sizes, project count and up to `--limit` projects with workdir, commit count from
+`refs/hermes/<hash>`, last-touch age and live/orphan state, plus legacy archive names/sizes.
+`clear --force` deletes the whole base and `clear-legacy --force` deletes `legacy-*` archives,
+reporting reclaimed bytes; without `--force` both abort. `prune` deletes orphan projects (missing
+workdir; previewed and aborted unless `--force`, or skipped with `--keep-orphans`), stale projects
+older than `--retention-days`, and old `legacy-*` archives, deleting `refs/hermes/<hash>`, indexes
+and metadata and reporting scanned/orphan/stale/error counts and reclaimed bytes. Evidence:
+`checkpoints_cli::checkpoints_status_reports_projects_and_legacy_archives` and
+`checkpoints_cli::checkpoints_clear_legacy_and_clear_require_confirmation` and
+`checkpoints_cli::checkpoints_prune_removes_orphans_stale_projects_and_old_archives`.
+
+Open gaps: `prune`/GC retention and size caps, pre-v2 shadow repo handling, orphan confirmation
+binding and interactive prompts.
+
+## xAI retirement migration
+
+Upstream: `hermes_cli/xai_retirement.py` and `hermes_cli/migrate.py::cmd_migrate_xai` at the
+pinned commit. Rust: `hermes migrate xai` in `crates/cli/src/migrate_xai.rs`.
+
+Ported: scans `principal.model`, `model.default`, scalar `model`, `auxiliary.<slot>.model`,
+`delegation.model`, `tts.xai.model` and `plugins.image_gen.xai.model` for the eight retired
+grok models (stripping `x-ai/`/`xai/` prefixes), reports each slot with its replacement and the
+non-reasoning `reasoning_effort: none`, dry-runs by default, and with `--apply` rewrites the
+present slots and sets the effort on the slot's parent mapping, backing up `config.yaml` under
+`backups/config/` unless `--no-backup`. Evidence:
+`migrate_cli::migrate_xai_dry_run_reports_and_apply_rewrites_with_a_backup`.
+
+Open gaps: agent-import migration (`hermes migrate <agent>`), `migrate relay`, and
+principal/scalar-parent effort placement.
+
+## Config migration floor, unversioned gating and step 55
+
+Upstream: `hermes_cli/config_migrations.py::run_migrations` and `_migrate_to_55` at the pinned
+commit. Rust: `hermes config migrate` in `crates/cli/src/config_cmd.rs`.
+
+Ported: an explicit `_config_version` below 12 is refused without a write (support-floor notice);
+a config without `_config_version` runs only the legacy-key steps (12, 14, 16, 17, 29, 33, 38, 39,
+42, 43, 46, 50, 51, 52, 56) and then stamps the latest version. Steps 46 and 50 re-run past their
+stamp. Step 54 → 55 records `_left_core_used` for DingTalk and WeCom/WeCom-callback use (platform
+block, credentials or toolsets) so the Labs plugin install can run later. Evidence:
+`config_cli::migrate_refuses_configs_below_the_support_floor`,
+`config_cli::migrate_runs_only_legacy_steps_on_an_unversioned_config` and
+`config_cli::migrate_records_labs_platform_use_for_step_55`.
+
+Open gaps: per-step failure stamping (a failing step aborts the write instead of stamping the
+previous version), exact merged gateway-config/platform predicates and Labs install itself.
+
+## Sessions inventory edge cases
+
+Upstream: the persistence session inventory and export paths at the pinned commit. Rust:
+`hermes_sqlite::{lookup_session_target,list_sessions_filtered,session_stats,skill_scaffolded_sessions}`
+and `hermes sessions` in `crates/cli/src/main.rs`.
+
+Ported: metadata-only sessions resolve (exact, title and prefix over messages plus metadata) and
+open for delete/rename/pin/archive/export; archived rows are hidden from listings unless pinned;
+NULL sources count as `cli` in `--source cli` and stats; archive/prune/pinned scans accept up to
+100,000 rows; markdown exports use the QMD renderer's frontmatter and SHA256 block; qmd/md exports
+refuse an existing file without `--force`; export paths with spaces work; retitle-skills reads only
+the first active user message. Evidence:
+`sessions_list::{hides_archived_rows_keeps_pins_and_counts_null_sources_as_cli}`,
+`sessions_delete::deletes_a_metadata_only_session`,
+`sessions_prune::prunes_more_than_two_hundred_candidates`,
+`sessions_export::md_export_has_frontmatter_and_qmd_refuses_overwrite_and_paths_with_spaces` and
+`sessions_retitle::ignores_skill_scaffolds_after_the_first_user_message`.
+
+Open gaps: compression-lineage projection, WAL-active writer detection beyond refusing sidecars,
+and routing/media cleanup.
+
+## Sessions CR fixes
+
+Upstream: `hermes_cli/sessions_cmd.py`, `persistence/sqlite/conversation/_store/sessions.py`
+and `hermes_cli/session_export_md.py` at the pinned commit. Rust: `crates/sqlite/src/lib.rs`
+and `crates/cli/src/main.rs`.
+
+Ported: metadata-only sessions resolve by id/title/prefix and open for delete/rename/pin/archive/
+export; `sessions list` hides archived rows (pinned archived rows remain, `--all` brings back
+automated/empty but not archived); NULL-source native rows match `--source cli` and count as
+`cli` in stats; archive/prune/pinned candidate scans are unbounded while `sessions list` keeps
+its 200-row page cap; Markdown exports carry frontmatter and the verification SHA256; single
+md/qmd exports refuse an existing file unless `--force`; paths with spaces work; `retitle-skills`
+only considers the first active user message. Evidence:
+`sessions_list::{archived_rows_hide_but_pinned_archived_and_null_source_rows_remain,
+hides_archived_rows_keeps_pins_and_counts_null_sources_as_cli}`,
+`sessions_delete::deletes_a_metadata_only_session`,
+`sessions_prune::{archived_sessions_are_excluded_unless_requested,
+prunes_more_than_two_hundred_candidates}`,
+`sessions_export::md_export_has_frontmatter_and_qmd_refuses_overwrite_and_paths_with_spaces` and
+`sessions_retitle::ignores_skill_scaffolds_after_the_first_user_message`.
+
+Open gaps: lineage projection/pagination, live-writer sidecar detection (reads still refuse any
+sidecar), and md delete-after-verified verification.
+
+## Sessions inventory edge cases
+
+Upstream: the persistence session inventory and export paths at the pinned commit. Rust:
+`hermes_sqlite::{lookup_session_target,list_sessions_filtered,session_stats,skill_scaffolded_sessions}`
+and `hermes sessions` in `crates/cli/src/main.rs`.
+
+Ported: metadata-only sessions resolve and open for delete/rename/pin/archive/export; archived rows
+are hidden from listings unless pinned; NULL sources count as `cli` in `--source cli` and stats;
+archive/prune/pinned scans accept up to 100,000 rows; Markdown exports carry the QMD renderer's
+frontmatter and SHA256 block; qmd/md exports refuse an existing file without `--force`; export
+paths with spaces work; retitle-skills reads only the first active user message. Evidence:
+`sessions_list::hides_archived_rows_keeps_pins_and_counts_null_sources_as_cli`,
+`sessions_delete::deletes_a_metadata_only_session`,
+`sessions_prune::prunes_more_than_two_hundred_candidates`,
+`sessions_export::md_export_has_frontmatter_and_qmd_refuses_overwrite_and_paths_with_spaces` and
+`sessions_retitle::ignores_skill_scaffolds_after_the_first_user_message`.
+
+Open gaps: compression-lineage projection, active-writer detection beyond refusing sidecars, and
+routing/media cleanup.
+
+## Cron manual runs and lifecycle CR fixes
+
+Upstream: `hermes_cli/cron.py::{cron_run,cron_resume,cron_pause,cron_edit,cron_cancel}` and the
+jobs store at the pinned commit. Rust: `crates/cli/src/{cron_run,cron_edit,cron_list}.rs` and
+`crates/sqlite/src/cron_claims.rs`.
+
+Ported: `cron run` accepts paused/disabled jobs and a missing `next_run_at`, then advances
+`last_run_at`, `last_status`, `next_run_at`, state and repeat counts; a failed one-shot keeps its
+occurrence for retry. `cron resume` fills a missing `next_run_at` for once/interval/cron schedules;
+`cron pause` refuses finished jobs; `cron edit` resolves by id/prefix/name, validates timezone and
+grace against the post-edit schedule kind, and clears model/provider/base-url pins with an empty
+value. `cron cancel` releases the exact claim token and records a `cancelled` terminal outcome.
+`jobs.json` writes take a create-new lock. Evidence:
+`cron_run::{runs_paused_jobs_and_jobs_without_next_run_at,
+manual_turn_is_fenced_and_leaves_python_store_unchanged}` and
+`cron_create::{resume_fills_missing_next_run_and_pause_refuses_completed_jobs,
+edit_validates_timezone_and_grace_against_the_new_kind_and_clears_pins}`.
+
+Open gaps: `--pin` still locks the current main model over an existing pin, live-process
+interruption, and stale-lock recovery.
+
+## Approvals, hooks, webhook and MCP CR fixes
+
+Upstream: approvals/hooks/webhook/MCP command paths at the pinned commit. Rust:
+`crates/cli/src/{approvals_cmd,approvals_suggest,hooks_cmd,webhook_cmd,mcp_cmd}.rs` and
+`crates/sqlite/src/lib.rs`.
+
+Ported: `approvals test` reads `HERMES_YOLO_MODE` from the profile `.env`; `approvals suggest`
+filters payloads by message timestamps, parses OpenAI `tool_calls` payloads, and force-redacts URL
+credentials and query secrets. `hooks doctor` resolves `bash /path/script` and `~/script` paths;
+`hooks test` prints parsed JSON output. Webhook updates preserve stored `signature: false` and
+`enabled: false`. `mcp add` refuses suspicious entries, requires `--token` for `--auth header` and
+writes the bearer header; `mcp remove` confirms (or takes `--yes`). Evidence:
+`approvals_test::profile_env_yolo_mode_bypasses_dangerous_patterns`,
+`approvals_suggest::openai_tests::{parses_openai_tool_calls,
+redacts_url_credentials_and_query_secrets}`, `hooks_cli::doctor_checks_shell_wrapped_and_home_scripts`,
+`webhook_cli::update_preserves_false_signature_and_enabled_flags` and
+`mcp_add_remove::{refuses_suspicious_entries_and_writes_header_tokens}`.
+
+Open gaps: approvals deny rules and normalized tracing; hook secret scrubbing/process groups;
+webhook gateway reception; MCP discovery/auth and gateway cleanup.
+
+## Config, doctor and status CR fixes
+
+Upstream: config show/check/set, doctor and status command paths at the pinned commit. Rust:
+`crates/cli/src/{config_cmd,doctor_cmd,status_cmd}.rs`.
+
+Ported: `config show` reads a bare scalar `model:`; `config check` accepts `mcp-*`, `no_mcp` and
+`hermes-<platform>` toolset names; `config set` redirects root `provider`/`base_url` and `api_base`
+into the model section and keeps container-type guards. `doctor` validates model and auxiliary
+provider credentials and `--fix` coerces a scalar `model:` into a model section while migrating
+stale root keys. `status` prints the ESTOP banner and honors `TERMINAL_ENV` for the terminal
+backend. Evidence: `config_cli::{show_reads_a_bare_scalar_model_and_check_accepts_plugin_toolsets,
+set_redirects_root_provider_and_api_base_into_the_model_section}`,
+`doctor_cli::validates_model_provider_credentials_and_coerces_scalar_model` and
+`status_cli::status_shows_estop_and_terminal_env_override`.
+
+`config check` counts only real user options: bookkeeping `_` keys are skipped and a partial
+`moa.presets` map is treated as authoritative. `config set` replaces an empty flow root (`{}`)
+with a block root, so a fresh profile is editable. Evidence:
+`config_cmd::missing_paths_tests::bookkeeping_and_named_preset_maps_are_not_counted_as_missing`,
+`config_cli::{migrate_refuses_an_explicit_version_below_the_floor,unversioned_configs_run_only_legacy_steps_and_are_stamped,migrate_from_v44_adds_connections_and_updates_known_toolsets,migrate_keeps_a_neutral_personality_and_an_auto_summary_provider,config_set_edits_a_flow_style_empty_root}`.
+Open gaps: required-env rows and saved-configuration diagnostics in config check, platform-display
+set guards, doctor OAuth/provider probes, and status PID/lock/OAuth rows.
+
+## MoA, prompt-size, backup and profile CR fixes
+
+Upstream: MoA delete, prompt-size platform selection, quick-backup manifest and profile alias/delete/
+create at the pinned commit. Rust: `crates/cli/src/{moa_cmd,prompt_size,backup_cmd,profile_alias}.rs`
+and profile actions in `crates/cli/src/main.rs`.
+
+Ported: `moa delete` edits only the raw preset mapping and preserves every other preset's settings;
+`prompt-size --platform` resolves that platform's toolsets; quick snapshots write the upstream
+manifest metadata (`id`, `timestamp`, `label`, `file_count`, `total_size`, `files`, `failed_dbs`,
+`oversized_skipped`); profile aliases reject collisions with PATH commands and profile names;
+`profile delete` requires typing the profile name (or `--yes`); `profile create --clone --no-skills`
+is refused. Evidence: `moa_cli::delete_preserves_other_preset_settings`,
+`prompt_size::platform_flag_resolves_that_platforms_toolsets`,
+`backup_cmd::tests::quick_snapshot_copies_files_and_writes_a_manifest`,
+`profile_alias::alias_rejects_a_name_already_on_path`,
+`profile_delete::delete_requires_typing_the_profile_name` and
+`profile_clone::clone_refuses_no_skills`.
+
+Open gaps: interactive MoA configure, prompt section tiers/per-skill tables, full zip backup/restore,
+and profile routing cleanup.
+
+## Insights and provider registry CR fixes
+
+Upstream: insights and the provider registry at the pinned commit. Rust:
+`crates/sqlite/src/insights.rs` and `crates/providers/src/registry.rs`.
+
+Ported: insights filters sessions by `started_at` (not ended-or-started) and excludes reasoning
+tokens from token totals because they are already inside output tokens. Provider aliases include
+`lm-studio`/`lm_studio`, `or` and `claude-oauth`; Meta and Router accept `META_API_KEY`/
+`ROUTER_API_KEY` fallbacks; LM Studio requires no credential; Meta/Router declare Codex Responses
+and xAI declares chat completions. Evidence:
+`insights_cli::filters_by_started_at_and_excludes_reasoning_from_token_totals` and
+`hermes_providers::registry::cr_tests::aliases_and_credential_variants_match_upstream`.
+
+Open gaps: per-model residual reconciliation, live catalogs/picker and plugin-provided providers.
+
+## Session, cron and helper P2 CR fixes
+
+Upstream: session export/import/prune, `session_search`, cron notepad, `skills trust` and
+`bundles` at the pinned commit. Rust: `crates/{cli,sqlite}/src` modules for each.
+
+Ported: session search orders on the real `messages.sequence` (falling back to `id`/`rowid`);
+trace export uses the stored model, git branch and cwd instead of `unknown`/empty; QMD
+`updated_at` follows the last message timestamp; `sessions prune` defaults to 90 days; JSONL
+import decodes invalid UTF-8 lossily instead of dropping lines; `skills trust` reads list and
+comma/newline string forms; `bundles` expands a leading `~` in `HERMES_BUNDLES_DIR`; the cron
+notepad cap is enforced inside one transaction. Evidence:
+`hermes_sqlite::session_search::tests::finds_sessions_and_marks_the_snippet`,
+`sessions_export_trace::trace_uses_session_model_and_git_branch`,
+`sessions_export_qmd::updated_at_uses_the_last_message_time`,
+`sessions_prune::prune_defaults_to_ninety_days`,
+`hermes_cli::sessions_import::utf8_tests::reads_lines_with_invalid_utf8_lossily`,
+`skills_trust::reads_string_form_trusted_dirs` and
+`hermes_sqlite::cron_notepad::tests::a_rejected_set_leaves_the_store_unchanged`.
+
+Open gaps: gateway import, lineage export, upload paths and cron profile-zone timestamps.
+
+## Account usage windows
+
+Upstream: `hermes_cli/subcommands/usage.py`, `agent/account_usage.py` and the `/usage` block at the
+pinned commit. Rust: `hermes usage` in `crates/cli/src/usage_cmd.rs`.
+
+Ported: `usage` resolves the explicit `--provider` or the profile's `model.provider`, fetches
+OpenRouter's `/credits` and `/key` endpoints with the profile/pooled credential (or
+`OPENROUTER_API_KEY`), renders the upstream account block (remaining/used percentages, resets,
+credits balance, API-key usage totals) or the stable JSON document, and exits 1 with one stderr
+line when no credential or endpoint is available. The earlier local token/cost report remains
+under the port-only `--local` flag. Evidence: `usage_account::{account_usage_json_reports_openrouter_credits_and_quota,account_usage_human_block_shows_remaining_percent_and_reset,account_usage_exits_one_without_a_credential,account_usage_names_an_unsupported_provider}`
+and `usage_cli::{usage_reports_totals_and_models,usage_json_and_empty_store}`.
+
+Open gaps: Codex and Anthropic OAuth fetches, banked-reset redemption, plugin usage hooks, cache
+identity slots and billing views.
+
+## Hydrated run controls
+
+Upstream: `/v1/runs/{id}/stop` and `/steer` (`gateway/platforms/api_server_runs.py`) at the pinned
+commit. Rust: `crates/gateway/src/api_server/runs.rs`.
+
+Ported: a run hydrated from the durable store after a restart has no live turn in this process, so
+`stop` answers 409 `run_not_active` instead of marking it stopping, and `steer` answers 409
+`run_not_accepting_steer` instead of queuing text into a queue no turn drains. Evidence:
+`hermes_gateway::api_server::runs::tests::hydrated_runs_refuse_stop_and_steer`.
+
+Open gaps: durable events, session authority behind clarify/resolve-unknown and room-grant
+retention.
+
+## Snapshot and recovery atomicity
+
+Upstream: `hermes_cli/backup.py` quick snapshots and `persistence/sqlite/admin/_recovery.py` at the
+pinned commit. Rust: `hermes_sqlite::{snapshot_database,recover_session_database}`.
+
+Ported: `snapshot_database` builds the `VACUUM INTO` copy beside the destination and renames it
+only after success, so a failed attempt keeps the previous snapshot; a destination equal to the
+source is refused. `recover_session_database` fingerprints the source bundle before and after
+copying its sidecars, refuses a source that changed mid-copy, stages the rebuilt database beside
+its destination and renames it only after the copy commits, so a failure leaves no partial output.
+Evidence: `snapshot_tests::{a_failed_snapshot_keeps_the_existing_destination,a_snapshot_refuses_to_replace_its_source,a_successful_snapshot_replaces_the_destination,a_failed_recovery_leaves_no_output_database}`.
+
+Open gaps: rowid-range salvage, chunked progress, work-dir selection and the recovery verdict.
+
+## Config migration failure stamping
+
+Upstream: `hermes_cli/config.py::migrate_config` and `config_migrations.run_migrations` at the
+pinned commit. Rust: `hermes config migrate` in `crates/cli/src/config_cmd.rs`.
+
+Ported: each ladder step runs in a fallible closure; the first failure prints upstream's warning,
+stops later steps, and limits the stamp to the step before it (`max(current, failed - 1)`), while an
+unversioned config that failed stays unversioned. Evidence:
+`config_cli::{a_failed_step_is_not_stamped_over,an_unversioned_failed_config_stays_unversioned}`.
+
+Open gaps: interactive required-key prompts and upstream's ascending step order.
 
 ## Web tools
 

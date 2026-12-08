@@ -120,7 +120,7 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn render(data: &mut Value, format: &str, redact: bool) -> Result<String> {
+pub(crate) fn render(data: &mut Value, format: &str, redact: bool) -> Result<String> {
     if redact {
         redact_value(data);
     }
@@ -136,7 +136,7 @@ fn render(data: &mut Value, format: &str, redact: bool) -> Result<String> {
     }
 }
 
-fn redact_value(value: &mut Value) {
+pub(crate) fn redact_value(value: &mut Value) {
     match value {
         Value::String(text) => {
             *text = text
@@ -228,6 +228,48 @@ fn escape_html(input: &str) -> String {
             _ => c.to_string(),
         })
         .collect()
+}
+
+/// Markdown prompt-only view: one section per user prompt.
+pub(crate) fn render_prompts_markdown(id: &str, prompts: &[String]) -> String {
+    let mut out = format!("# User prompts for session {id}\n\n");
+    if prompts.is_empty() {
+        out.push_str("_No user prompts found._\n");
+        return out;
+    }
+    for (index, prompt) in prompts.iter().enumerate() {
+        out.push_str(&format!(
+            "## {}. timestamp unavailable\n\n{prompt}\n\n",
+            index + 1
+        ));
+    }
+    out.trim_end().to_owned() + "\n"
+}
+
+/// Standalone HTML prompt-only view: one article per user prompt.
+pub(crate) fn render_prompts_html(id: &str, prompts: &[String]) -> String {
+    let mut out = String::from(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>User prompts</title><style>body{font:16px system-ui;max-width:52rem;margin:2rem auto;padding:0 1rem;color:#222}article{border-bottom:1px solid #ddd;padding:1rem 0}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style></head><body>",
+    );
+    out.push_str("<h1>User prompts for session ");
+    out.push_str(&escape_html(id));
+    out.push_str("</h1>");
+    if prompts.is_empty() {
+        out.push_str("<p><em>No user prompts found.</em></p>");
+    } else {
+        for (index, prompt) in prompts.iter().enumerate() {
+            out.push_str("<article><h2>");
+            out.push_str(&escape_html(&format!(
+                "{}. timestamp unavailable",
+                index + 1
+            )));
+            out.push_str("</h2><pre>");
+            out.push_str(&escape_html(prompt));
+            out.push_str("</pre></article>");
+        }
+    }
+    out.push_str("</body></html>\n");
+    out
 }
 
 #[cfg(test)]

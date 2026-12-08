@@ -34,7 +34,6 @@ fn manual_turn_is_fenced_and_leaves_python_store_unchanged() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     prepare(root, one_shot());
-    let before = fs::read(root.join("cron/jobs.json")).unwrap();
     let fixture = root.join("fixture.json");
     let run = || {
         cli(
@@ -58,10 +57,14 @@ fn manual_turn_is_fenced_and_leaves_python_store_unchanged() {
     assert_eq!(String::from_utf8_lossy(&first.stdout), "done\n");
     assert!(!run().status.success());
     assert!(
-        String::from_utf8_lossy(&cli(root, &["cron", "status", "job"]).stdout)
+        String::from_utf8_lossy(&cli(root, &["cron", "outcome", "job"]).stdout)
             .contains("outcome: succeeded")
     );
-    assert_eq!(before, fs::read(root.join("cron/jobs.json")).unwrap());
+    let stored: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("cron/jobs.json")).unwrap()).unwrap();
+    assert!(stored["jobs"][0]["last_run_at"].is_string(), "{stored}");
+    assert_eq!(stored["jobs"][0]["state"], "completed");
+    assert!(stored["jobs"][0]["next_run_at"].is_null(), "{stored}");
 }
 #[test]
 fn unsupported_jobs_and_unconfirmed_runs_fail_before_claim() {
@@ -111,7 +114,7 @@ fn failed_turn_is_recorded_and_not_replayed() {
     ];
     assert!(!cli(root, &args).status.success());
     assert!(
-        String::from_utf8_lossy(&cli(root, &["cron", "status", "job"]).stdout)
+        String::from_utf8_lossy(&cli(root, &["cron", "outcome", "job"]).stdout)
             .contains("outcome: failed")
     );
     assert!(!cli(root, &args).status.success());
@@ -368,7 +371,6 @@ fn prior_success_unbounded_cron_occurrence_runs() {
     job["last_run_at"] = json!("2030-01-01T12:00:00Z");
     job["repeat"] = json!({"times":null, "completed":2});
     prepare(root, job.clone());
-    let before = fs::read(root.join("cron/jobs.json")).unwrap();
     let fixture = root.join("fixture.json");
     let result = cli(
         root,
@@ -386,7 +388,9 @@ fn prior_success_unbounded_cron_occurrence_runs() {
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
-    assert_eq!(before, fs::read(root.join("cron/jobs.json")).unwrap());
+    let stored: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("cron/jobs.json")).unwrap()).unwrap();
+    assert!(stored["jobs"][0]["last_run_at"].is_string(), "{stored}");
 }
 
 #[test]
@@ -414,7 +418,7 @@ fn status_can_inspect_historical_occurrence_and_disabled_job() {
     disabled["enabled"] = json!(false);
     prepare(root, disabled);
     assert!(
-        String::from_utf8_lossy(&cli(root, &["cron", "status", "job"]).stdout)
+        String::from_utf8_lossy(&cli(root, &["cron", "outcome", "job"]).stdout)
             .contains("outcome: succeeded")
     );
     fs::remove_file(root.join("cron/jobs.json")).unwrap();
@@ -422,7 +426,7 @@ fn status_can_inspect_historical_occurrence_and_disabled_job() {
         root,
         &[
             "cron",
-            "status",
+            "outcome",
             "job",
             "--occurrence",
             "2030-01-01T12:00:00+02:00",
@@ -529,4 +533,84 @@ fn python_previously_successful_unbounded_interval_runs() {
         assert!(!output.status.success(), "accepted {field}");
         assert!(!root.join("sessions.sqlite3").exists());
     }
+}
+
+#[test]
+fn cron_runs_write_agent_log_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    prepare(root, one_shot());
+    let fixture = root.join("fixture.json");
+    let run = cli(
+        root,
+        &[
+            "cron",
+            "run",
+            "job",
+            "--fixture",
+            fixture.to_str().unwrap(),
+            "--confirm-python-scheduler-stopped",
+        ],
+    );
+    assert!(run.status.success());
+    let log = fs::read_to_string(root.join("logs/agent.log")).unwrap();
+    assert!(log.contains("INFO cron session=job run started"), "{log}");
+    assert!(log.contains("INFO cron session=job run committed"), "{log}");
+}
+
+#[test]
+fn failed_cron_runs_log_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    prepare(root, one_shot());
+    let fixture = root.join("fixture.json");
+    fs::write(&fixture, "[]").unwrap();
+    let run = cli(
+        root,
+        &[
+            "cron",
+            "run",
+            "job",
+            "--fixture",
+            fixture.to_str().unwrap(),
+            "--confirm-python-scheduler-stopped",
+        ],
+    );
+    assert!(!run.status.success());
+    let log = fs::read_to_string(root.join("logs/agent.log")).unwrap();
+    assert!(log.contains("ERROR cron session=job run failed"), "{log}");
+}
+
+#[test]
+fn runs_paused_jobs_and_jobs_without_next_run_at() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut job = one_shot();
+    job["enabled"] = json!(false);
+    job["state"] = json!("paused");
+    job["paused_at"] = json!("2026-01-01T00:00:00Z");
+    job["next_run_at"] = serde_json::Value::Null;
+    prepare(root, job);
+    let fixture = root.join("fixture.json");
+    let output = cli(
+        root,
+        &[
+            "cron",
+            "run",
+            "job",
+            "--fixture",
+            fixture.to_str().unwrap(),
+            "--confirm-python-scheduler-stopped",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "done\n");
+    let stored: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("cron/jobs.json")).unwrap()).unwrap();
+    assert!(stored["jobs"][0]["last_run_at"].is_string(), "{stored}");
+    assert_eq!(stored["jobs"][0]["state"], "completed");
 }

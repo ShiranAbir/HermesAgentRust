@@ -311,6 +311,15 @@ async fn a_run_streams_its_events_and_settles_to_a_pollable_record() {
     assert_eq!(accepted["replayed"], false);
     let run_id = accepted["run_id"].as_str().unwrap().to_owned();
     assert!(run_id.starts_with("run_"), "{accepted}");
+    let log = std::fs::read_to_string(
+        gateway
+            ._state
+            .path()
+            .join("profiles/coder/logs/gateway.log"),
+    )
+    .unwrap();
+    assert!(log.contains("INFO gateway session="), "{log}");
+    assert!(log.contains("run created"), "{log}");
 
     let mut response = events(base, &run_id).await;
     assert_eq!(response.status(), reqwest::StatusCode::OK);
@@ -1228,4 +1237,45 @@ async fn a_graceful_shutdown_interrupts_unfinished_runs_durably() {
     let (_second, base) = restart(state.path(), workspace.path()).await;
     assert_interrupted(&base, &run_id, "Gateway shutdown interrupted the run.").await;
     assert_replays(&base, &run_id, "interrupted").await;
+}
+
+#[tokio::test]
+async fn paused_gateway_refuses_new_turns_and_runs() {
+    let gateway = gateway_with(vec![], "").await;
+    std::fs::write(
+        gateway._state.path().join("profiles/coder/ESTOP"),
+        "{\"reason\":\"maintenance\"}",
+    )
+    .unwrap();
+
+    let (status, body) = post(
+        &gateway.base,
+        "/v1/chat/completions",
+        json!({"model": "profile-model", "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("Hermes is paused (maintenance)"),
+        "{message}"
+    );
+
+    let response = create(&gateway.base, &json!({"input": "hi"})).await;
+    assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    let body: Value = response.json().await.unwrap();
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("Hermes is paused (maintenance)"),
+        "{message}"
+    );
+
+    std::fs::remove_file(gateway._state.path().join("profiles/coder/ESTOP")).unwrap();
+    let (status, _) = post(
+        &gateway.base,
+        "/v1/chat/completions",
+        json!({"model": "profile-model", "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_ne!(status, reqwest::StatusCode::SERVICE_UNAVAILABLE);
 }

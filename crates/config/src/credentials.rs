@@ -22,15 +22,16 @@ const LAUNCH_ONLY: [&str; 4] = [
     "HERMES_INSTALL_STATE_DIR",
 ];
 
-/// The key/value pairs a profile's `.env` defines. Debug output never shows values.
+/// The assignments a profile's `.env` defines, in file order so `${VAR}` can see earlier lines.
+/// Debug output never shows values.
 #[derive(Clone, Default)]
 pub struct ProfileEnv {
-    values: HashMap<String, String>,
+    assignments: Vec<(String, String)>,
 }
 
 impl std::fmt::Debug for ProfileEnv {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut names: Vec<_> = self.values.keys().collect();
+        let mut names: Vec<_> = self.assignments.iter().map(|(name, _)| name).collect();
         names.sort();
         f.debug_struct("ProfileEnv").field("keys", &names).finish()
     }
@@ -65,33 +66,183 @@ impl ProfileEnv {
     }
 
     pub fn parse(text: &str) -> Self {
-        let mut values = HashMap::new();
-        for (name, value) in parse_dotenv(text) {
-            if let Some(value) = value
-                && !LAUNCH_ONLY.contains(&name.to_ascii_uppercase().as_str())
-            {
-                values.insert(name, value);
-            }
-        }
-        Self { values }
+        let assignments = parse_dotenv(text)
+            .into_iter()
+            .filter(|(name, value)| {
+                value.is_some() && !LAUNCH_ONLY.contains(&name.to_ascii_uppercase().as_str())
+            })
+            .filter_map(|(name, value)| value.map(|value| (name, value)))
+            .collect();
+        Self { assignments }
     }
 
     #[cfg(test)]
     pub fn has_key(&self, name: &str) -> bool {
-        self.values.contains_key(name)
+        self.assignments.iter().any(|(key, _)| key == name)
     }
 
     /// Resolve `name` as upstream does after a load: a non-blank `.env` value beats the process
     /// value; an empty or absent `.env` assignment falls through to the process environment.
+    /// Values expand `${VAR}` / `${VAR:-default}` against the process environment and the file's
+    /// earlier lines (earlier lines win), as python-dotenv does.
     pub fn resolve(&self, name: &str, process: impl Fn(&str) -> Option<String>) -> Option<String> {
-        let value = self
-            .values
+        let mut resolved: HashMap<String, String> = HashMap::new();
+        for (key, raw) in &self.assignments {
+            let lookup = |name: &str| resolved.get(name).cloned().or_else(|| process(name));
+            resolved.insert(key.clone(), expand_dotenv(raw, &lookup));
+        }
+        let value = resolved
             .get(name)
             .filter(|value| !value.trim().is_empty())
             .cloned()
             .or_else(|| process(name));
         value.map(|value| clean(name, value))
     }
+}
+
+/// Expand python-dotenv references: `${VAR}`, `${VAR:-default}`, `${VAR-default}`, bare `$VAR`,
+/// and the `\$` escape. A missing variable without a default expands to an empty string.
+fn expand_dotenv(raw: &str, lookup: &impl Fn(&str) -> Option<String>) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out = String::new();
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] == '\\' && chars.get(index + 1) == Some(&'$') {
+            out.push('$');
+            index += 2;
+            continue;
+        }
+        if chars[index] != '$' {
+            out.push(chars[index]);
+            index += 1;
+            continue;
+        }
+        if chars.get(index + 1) == Some(&'{') {
+            let mut end = index + 2;
+            while end < chars.len() && chars[end] != '}' {
+                end += 1;
+            }
+            if end == chars.len() {
+                out.push('$');
+                index += 1;
+                continue;
+            }
+            let body: String = chars[index + 2..end].iter().collect();
+            out.push_str(&resolve_reference(&body, lookup));
+            index = end + 1;
+            continue;
+        }
+        let mut end = index + 1;
+        while end < chars.len() && (chars[end].is_ascii_alphanumeric() || chars[end] == '_') {
+            end += 1;
+        }
+        if end == index + 1 {
+            out.push('$');
+            index += 1;
+            continue;
+        }
+        let name: String = chars[index + 1..end].iter().collect();
+        out.push_str(&lookup(&name).unwrap_or_default());
+        index = end;
+    }
+    out
+}
+
+/// Resolve one `${...}` body: `${VAR}` (missing is empty), `${VAR:-default}` (missing or empty
+/// takes the default) and `${VAR-default}` (only missing takes it).
+fn resolve_reference(body: &str, lookup: &impl Fn(&str) -> Option<String>) -> String {
+    if let Some((name, default)) = body.split_once(":-") {
+        return lookup(name.trim())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| default.to_owned());
+    }
+    if let Some((name, default)) = body.split_once('-') {
+        return lookup(name.trim()).unwrap_or_else(|| default.to_owned());
+    }
+    lookup(body.trim()).unwrap_or_default()
+}
+
+/// Recursively expand `${VAR}` / `${env:VAR}` in string values, as upstream `_expand_env_vars`.
+/// Keys and non-strings are untouched; unresolved or non-env secret references stay verbatim.
+pub fn expand_env_refs(
+    value: &serde_json::Value,
+    lookup: impl Fn(&str) -> Option<String> + Copy,
+) -> serde_json::Value {
+    match value {
+        serde_json::Value::String(text) => {
+            serde_json::Value::String(expand_config_refs(text, lookup))
+        }
+        serde_json::Value::Array(items) => serde_json::Value::Array(
+            items
+                .iter()
+                .map(|item| expand_env_refs(item, lookup))
+                .collect(),
+        ),
+        serde_json::Value::Object(map) => serde_json::Value::Object(
+            map.iter()
+                .map(|(key, item)| (key.clone(), expand_env_refs(item, lookup)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn expand_config_refs(text: &str, lookup: impl Fn(&str) -> Option<String> + Copy) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] == '$' && chars.get(index + 1) == Some(&'{') {
+            let mut end = index + 2;
+            while end < chars.len() && chars[end] != '}' {
+                end += 1;
+            }
+            if end == chars.len() {
+                out.push('$');
+                index += 1;
+                continue;
+            }
+            let body: String = chars[index + 2..end].iter().collect();
+            let trimmed = body.trim();
+            let name = if let Some(name) = trimmed.strip_prefix("env:") {
+                Some(name.trim()).filter(|name| !name.is_empty())
+            } else if is_non_env_secret_ref(trimmed) {
+                None
+            } else {
+                Some(trimmed)
+            };
+            match name.and_then(|name| lookup(name).filter(|value| !value.is_empty())) {
+                Some(value) => out.push_str(&value),
+                None => {
+                    out.push_str(&text[index..=end]);
+                }
+            }
+            index = end + 1;
+            continue;
+        }
+        out.push(chars[index]);
+        index += 1;
+    }
+    out
+}
+
+/// A `source:NAME` body other than `env:` is an external secret source this resolver cannot read.
+fn is_non_env_secret_ref(body: &str) -> bool {
+    if !body.contains(':') {
+        return false;
+    }
+    let mut chars = body.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_lowercase() {
+        return false;
+    }
+    body.split_once(':').is_some_and(|(source, _)| {
+        source
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+    })
 }
 
 /// Upstream strips non-ASCII from credential-named variables, since they become HTTP headers.
@@ -348,7 +499,7 @@ mod tests {
     fn parser_handles_dotenv_syntax_and_skips_malformed_lines() {
         let text = "\u{feff}# comment\nexport A=1\nB = two # trailing\nC=\"x\\ny\"\nE=\"multi\nline\"\n=nokey\nBARE\nF=a#b\nG=\"unterminated\n";
         let env = ProfileEnv::parse(text);
-        let get = |k: &str| env.values.get(k).cloned();
+        let get = |k: &str| env.resolve(k, proc(&[]));
         assert_eq!(get("A").as_deref(), Some("1"));
         assert_eq!(get("B").as_deref(), Some("two"));
         assert_eq!(get("C").as_deref(), Some("x\ny"));
@@ -357,6 +508,117 @@ mod tests {
         assert!(!env.has_key("BARE"));
         assert!(!env.has_key("G"));
         assert!(!env.has_key(""));
+    }
+
+    #[test]
+    fn empty_reference_values_take_the_colon_default() {
+        let env = ProfileEnv::parse("EMPTY=\nD=${EMPTY:-fallback}\nE=${EMPTY-fallback}\n");
+        let process = proc(&[]);
+        assert_eq!(env.resolve("D", &process), Some("fallback".into()));
+        assert_eq!(env.resolve("E", &process), None);
+    }
+
+    #[test]
+    fn dotenv_values_expand_references_in_file_order() {
+        let env = ProfileEnv::parse(
+            "BASE=file-base\nTOKEN=${BASE}-suffix\nBARE=$BASE\nESCAPED=\\${BASE}\n",
+        );
+        let process = proc(&[("BASE", "shell-base")]);
+        assert_eq!(
+            env.resolve("TOKEN", &process),
+            Some("file-base-suffix".into())
+        );
+        assert_eq!(env.resolve("BARE", &process), Some("file-base".into()));
+        assert_eq!(env.resolve("ESCAPED", &process), Some("${BASE}".into()));
+    }
+
+    #[test]
+    fn dotenv_references_fall_back_to_the_process_and_defaults() {
+        let env = ProfileEnv::parse(
+            "FROM_SHELL=${SHELL_VAR}\nMISSING=${UNSET}\nDEFAULTED=${UNSET:-fallback}\nUNSET_DEFAULT=${UNSET-fallback}\nEMPTY=\nEMPTY_DEFAULT=${EMPTY:-fallback}\n",
+        );
+        let process = proc(&[("SHELL_VAR", "shell-value")]);
+        assert_eq!(
+            env.resolve("FROM_SHELL", &process),
+            Some("shell-value".into())
+        );
+        assert_eq!(env.resolve("MISSING", &process), None);
+        assert_eq!(env.resolve("DEFAULTED", &process), Some("fallback".into()));
+        assert_eq!(
+            env.resolve("UNSET_DEFAULT", &process),
+            Some("fallback".into())
+        );
+        assert_eq!(
+            env.resolve("EMPTY_DEFAULT", &process),
+            Some("fallback".into())
+        );
+    }
+
+    #[test]
+    fn a_dash_default_keeps_an_empty_earlier_value_empty() {
+        let env = ProfileEnv::parse("EMPTY=\nE=${EMPTY-fallback}\n");
+        assert_eq!(env.resolve("E", proc(&[])), None);
+    }
+
+    #[test]
+    fn forward_references_see_the_process_not_later_lines() {
+        let env = ProfileEnv::parse("EARLY=${LATER}\nLATER=file\n");
+        assert_eq!(
+            env.resolve("EARLY", proc(&[("LATER", "shell")])),
+            Some("shell".into())
+        );
+        assert_eq!(env.resolve("LATER", proc(&[])), Some("file".into()));
+    }
+
+    #[test]
+    fn config_refs_expand_env_and_leave_unresolved_or_non_env_sources() {
+        use serde_json::json;
+        let value = json!({
+            "model": {"default": "${MODEL}", "base_url": "${env:BASE}/v1"},
+            "list": ["${MISSING}", "${bitwarden:KEY}", "plain"],
+            "number": 3
+        });
+        let lookup = |name: &str| match name {
+            "MODEL" => Some("m".to_owned()),
+            "BASE" => Some("http://example".to_owned()),
+            _ => None,
+        };
+        let expanded = expand_env_refs(&value, lookup);
+        assert_eq!(expanded["model"]["default"], "m");
+        assert_eq!(expanded["model"]["base_url"], "http://example/v1");
+        assert_eq!(expanded["list"][0], "${MISSING}");
+        assert_eq!(expanded["list"][1], "${bitwarden:KEY}");
+        assert_eq!(expanded["list"][2], "plain");
+        assert_eq!(expanded["number"], 3);
+    }
+
+    #[test]
+    fn credential_values_lose_non_ascii_after_interpolation() {
+        let env = ProfileEnv::parse("BASE=ab\u{200b}cd\nMY_API_KEY=${BASE}\n");
+        assert_eq!(env.resolve("MY_API_KEY", proc(&[])), Some("abcd".into()));
+    }
+
+    #[test]
+    fn config_refs_expand_env_and_keep_unknown_and_non_env_refs() {
+        let lookup = |name: &str| match name {
+            "MODEL" => Some("m1".to_owned()),
+            "DIR" => Some("/srv".to_owned()),
+            _ => None,
+        };
+        let value = serde_json::json!({
+            "model": {"default": "${MODEL}", "base_url": "${env:DIR}/v1"},
+            "missing": "${MISSING}",
+            "external": "${bitwarden:KEY}",
+            "number": 1,
+            "list": ["${MODEL}"]
+        });
+        let expanded = expand_env_refs(&value, lookup);
+        assert_eq!(expanded["model"]["default"], "m1");
+        assert_eq!(expanded["model"]["base_url"], "/srv/v1");
+        assert_eq!(expanded["missing"], "${MISSING}");
+        assert_eq!(expanded["external"], "${bitwarden:KEY}");
+        assert_eq!(expanded["number"], 1);
+        assert_eq!(expanded["list"][0], "m1");
     }
 
     #[test]

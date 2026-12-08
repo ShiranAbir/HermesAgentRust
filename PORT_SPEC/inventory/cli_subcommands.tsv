@@ -1,70 +1,70 @@
 id	kind	upstream_source	status	port_ref	notes
 cli-alias:connectors ls	cli_alias	hermes_cli/subcommands/connectors.py	none		alias of connectors list; upstream hermes_cli/subcommands/connectors.py; needs agent runtime/CLI infra
-cli-alias:cron add	cli_alias	hermes_cli/subcommands/cron.py	none		alias of cron create; upstream hermes_cli/subcommands/cron.py; needs scheduler crate
-cli-alias:cron delete	cli_alias	hermes_cli/subcommands/cron.py	none		alias of cron remove; upstream hermes_cli/subcommands/cron.py; needs scheduler crate
-cli-alias:cron history	cli_alias	hermes_cli/subcommands/cron.py	none		alias of cron runs; upstream hermes_cli/subcommands/cron.py; needs scheduler crate
-cli-alias:cron rm	cli_alias	hermes_cli/subcommands/cron.py	none		alias of cron remove; upstream hermes_cli/subcommands/cron.py; needs scheduler crate
-cli-alias:fallback ls	cli_alias	hermes_cli/subcommands/fallback.py	none		alias of fallback list; upstream hermes_cli/subcommands/fallback.py; needs providers fallback chains
-cli-alias:fallback rm	cli_alias	hermes_cli/subcommands/fallback.py	none		alias of fallback remove; upstream hermes_cli/subcommands/fallback.py; needs providers fallback chains
+cli-alias:cron add	cli_alias	hermes_cli/subcommands/cron.py	partial	crates/cli/src/main.rs	visible alias of cron create
+cli-alias:cron delete	cli_alias	hermes_cli/subcommands/cron.py	partial	crates/cli/src/main.rs	visible alias of cron remove
+cli-alias:cron history	cli_alias	hermes_cli/subcommands/cron.py	partial	crates/cli/src/main.rs	visible alias of cron runs
+cli-alias:cron rm	cli_alias	hermes_cli/subcommands/cron.py	partial	crates/cli/src/main.rs	visible alias of cron remove
+cli-alias:fallback ls	cli_alias	hermes_cli/subcommands/fallback.py	partial	crates/cli/src/main.rs	visible alias of fallback list
+cli-alias:fallback rm	cli_alias	hermes_cli/subcommands/fallback.py	partial	crates/cli/src/main.rs	visible alias of fallback remove
 cli-alias:gui	cli_alias	hermes_cli/subcommands/gui.py	none		alias of desktop; upstream hermes_cli/subcommands/gui.py; needs desktop client
-cli-alias:hooks ls	cli_alias	hermes_cli/subcommands/hooks.py	none		alias of hooks list; upstream hermes_cli/subcommands/hooks.py; needs agent runtime/CLI infra
-cli-alias:hooks remove	cli_alias	hermes_cli/subcommands/hooks.py	none		alias of hooks revoke; upstream hermes_cli/subcommands/hooks.py; needs agent runtime/CLI infra
-cli-alias:hooks rm	cli_alias	hermes_cli/subcommands/hooks.py	none		alias of hooks revoke; upstream hermes_cli/subcommands/hooks.py; needs agent runtime/CLI infra
+cli-alias:hooks ls	cli_alias	hermes_cli/subcommands/hooks.py	partial	crates/cli/src/main.rs	visible alias of hooks list
+cli-alias:hooks remove	cli_alias	hermes_cli/subcommands/hooks.py	partial	crates/cli/src/main.rs	visible alias of hooks revoke
+cli-alias:hooks rm	cli_alias	hermes_cli/subcommands/hooks.py	partial	crates/cli/src/main.rs	visible alias of hooks revoke
 cli-alias:learning	cli_alias	hermes_cli/subcommands/journey.py	none		alias of journey; upstream hermes_cli/subcommands/journey.py; needs agent runtime/CLI infra
 cli-alias:mcp config	cli_alias	hermes_cli/subcommands/mcp.py	none		alias of mcp configure; upstream hermes_cli/subcommands/mcp.py; needs MCP client in tools crate
-cli-alias:mcp ls	cli_alias	hermes_cli/subcommands/mcp.py	none		alias of mcp list; upstream hermes_cli/subcommands/mcp.py; needs MCP client in tools crate
-cli-alias:mcp rm	cli_alias	hermes_cli/subcommands/mcp.py	none		alias of mcp remove; upstream hermes_cli/subcommands/mcp.py; needs MCP client in tools crate
+cli-alias:mcp ls	cli_alias	hermes_cli/subcommands/mcp.py	partial	crates/cli/src/main.rs	visible alias of mcp list
+cli-alias:mcp rm	cli_alias	hermes_cli/subcommands/mcp.py	partial	crates/cli/src/main.rs	visible alias of mcp remove
 cli-alias:memory-graph	cli_alias	hermes_cli/subcommands/journey.py	none		alias of journey; upstream hermes_cli/subcommands/journey.py; needs agent runtime/CLI infra
-cli-alias:moa config	cli_alias	hermes_cli/subcommands/moa.py	none		alias of moa configure; upstream hermes_cli/subcommands/moa.py; needs agent runtime/CLI infra
-cli-alias:moa ls	cli_alias	hermes_cli/subcommands/moa.py	none		alias of moa list; upstream hermes_cli/subcommands/moa.py; needs agent runtime/CLI infra
-cli-alias:moa rm	cli_alias	hermes_cli/subcommands/moa.py	none		alias of moa delete; upstream hermes_cli/subcommands/moa.py; needs agent runtime/CLI infra
+cli-alias:moa config	cli_alias	hermes_cli/subcommands/moa.py	partial	crates/cli/src/main.rs	visible alias of moa configure (refused until the picker is ported)
+cli-alias:moa ls	cli_alias	hermes_cli/subcommands/moa.py	partial	crates/cli/src/main.rs	visible alias of moa list/delete
+cli-alias:moa rm	cli_alias	hermes_cli/subcommands/moa.py	partial	crates/cli/src/main.rs	visible alias of moa list/delete
 cli-alias:peer ls	cli_alias	hermes_cli/subcommands/peer.py	none		alias of peer list; upstream hermes_cli/subcommands/peer.py; needs gateway
 cli-alias:peer rm	cli_alias	hermes_cli/subcommands/peer.py	none		alias of peer remove; upstream hermes_cli/subcommands/peer.py; needs gateway
 cli-alias:peer set	cli_alias	hermes_cli/subcommands/peer.py	none		alias of peer add; upstream hermes_cli/subcommands/peer.py; needs gateway
-cli-alias:plugins autoupdate	cli_alias	hermes_cli/subcommands/plugins.py	none		alias of plugins auto-update; upstream hermes_cli/subcommands/plugins.py; needs plugins crate
+cli-alias:plugins autoupdate	cli_alias	hermes_cli/subcommands/plugins.py	partial	crates/cli/src/plugins_cmd.rs	alias of plugins auto-update
 cli-alias:plugins check	cli_alias	hermes_cli/subcommands/plugins.py	none		alias of plugins check-updates; upstream hermes_cli/subcommands/plugins.py; needs plugins crate
-cli-alias:plugins configure	cli_alias	hermes_cli/subcommands/plugins.py	none		alias of plugins config; upstream hermes_cli/subcommands/plugins.py; needs plugins crate
-cli-alias:plugins info	cli_alias	hermes_cli/subcommands/plugins.py	none		alias of plugins show; upstream hermes_cli/subcommands/plugins.py; needs plugins crate
-cli-alias:plugins ls	cli_alias	hermes_cli/subcommands/plugins.py	none		alias of plugins list; upstream hermes_cli/subcommands/plugins.py; needs plugins crate
-cli-alias:plugins rm	cli_alias	hermes_cli/subcommands/plugins.py	none		alias of plugins remove; upstream hermes_cli/subcommands/plugins.py; needs plugins crate
-cli-alias:plugins settings	cli_alias	hermes_cli/subcommands/plugins.py	none		alias of plugins config; upstream hermes_cli/subcommands/plugins.py; needs plugins crate
-cli-alias:plugins uninstall	cli_alias	hermes_cli/subcommands/plugins.py	none		alias of plugins remove; upstream hermes_cli/subcommands/plugins.py; needs plugins crate
+cli-alias:plugins configure	cli_alias	hermes_cli/subcommands/plugins.py	partial	crates/cli/src/plugins_cmd.rs	alias of plugins config
+cli-alias:plugins info	cli_alias	hermes_cli/subcommands/plugins.py	partial	crates/cli/src/plugins_cmd.rs	alias of plugins show
+cli-alias:plugins ls	cli_alias	hermes_cli/subcommands/plugins.py	partial	crates/cli/src/plugins_cmd.rs	alias of plugins list
+cli-alias:plugins rm	cli_alias	hermes_cli/subcommands/plugins.py	partial	crates/cli/src/plugins_cmd.rs	alias of plugins remove
+cli-alias:plugins settings	cli_alias	hermes_cli/subcommands/plugins.py	partial	crates/cli/src/plugins_cmd.rs	alias of plugins config
+cli-alias:plugins uninstall	cli_alias	hermes_cli/subcommands/plugins.py	partial	crates/cli/src/plugins_cmd.rs	alias of plugins remove
 cli-alias:secrets 1password	cli_alias	hermes_cli/subcommands/secrets.py	none		alias of secrets onepassword; upstream hermes_cli/subcommands/secrets.py; needs secret sources
 cli-alias:secrets bw	cli_alias	hermes_cli/subcommands/secrets.py	none		alias of secrets bitwarden; upstream hermes_cli/subcommands/secrets.py; needs secret sources
 cli-alias:secrets op	cli_alias	hermes_cli/subcommands/secrets.py	none		alias of secrets onepassword; upstream hermes_cli/subcommands/secrets.py; needs secret sources
-cli-alias:webhook add	cli_alias	hermes_cli/subcommands/webhook.py	none		alias of webhook subscribe; upstream hermes_cli/subcommands/webhook.py; needs gateway webhooks
-cli-alias:webhook ls	cli_alias	hermes_cli/subcommands/webhook.py	none		alias of webhook list; upstream hermes_cli/subcommands/webhook.py; needs gateway webhooks
-cli-alias:webhook rm	cli_alias	hermes_cli/subcommands/webhook.py	none		alias of webhook remove; upstream hermes_cli/subcommands/webhook.py; needs gateway webhooks
+cli-alias:webhook add	cli_alias	hermes_cli/subcommands/webhook.py	partial	crates/cli/src/main.rs	visible alias of webhook subscribe/list/remove
+cli-alias:webhook ls	cli_alias	hermes_cli/subcommands/webhook.py	partial	crates/cli/src/main.rs	visible alias of webhook subscribe/list/remove
+cli-alias:webhook rm	cli_alias	hermes_cli/subcommands/webhook.py	partial	crates/cli/src/main.rs	visible alias of webhook subscribe/list/remove
 cli-alias:worktree audit	cli_alias	hermes_cli/subcommands/worktree.py	none		alias of worktree list; upstream hermes_cli/subcommands/worktree.py; needs exec/worktree support
 cli-alias:worktree ls	cli_alias	hermes_cli/subcommands/worktree.py	none		alias of worktree list; upstream hermes_cli/subcommands/worktree.py; needs exec/worktree support
 cli:acp	cli_subcommand	hermes_cli/subcommands/acp.py	none		upstream hermes_cli/subcommands/acp.py; needs rpc crate (ACP)
-cli:approvals	cli_subcommand	hermes_cli/subcommands/approvals.py	partial	crates/cli/src/main.rs	
-cli:approvals suggest	cli_subcommand	hermes_cli/subcommands/approvals.py	none		upstream hermes_cli/subcommands/approvals.py; needs approval store (partly ported)
-cli:approvals test	cli_subcommand	hermes_cli/subcommands/approvals.py	none		upstream hermes_cli/subcommands/approvals.py; needs approval store (partly ported)
-cli:auth	cli_subcommand	hermes_cli/subcommands/auth.py	none		upstream hermes_cli/subcommands/auth.py; needs providers auth flows
-cli:auth add	cli_subcommand	hermes_cli/subcommands/auth.py	none		upstream hermes_cli/subcommands/auth.py; needs providers auth flows
-cli:auth disconnect	cli_subcommand	hermes_cli/subcommands/auth.py	none		upstream hermes_cli/subcommands/auth.py; needs providers auth flows
-cli:auth list	cli_subcommand	hermes_cli/subcommands/auth.py	none		upstream hermes_cli/subcommands/auth.py; needs providers auth flows
-cli:auth logout	cli_subcommand	hermes_cli/subcommands/auth.py	none		upstream hermes_cli/subcommands/auth.py; needs providers auth flows
-cli:auth priority	cli_subcommand	hermes_cli/subcommands/auth.py	none		upstream hermes_cli/subcommands/auth.py; needs providers auth flows
-cli:auth refresh	cli_subcommand	hermes_cli/subcommands/auth.py	none		upstream hermes_cli/subcommands/auth.py; needs providers auth flows
-cli:auth remove	cli_subcommand	hermes_cli/subcommands/auth.py	none		upstream hermes_cli/subcommands/auth.py; needs providers auth flows
-cli:auth reset	cli_subcommand	hermes_cli/subcommands/auth.py	none		upstream hermes_cli/subcommands/auth.py; needs providers auth flows
-cli:auth status	cli_subcommand	hermes_cli/subcommands/auth.py	none		upstream hermes_cli/subcommands/auth.py; needs providers auth flows
-cli:auth upgrade	cli_subcommand	hermes_cli/subcommands/auth.py	none		upstream hermes_cli/subcommands/auth.py; needs providers auth flows
-cli:backup	cli_subcommand	hermes_cli/subcommands/backup.py	partial	crates/cli/src/backup_cmd.rs	quick state snapshots with manifest, staging, labels and pruning; full zip backup and restore remain open
+cli:approvals	cli_subcommand	hermes_cli/subcommands/approvals.py	partial	crates/cli/src/main.rs; crates/cli/src/approvals_suggest.rs	policy/list/import/revoke, test and suggest over local grants/config; upload/delete and deny rules remain open
+cli:approvals suggest	cli_subcommand	hermes_cli/subcommands/approvals.py	partial	crates/cli/src/approvals_suggest.rs	scans terminal calls by message timestamp, parses native and OpenAI tool_calls payloads, force-redacts URL credentials/query secrets, ranks globs and applies selections; home-prefix folding remains open
+cli:approvals test	cli_subcommand	hermes_cli/subcommands/approvals.py	partial	crates/cli/src/approvals_cmd.rs	hardline/dangerous/allowlist verdicts with JSON and profile .env HERMES_YOLO_MODE; user deny rules remain open
+cli:auth	cli_subcommand	hermes_cli/subcommands/auth.py	partial	crates/cli/src/auth_cmd.rs	read-only list/status over auth.json; add/remove/reset/refresh/logout and OAuth flows remain open
+cli:auth add	cli_subcommand	hermes_cli/subcommands/auth.py	partial	crates/cli/src/auth_cmd.rs	manual API-key pool entries with alias canonicalization and --priority; OAuth logins remain open
+cli:auth disconnect	cli_subcommand	hermes_cli/subcommands/auth.py	partial	crates/cli/src/main.rs	reports the unported remote-disconnect path and points to auth logout
+cli:auth list	cli_subcommand	hermes_cli/subcommands/auth.py	partial	crates/cli/src/auth_cmd.rs	provider state and pool labels with exhausted counts and cooldown reset hints; secrets never printed
+cli:auth logout	cli_subcommand	hermes_cli/subcommands/auth.py	partial	crates/cli/src/auth_cmd.rs	clears provider state, active_provider and a matching model.provider/base_url; OAuth revocation, --sub and plugin routing remain open
+cli:auth priority	cli_subcommand	hermes_cli/subcommands/auth.py	partial	crates/cli/src/auth_cmd.rs	moves a credential by 1-based index/id/label and renumbers priorities; provider-specific seed ordering remains open
+cli:auth refresh	cli_subcommand	hermes_cli/subcommands/auth.py	partial	crates/cli/src/auth_cmd.rs	validates pool targets and refuses non-OAuth/ambiguous entries; the actual OAuth refresh remains open
+cli:auth remove	cli_subcommand	hermes_cli/subcommands/auth.py	partial	crates/cli/src/auth_cmd.rs	pool entry removal by zero-based index/id/label with env-source cleanup; external OAuth/login cleanup remains open
+cli:auth reset	cli_subcommand	hermes_cli/subcommands/auth.py	partial	crates/cli/src/auth_cmd.rs	clears exhaustion/error status for all or one pool credential with status_cleared_at; model cooldown kinds remain JSON-null fields
+cli:auth status	cli_subcommand	hermes_cli/subcommands/auth.py	partial	crates/cli/src/auth_cmd.rs	provider state and pool labels with status/error/cooldown counts, without secrets
+cli:auth upgrade	cli_subcommand	hermes_cli/subcommands/auth.py	partial	crates/cli/src/main.rs	reports the unported free-tier upgrade path
+cli:backup	cli_subcommand	hermes_cli/subcommands/backup.py	partial	crates/cli/src/backup_cmd.rs; crates/sqlite/src/lib.rs	quick state snapshot with upstream manifest metadata and atomic destination replacement (source never its own destination); full zip backup/restore remain open
 cli:browse	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
 cli:browser	cli_subcommand	hermes_cli/subcommands/browser.py	none		upstream hermes_cli/subcommands/browser.py; needs browser stack
 cli:browser close-profile	cli_subcommand	hermes_cli/subcommands/browser.py	none		upstream hermes_cli/subcommands/browser.py; needs browser stack
 cli:browser export-signins	cli_subcommand	hermes_cli/subcommands/browser.py	none		upstream hermes_cli/subcommands/browser.py; needs browser stack
-cli:bundles	cli_subcommand	hermes_cli/subcommands/bundles.py	none		upstream hermes_cli/subcommands/bundles.py; needs agent runtime/CLI infra
+cli:bundles	cli_subcommand	hermes_cli/subcommands/bundles.py	partial	crates/cli/src/bundles_cmd.rs	list/show/create/delete/reload over profile skill-bundles YAML with slugify, force overwrite, duplicate-slug collapse and ~ expansion in HERMES_BUNDLES_DIR; invocation and gateway loading remain open
 cli:chat	cli_subcommand	hermes_cli/_parser.py	partial	crates/cli/src/main.rs	
-cli:checkpoints	cli_subcommand	hermes_cli/subcommands/checkpoints.py	none		upstream hermes_cli/subcommands/checkpoints.py; needs agent checkpoints
-cli:clipboard	cli_subcommand	hermes_cli/subcommands/clipboard.py	none		upstream hermes_cli/subcommands/clipboard.py; needs agent runtime/CLI infra
-cli:clipboard image	cli_subcommand	hermes_cli/subcommands/clipboard.py	none		upstream hermes_cli/subcommands/clipboard.py; needs agent runtime/CLI infra
+cli:checkpoints	cli_subcommand	hermes_cli/subcommands/checkpoints.py	partial	crates/cli/src/checkpoints_cmd.rs	status/list with base/store/legacy sizes, project rows and legacy archives; clear and clear-legacy with --force; prune orphan/stale projects and old archives with retention/keep-orphans/force; store GC, size cap, orphan binding and interactive prompts remain open
+cli:clipboard	cli_subcommand	hermes_cli/subcommands/clipboard.py	partial	crates/cli/src/clipboard_cmd.rs	image subcommand; macOS/Windows/WSL extraction and text writes remain open
+cli:clipboard image	cli_subcommand	hermes_cli/subcommands/clipboard.py	partial	crates/cli/src/clipboard_cmd.rs	Wayland/X11 extraction with atomic write, JSON reply and upstream exit codes; macOS/Windows/WSL and PNG normalization remain open
 cli:codex-runtime	cli_subcommand	hermes_cli/subcommands/codex_runtime.py	none		upstream hermes_cli/subcommands/codex_runtime.py; needs providers codex runtime
 cli:codex-runtime migrate	cli_subcommand	hermes_cli/subcommands/codex_runtime.py	none		upstream hermes_cli/subcommands/codex_runtime.py; needs providers codex runtime
-cli:completion	cli_subcommand	hermes_cli/subcommands/completion.py	partial	crates/cli/src/completion.rs	bash/zsh/fish scripts walk the live clap parser, with profile-name completion; the profile directory stays the upstream ~/.hermes/profiles default instead of the selected Rust state directory
+cli:completion	cli_subcommand	hermes_cli/subcommands/completion.py	partial	crates/cli/src/completion.rs	bash/zsh/fish scripts walk the live parser with profile completion under the selected state dir (or ~/.hermes fallback)
 cli:computer-use	cli_subcommand	hermes_cli/subcommands/computer_use.py	none		upstream hermes_cli/subcommands/computer_use.py; needs computer-use backend
 cli:computer-use doctor	cli_subcommand	hermes_cli/subcommands/computer_use.py	none		upstream hermes_cli/subcommands/computer_use.py; needs computer-use backend
 cli:computer-use install	cli_subcommand	hermes_cli/subcommands/computer_use.py	none		upstream hermes_cli/subcommands/computer_use.py; needs computer-use backend
@@ -72,15 +72,15 @@ cli:computer-use permissions	cli_subcommand	hermes_cli/subcommands/computer_use.
 cli:computer-use permissions grant	cli_subcommand	hermes_cli/subcommands/computer_use.py	none		upstream hermes_cli/subcommands/computer_use.py; needs computer-use backend
 cli:computer-use permissions status	cli_subcommand	hermes_cli/subcommands/computer_use.py	none		upstream hermes_cli/subcommands/computer_use.py; needs computer-use backend
 cli:computer-use status	cli_subcommand	hermes_cli/subcommands/computer_use.py	none		upstream hermes_cli/subcommands/computer_use.py; needs computer-use backend
-cli:config	cli_subcommand	hermes_cli/subcommands/config.py	partial	crates/cli/src/config_cmd.rs	parent parser; get/set/unset/path/env-path/show/edit/check ported in crates/cli/src/config_cmd.rs; migrate remains unported
-cli:config check	cli_subcommand	hermes_cli/subcommands/config.py	partial	crates/cli/src/config_cmd.rs	missing optional env + schema keys; config version/diagnostics open
-cli:config edit	cli_subcommand	hermes_cli/subcommands/config.py	partial	crates/cli/src/config_cmd.rs	opens $EDITOR/$VISUAL or nano/vim/vi/code/notepad; fresh-file boilerplate open
+cli:config	cli_subcommand	hermes_cli/subcommands/config.py	partial	crates/cli/src/config_cmd.rs	get/set/unset/path/env-path/show/edit/check/migrate with profile .env ${VAR} interpolation and config-value ${VAR}/${env:VAR} expansion; managed scope, external secret sources and remaining migration details open
+cli:config check	cli_subcommand	hermes_cli/subcommands/config.py	partial	crates/cli/src/config_cmd.rs	version/update status, optional env, missing-option counts skipping bookkeeping keys and moa.presets, unknown toolset diagnostics accepting mcp-*/no_mcp/hermes-* names and stale provider/env ghosts; required-env rows and saved-configuration diagnostics remain open
+cli:config edit	cli_subcommand	hermes_cli/subcommands/config.py	partial	crates/cli/src/config_cmd.rs	seeds a missing config.yaml with bundled defaults, then opens $EDITOR/$VISUAL or nano/vim/vi/code/notepad
 cli:config env-path	cli_subcommand	hermes_cli/subcommands/config.py	partial	crates/cli/src/config_cmd.rs	prints selected profile .env path
 cli:config get	cli_subcommand	hermes_cli/subcommands/config.py	partial	crates/cli/src/config_cmd.rs	DEFAULT_CONFIG merge, escaped-dot/greedy keys, masking and --raw
-cli:config migrate	cli_subcommand	hermes_cli/subcommands/config.py	partial	crates/cli/src/config_cmd.rs	schema fill + version stamp + missing env report; per-version migrations, retired-key removal and interactive required-key prompts open
+cli:config migrate	cli_subcommand	hermes_cli/subcommands/config.py	partial	crates/cli/src/config_cmd.rs	schema fill report (no materialisation) + version stamp + missing env report + floor refusal + unversioned legacy-only gating + v12 floor + unversioned legacy-step gating + 11→12 custom providers + 12→13 env keys + 13→14 stt.model + 15→16 tool progress + 16→17 compression summary + 20→21 plugin grandfathering + 22→23 curator dir + 24→25/30→32/34→37/39→43/46→47/50→53 stale defaults + 28→29 write_approval + 32→33 delegation + 33→34 personality + 37→38 relay + 38→39 bfl + 40→41 SOUL protocol strip + 44→45 connections/curator + 45→46 MCP disabled + 47→48 sandbox images + 48→49 vercel runtime + 49→50 tirith + 51→52 browser + 53→54 prompt cache + 54→55 Labs platform-use recording + 54→55 left-core use + 55→56 MoA advisor + post-pass suspicious-MCP disable; per-step failure stamping (stamp stops before a failed step) and interactive required-key prompts remain open
 cli:config path	cli_subcommand	hermes_cli/subcommands/config.py	partial	crates/cli/src/config_cmd.rs	prints selected profile config.yaml path
-cli:config set	cli_subcommand	hermes_cli/subcommands/config.py	partial	crates/cli/src/config_cmd.rs	nested comment-preserving writer, coercion, shape guards, .env routing, bare model and --force
-cli:config show	cli_subcommand	hermes_cli/subcommands/config.py	partial	crates/cli/src/config_cmd.rs	model/display/terminal/compression/paths summary; exact rendering open
+cli:config set	cli_subcommand	hermes_cli/subcommands/config.py	partial	crates/cli/src/config_cmd.rs	comment-preserving nested writes, bare-model redirection, root provider/base_url and api_base redirection, container-type guards and credential routing; platform-display guards remain open
+cli:config show	cli_subcommand	hermes_cli/subcommands/config.py	partial	crates/cli/src/config_cmd.rs	masked keys, sections, backend details, compression limits, vision overrides, platform state, skill config settings, bare scalar model, stale-env warning and footer; managed banner and install path remain open
 cli:config unset	cli_subcommand	hermes_cli/subcommands/config.py	partial	crates/cli/src/config_cmd.rs	nested leaf removal preserving comments; .env removal for credential-shaped keys
 cli:connectors	cli_subcommand	hermes_cli/subcommands/connectors.py	none		upstream hermes_cli/subcommands/connectors.py; needs agent runtime/CLI infra
 cli:connectors accounts	cli_subcommand	hermes_cli/subcommands/connectors.py	none		upstream hermes_cli/subcommands/connectors.py; needs agent runtime/CLI infra
@@ -90,38 +90,38 @@ cli:connectors list	cli_subcommand	hermes_cli/subcommands/connectors.py	none		up
 cli:connectors rename	cli_subcommand	hermes_cli/subcommands/connectors.py	none		upstream hermes_cli/subcommands/connectors.py; needs agent runtime/CLI infra
 cli:console	cli_subcommand	hermes_cli/subcommands/console.py	none		upstream hermes_cli/subcommands/console.py; needs tui/rpc
 cli:cron	cli_subcommand	hermes_cli/subcommands/cron.py	partial	crates/cli/src/main.rs	
-cli:cron cancel	cli_subcommand	hermes_cli/subcommands/cron.py	none		upstream hermes_cli/subcommands/cron.py; needs scheduler crate
-cli:cron create	cli_subcommand	hermes_cli/subcommands/cron.py	none		upstream hermes_cli/subcommands/cron.py; needs scheduler crate
-cli:cron doctor	cli_subcommand	hermes_cli/subcommands/cron.py	none		upstream hermes_cli/subcommands/cron.py; needs scheduler crate
-cli:cron edit	cli_subcommand	hermes_cli/subcommands/cron.py	none		upstream hermes_cli/subcommands/cron.py; needs scheduler crate
-cli:cron incidents	cli_subcommand	hermes_cli/subcommands/cron.py	none		upstream hermes_cli/subcommands/cron.py; needs scheduler crate
-cli:cron list	cli_subcommand	hermes_cli/subcommands/cron.py	partial	crates/cli/src/main.rs	
-cli:cron notepad	cli_subcommand	hermes_cli/subcommands/cron.py	none		upstream hermes_cli/subcommands/cron.py; needs scheduler crate
-cli:cron pause	cli_subcommand	hermes_cli/subcommands/cron.py	none		upstream hermes_cli/subcommands/cron.py; needs scheduler crate
-cli:cron remove	cli_subcommand	hermes_cli/subcommands/cron.py	none		upstream hermes_cli/subcommands/cron.py; needs scheduler crate
-cli:cron resume	cli_subcommand	hermes_cli/subcommands/cron.py	none		upstream hermes_cli/subcommands/cron.py; needs scheduler crate
-cli:cron run	cli_subcommand	hermes_cli/subcommands/cron.py	partial	crates/cli/src/main.rs	
-cli:cron runs	cli_subcommand	hermes_cli/subcommands/cron.py	none		upstream hermes_cli/subcommands/cron.py; needs scheduler crate
-cli:cron status	cli_subcommand	hermes_cli/subcommands/cron.py	none		upstream hermes_cli/subcommands/cron.py; needs scheduler crate
+cli:cron cancel	cli_subcommand	hermes_cli/subcommands/cron.py	partial	crates/cli/src/main.rs; crates/sqlite/src/cron_claims.rs	token-fenced claim release recording a cancelled terminal outcome and reason; live-process interruption remains open
+cli:cron create	cli_subcommand	hermes_cli/subcommands/cron.py	partial	crates/cli/src/cron_edit.rs	schedules, paused reason, knobs, model pins, skills/script/monitors/workdir/interpreter, continuity/failure-deliver/reasoning; six-field cron and delivery remain open
+cli:cron doctor	cli_subcommand	hermes_cli/subcommands/cron.py	partial	crates/cli/src/cron_doctor.rs	read-only run/delivery/dispatch/next_run/script/workdir/timezone/grace checks with non-zero exit; gateway liveness and incidents remain open
+cli:cron edit	cli_subcommand	hermes_cli/subcommands/cron.py	partial	crates/cli/src/cron_edit.rs	id/prefix/name resolution, prompt/name/delivery/schedule/repeat, post-edit timezone/grace validation, empty pin clearing, skills/script/monitors/workdir/interpreter/continuity/failure-deliver/reasoning
+cli:cron incidents	cli_subcommand	hermes_cli/subcommands/cron.py	partial	crates/cli/src/main.rs; crates/sqlite/src/cron_incidents.rs	failed outcomes create detected incidents; list/state/json and ack close them; error-signature dedup/alerting remain open
+cli:cron list	cli_subcommand	hermes_cli/subcommands/cron.py	partial	crates/cli/src/cron_list.rs; crates/config/src/gateway_pid.rs	job rows with schedule/repeat/deliver/last run/dispatch/execution/warnings plus gateway-liveness/ESTOP warning; runtime-lock and heartbeat liveness remain open
+cli:cron notepad	cli_subcommand	hermes_cli/subcommands/cron.py	partial	crates/cli/src/cron_notepad_cmd.rs; crates/sqlite/src/cron_notepad.rs; crates/cli/src/cron_run.rs	list/get/set/delete with size caps enforced in one transaction and prompt injection; profile-zone timestamps remain open
+cli:cron pause	cli_subcommand	hermes_cli/subcommands/cron.py	partial	crates/cli/src/cron_edit.rs	disables a scheduled job, stamps paused_at/state and refuses a finished job
+cli:cron remove	cli_subcommand	hermes_cli/subcommands/cron.py	partial	crates/cli/src/cron_edit.rs	removes a job by exact id or unique prefix with an atomic store write; pause/resume and delivery remain open
+cli:cron resume	cli_subcommand	hermes_cli/subcommands/cron.py	partial	crates/cli/src/cron_edit.rs	re-enables a paused job or re-arms a completed one-shot with --at/--run-now and fills a missing next_run_at for interval/cron/once schedules; live-run claims remain open
+cli:cron run	cli_subcommand	hermes_cli/subcommands/cron.py	partial	crates/cli/src/main.rs; crates/cli/src/cron_run.rs	manual prompt-only run accepting paused/disabled jobs and a missing next_run_at, advancing last_run_at/next_run_at/state/repeat; delivery and live-process interruption remain open
+cli:cron runs	cli_subcommand	hermes_cli/subcommands/cron.py	partial	crates/cli/src/main.rs; crates/sqlite/src/cron_history.rs	claims, outcomes and cancellations newest-first with job/limit filters; upstream executions-ledger fields remain open
+cli:cron status	cli_subcommand	hermes_cli/subcommands/cron.py	partial	crates/cli/src/cron_status.rs; crates/config/src/gateway_pid.rs	due count, active jobs, earliest next run with overdue warning, late dispatches, ESTOP and gateway pid liveness; ticker heartbeat/runtime locks remain open
 cli:cron tick	cli_subcommand	hermes_cli/subcommands/cron.py	partial	crates/cli/src/main.rs	
 cli:curator	cli_subcommand	hermes_cli/subcommands/curator.py	none		upstream hermes_cli/subcommands/curator.py; needs agent runtime/CLI infra
 cli:dashboard	cli_subcommand	hermes_cli/subcommands/dashboard.py	none		upstream hermes_cli/subcommands/dashboard.py; needs web client + gateway
 cli:dashboard password	cli_subcommand	hermes_cli/subcommands/dashboard.py	none		upstream hermes_cli/subcommands/dashboard.py; needs web client + gateway
 cli:dashboard register	cli_subcommand	hermes_cli/subcommands/dashboard.py	none		upstream hermes_cli/subcommands/dashboard.py; needs web client + gateway
-cli:debug	cli_subcommand	hermes_cli/subcommands/debug.py	none		upstream hermes_cli/subcommands/debug.py; needs agent runtime/CLI infra
-cli:debug delete	cli_subcommand	hermes_cli/subcommands/debug.py	none		upstream hermes_cli/subcommands/debug.py; needs agent runtime/CLI infra
-cli:debug share	cli_subcommand	hermes_cli/subcommands/debug.py	none		upstream hermes_cli/subcommands/debug.py; needs agent runtime/CLI infra
+cli:debug	cli_subcommand	hermes_cli/subcommands/debug.py	partial	crates/cli/src/debug_cmd.rs	share --local prints the dump and redacted log tails; upload and delete remain open
+cli:debug delete	cli_subcommand	hermes_cli/subcommands/debug.py	partial	crates/cli/src/debug_cmd.rs	explicitly refused until paste uploads are ported
+cli:debug share	cli_subcommand	hermes_cli/subcommands/debug.py	partial	crates/cli/src/debug_cmd.rs	local report with dump and redacted log tails; paste/Nous upload remains open
 cli:desktop	cli_subcommand	hermes_cli/subcommands/gui.py	none		upstream hermes_cli/subcommands/gui.py; needs desktop client
-cli:doctor	cli_subcommand	hermes_cli/subcommands/doctor.py	none		upstream hermes_cli/subcommands/doctor.py; needs config+providers diagnostics
-cli:dump	cli_subcommand	hermes_cli/subcommands/dump.py	partial	crates/cli/src/dump_cmd.rs	setup summary, key presence/masking, overrides, cron/skills; gateway status, git provenance and credential-pool keys open
+cli:doctor	cli_subcommand	hermes_cli/subcommands/doctor.py	partial	crates/cli/src/doctor_cmd.rs; crates/config/src/gateway_pid.rs	config/.env, terminal, directory/SOUL, stores, skills, profiles, keys/auth, model/auxiliary credentials, --fix migrations/seed/scalar-model coercion, --ack, external tools, retired models/session_reset, gateway/ESTOP, MCP security and toolsets; advisories/OAuth/supervision remain open
+cli:dump	cli_subcommand	hermes_cli/subcommands/dump.py	partial	crates/cli/src/dump_cmd.rs; crates/cli/src/gateway_status.rs	setup summary with version, env/pool keys, shell-only warnings, gateway port state, env/config platforms and enabled/installed plugins; plugin versions/sources remain open
 cli:egress	cli_subcommand	hermes_cli/subcommands/egress.py	none		upstream hermes_cli/subcommands/egress.py; needs exec crate egress policy
-cli:fallback	cli_subcommand	hermes_cli/subcommands/fallback.py	none		upstream hermes_cli/subcommands/fallback.py; needs providers fallback chains
+cli:fallback	cli_subcommand	hermes_cli/subcommands/fallback.py	partial	crates/cli/src/fallback_cmd.rs	merged/deduped list, numbered-menu remove (rm alias), inline-key check (JSON) and confirmed clear; add picker, live probes and runtime chain remain open
 cli:fallback add	cli_subcommand	hermes_cli/subcommands/fallback.py	none		upstream hermes_cli/subcommands/fallback.py; needs providers fallback chains
-cli:fallback check	cli_subcommand	hermes_cli/subcommands/fallback.py	none		upstream hermes_cli/subcommands/fallback.py; needs providers fallback chains
-cli:fallback clear	cli_subcommand	hermes_cli/subcommands/fallback.py	none		upstream hermes_cli/subcommands/fallback.py; needs providers fallback chains
-cli:fallback list	cli_subcommand	hermes_cli/subcommands/fallback.py	none		upstream hermes_cli/subcommands/fallback.py; needs providers fallback chains
-cli:fallback remove	cli_subcommand	hermes_cli/subcommands/fallback.py	none		upstream hermes_cli/subcommands/fallback.py; needs providers fallback chains
-cli:gateway	cli_subcommand	hermes_cli/subcommands/gateway.py	partial	crates/cli/src/main.rs	
+cli:fallback check	cli_subcommand	hermes_cli/subcommands/fallback.py	partial	crates/cli/src/fallback_cmd.rs	static provider/credential readiness honoring inline api_key and key_env/api_key_env with --json; live inference probes remain open
+cli:fallback clear	cli_subcommand	hermes_cli/subcommands/fallback.py	partial	crates/cli/src/fallback_cmd.rs	prints the chain, asks for confirmation or takes --yes, then removes fallback_providers/fallback_model while preserving other config blocks
+cli:fallback list	cli_subcommand	hermes_cli/subcommands/fallback.py	partial	crates/cli/src/fallback_cmd.rs	merged/deduped fallback_providers + legacy fallback_model chain with numbered entries
+cli:fallback remove	cli_subcommand	hermes_cli/subcommands/fallback.py	partial	crates/cli/src/fallback_cmd.rs	numbered-menu pick (text fallback, rm alias) that folds legacy entries into fallback_providers; curses picker remains open
+cli:gateway	cli_subcommand	hermes_cli/subcommands/gateway.py	partial	crates/cli/src/main.rs; crates/cli/src/gateway_status.rs; crates/config/src/gateway_pid.rs	foreground run, detached start/restart, health/pid status and pid-file stop; service install and topology remain open
 cli:gateway attach	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
 cli:gateway enroll	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
 cli:gateway ensure	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
@@ -130,108 +130,108 @@ cli:gateway list	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream
 cli:gateway migrate	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
 cli:gateway migrate-legacy	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
 cli:gateway restart	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
-cli:gateway run	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
+cli:gateway run	cli_subcommand	hermes_cli/subcommands/gateway.py	partial	crates/cli/src/main.rs; crates/gateway/src/api_server/mod.rs; crates/config/src/gateway_pid.rs	foreground API server bind/serve with graceful shutdown and pid-file lifecycle; /v1/runs stop/steer refuse hydrated runs owned by another process; detached start/restart wrap it
 cli:gateway setup	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
 cli:gateway start	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
-cli:gateway status	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
+cli:gateway status	cli_subcommand	hermes_cli/subcommands/gateway.py	partial	crates/cli/src/gateway_status.rs; crates/config/src/gateway_pid.rs	live pid-file check then configured /health probe; lock scans and multiplexer topology remain open
 cli:gateway stop	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
 cli:gateway tickets	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
 cli:gateway uninstall	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
-cli:hooks	cli_subcommand	hermes_cli/subcommands/hooks.py	none		upstream hermes_cli/subcommands/hooks.py; needs agent runtime/CLI infra
-cli:hooks doctor	cli_subcommand	hermes_cli/subcommands/hooks.py	none		upstream hermes_cli/subcommands/hooks.py; needs agent runtime/CLI infra
-cli:hooks list	cli_subcommand	hermes_cli/subcommands/hooks.py	none		upstream hermes_cli/subcommands/hooks.py; needs agent runtime/CLI infra
-cli:hooks revoke	cli_subcommand	hermes_cli/subcommands/hooks.py	none		upstream hermes_cli/subcommands/hooks.py; needs agent runtime/CLI infra
-cli:hooks test	cli_subcommand	hermes_cli/subcommands/hooks.py	none		upstream hermes_cli/subcommands/hooks.py; needs agent runtime/CLI infra
+cli:hooks	cli_subcommand	hermes_cli/subcommands/hooks.py	partial	crates/cli/src/hooks_cmd.rs	list/revoke/doctor/test with mtime drift and synthetic execution; other events, parsed directives and outbound webhooks remain open
+cli:hooks doctor	cli_subcommand	hermes_cli/subcommands/hooks.py	partial	crates/cli/src/hooks_cmd.rs	script presence/exec/mtime, allowlist, shell-wrapped and ~ paths, JSON smoke test; other events and delivery remain open
+cli:hooks list	cli_subcommand	hermes_cli/subcommands/hooks.py	partial	crates/cli/src/hooks_cmd.rs	groups shell hooks with matcher/timeout/consent/approved-at/drift and lists outbound webhook targets; delivery remains open
+cli:hooks revoke	cli_subcommand	hermes_cli/subcommands/hooks.py	partial	crates/cli/src/hooks_cmd.rs	removes allowlist entries by exact command with an atomic write
+cli:hooks test	cli_subcommand	hermes_cli/subcommands/hooks.py	partial	crates/cli/src/hooks_cmd.rs	fires hooks with synthetic payloads, matchers/timeouts and prints parsed JSON output; secret scrubbing/process groups remain open
 cli:import	cli_subcommand	hermes_cli/subcommands/import_cmd.py	partial	crates/cli/src/main.rs	
-cli:insights	cli_subcommand	hermes_cli/subcommands/insights.py	none		upstream hermes_cli/subcommands/insights.py; needs agent runtime/CLI infra
+cli:insights	cli_subcommand	hermes_cli/subcommands/insights.py	partial	crates/sqlite/src/insights.rs; crates/cli/src/main.rs	day/hour/weekday/streak/cost/token/model/platform/top-session insights filtered by started_at and excluding reasoning tokens from totals; per-model residual reconciliation remains open
 cli:journey	cli_subcommand	hermes_cli/subcommands/journey.py	none		upstream hermes_cli/subcommands/journey.py; needs agent runtime/CLI infra
-cli:login	cli_subcommand	hermes_cli/subcommands/login.py	none		upstream hermes_cli/subcommands/login.py; needs providers auth flows
-cli:logout	cli_subcommand	hermes_cli/subcommands/logout.py	none		upstream hermes_cli/subcommands/logout.py; needs providers auth flows
-cli:logs	cli_subcommand	hermes_cli/subcommands/logs.py	partial	crates/cli/src/logs_cmd.rs	list/tail with level, session, since and component filters plus follow; no log writer yet and root-home update/handoff logs read from the selected profile
+cli:login	cli_subcommand	hermes_cli/subcommands/login.py	partial	crates/cli/src/main.rs	deprecated notice pointing to auth/model/setup; flags accepted and ignored
+cli:logout	cli_subcommand	hermes_cli/subcommands/logout.py	partial	crates/cli/src/main.rs; crates/cli/src/auth_cmd.rs	clears named/active/config provider auth state with friendly missing/no-provider messages; OAuth revocation and config reset remain open
+cli:logs	cli_subcommand	hermes_cli/subcommands/logs.py	partial	crates/cli/src/logs_cmd.rs; crates/gateway/src/logging.rs	list/tail with filters/follow, home logs, chat/cron/tick agent.log and gateway.log writes with size-based rotation; age retention and concurrent-writer locking remain open
 cli:mcp	cli_subcommand	hermes_cli/subcommands/mcp.py	partial	crates/cli/src/main.rs	
-cli:mcp add	cli_subcommand	hermes_cli/subcommands/mcp.py	none		upstream hermes_cli/subcommands/mcp.py; needs MCP client in tools crate
+cli:mcp add	cli_subcommand	hermes_cli/subcommands/mcp.py	partial	crates/cli/src/mcp_cmd.rs	URL/stdio entries with suspicious-entry refusal, header bearer tokens and connect timeouts; discovery/auth flows remain open
 cli:mcp catalog	cli_subcommand	hermes_cli/subcommands/mcp.py	none		upstream hermes_cli/subcommands/mcp.py; needs MCP client in tools crate
 cli:mcp configure	cli_subcommand	hermes_cli/subcommands/mcp.py	none		upstream hermes_cli/subcommands/mcp.py; needs MCP client in tools crate
 cli:mcp install	cli_subcommand	hermes_cli/subcommands/mcp.py	none		upstream hermes_cli/subcommands/mcp.py; needs MCP client in tools crate
-cli:mcp list	cli_subcommand	hermes_cli/subcommands/mcp.py	partial	crates/cli/src/main.rs	
+cli:mcp list	cli_subcommand	hermes_cli/subcommands/mcp.py	partial	crates/cli/src/mcp_list.rs	safe name/transport/tool-filter/enabled summaries without connecting
 cli:mcp login	cli_subcommand	hermes_cli/subcommands/mcp.py	none		upstream hermes_cli/subcommands/mcp.py; needs MCP client in tools crate
 cli:mcp picker	cli_subcommand	hermes_cli/subcommands/mcp.py	none		upstream hermes_cli/subcommands/mcp.py; needs MCP client in tools crate
 cli:mcp reauth	cli_subcommand	hermes_cli/subcommands/mcp.py	none		upstream hermes_cli/subcommands/mcp.py; needs MCP client in tools crate
-cli:mcp remove	cli_subcommand	hermes_cli/subcommands/mcp.py	none		upstream hermes_cli/subcommands/mcp.py; needs MCP client in tools crate
+cli:mcp remove	cli_subcommand	hermes_cli/subcommands/mcp.py	partial	crates/cli/src/mcp_cmd.rs	confirmation prompt/--yes before deleting the named entry; gateway cleanup remains open
 cli:mcp test	cli_subcommand	hermes_cli/subcommands/mcp.py	none		upstream hermes_cli/subcommands/mcp.py; needs MCP client in tools crate
 cli:memory	cli_subcommand	hermes_cli/subcommands/memory.py	partial	crates/cli/src/memory_cmd.rs	status/off/reset ported for built-in memory; external provider setup and plugin status remain open
 cli:memory off	cli_subcommand	hermes_cli/subcommands/memory.py	partial	crates/cli/src/memory_cmd.rs	clears memory.provider with comment-preserving config edits
 cli:memory reset	cli_subcommand	hermes_cli/subcommands/memory.py	partial	crates/cli/src/memory_cmd.rs	erases MEMORY.md/USER.md with target selection, sizes and a confirmation gate
 cli:memory setup	cli_subcommand	hermes_cli/subcommands/memory.py	none		upstream hermes_cli/subcommands/memory.py; needs memory provider plugins
 cli:memory status	cli_subcommand	hermes_cli/subcommands/memory.py	partial	crates/cli/src/memory_cmd.rs	built-in enablement and tool availability; external provider plugin details remain open
-cli:migrate	cli_subcommand	hermes_cli/subcommands/migrate.py	none		upstream hermes_cli/subcommands/migrate.py; needs agent runtime/CLI infra
+cli:migrate	cli_subcommand	hermes_cli/subcommands/migrate.py	partial	crates/cli/src/migrate_xai.rs	bare migrate refuses agent-import migration; migrate xai is ported
 cli:migrate relay	cli_subcommand	hermes_cli/subcommands/migrate.py	none		upstream hermes_cli/subcommands/migrate.py; needs agent runtime/CLI infra
-cli:migrate xai	cli_subcommand	hermes_cli/subcommands/migrate.py	none		upstream hermes_cli/subcommands/migrate.py; needs agent runtime/CLI infra
-cli:moa	cli_subcommand	hermes_cli/subcommands/moa.py	none		upstream hermes_cli/subcommands/moa.py; needs agent runtime/CLI infra
-cli:moa configure	cli_subcommand	hermes_cli/subcommands/moa.py	none		upstream hermes_cli/subcommands/moa.py; needs agent runtime/CLI infra
-cli:moa delete	cli_subcommand	hermes_cli/subcommands/moa.py	none		upstream hermes_cli/subcommands/moa.py; needs agent runtime/CLI infra
-cli:moa list	cli_subcommand	hermes_cli/subcommands/moa.py	none		upstream hermes_cli/subcommands/moa.py; needs agent runtime/CLI infra
-cli:model	cli_subcommand	hermes_cli/subcommands/model.py	none		upstream hermes_cli/subcommands/model.py; needs providers registry/catalog
-cli:monitoring	cli_subcommand	hermes_cli/subcommands/monitoring.py	none		upstream hermes_cli/subcommands/monitoring.py; needs agent runtime/CLI infra
-cli:monitoring status	cli_subcommand	hermes_cli/subcommands/monitoring.py	none		upstream hermes_cli/subcommands/monitoring.py; needs agent runtime/CLI infra
+cli:migrate xai	cli_subcommand	hermes_cli/subcommands/migrate.py	partial	crates/cli/src/migrate_xai.rs	scans model slots for retired xAI models, dry-runs, applies replacements with reasoning_effort and a timestamped backup; relay/agent import remain open
+cli:moa	cli_subcommand	hermes_cli/subcommands/moa.py	partial	crates/cli/src/moa_cmd.rs	list/delete over config presets; interactive configure and /moa runtime remain open
+cli:moa configure	cli_subcommand	hermes_cli/subcommands/moa.py	partial	crates/cli/src/moa_cmd.rs	explicitly refused until the interactive model picker is ported
+cli:moa delete	cli_subcommand	hermes_cli/subcommands/moa.py	partial	crates/cli/src/moa_cmd.rs	deletes a preset while preserving every other preset mapping/settings and updates default/active; interactive configure remains open
+cli:moa list	cli_subcommand	hermes_cli/subcommands/moa.py	partial	crates/cli/src/moa_cmd.rs	named/legacy/default presets with reference models, aggregator, default/active and billing mismatch note
+cli:model	cli_subcommand	hermes_cli/subcommands/model.py	partial	crates/providers/src/registry.rs	provider catalog aliases lm-studio/or/claude-oauth, meta/router credential fallbacks, LM Studio no-auth and declared api modes; live catalogs/picker remain open
+cli:monitoring	cli_subcommand	hermes_cli/subcommands/monitoring.py	partial	crates/cli/src/monitoring_cmd.rs	status reads monitoring.* export switches/endpoint and scope; the OTLP exporter remains open
+cli:monitoring status	cli_subcommand	hermes_cli/subcommands/monitoring.py	partial	crates/cli/src/monitoring_cmd.rs	health-export switches, intervals, OTLP endpoint and content-safety scope; live exporter remains open
 cli:pairing	cli_subcommand	hermes_cli/subcommands/pairing.py	none		upstream hermes_cli/subcommands/pairing.py; needs gateway authz
 cli:pairing approve	cli_subcommand	hermes_cli/subcommands/pairing.py	none		upstream hermes_cli/subcommands/pairing.py; needs gateway authz
 cli:pairing clear-pending	cli_subcommand	hermes_cli/subcommands/pairing.py	none		upstream hermes_cli/subcommands/pairing.py; needs gateway authz
 cli:pairing list	cli_subcommand	hermes_cli/subcommands/pairing.py	none		upstream hermes_cli/subcommands/pairing.py; needs gateway authz
 cli:pairing revoke	cli_subcommand	hermes_cli/subcommands/pairing.py	none		upstream hermes_cli/subcommands/pairing.py; needs gateway authz
-cli:pause	cli_subcommand	hermes_cli/subcommands/pause.py	none		upstream hermes_cli/subcommands/pause.py; needs agent runtime/CLI infra
+cli:pause	cli_subcommand	hermes_cli/subcommands/pause.py	partial	crates/config/src/estop.rs; crates/cli/src/main.rs; crates/gateway/src/api_server/mod.rs; crates/gateway/src/api_server/runs.rs	writes the profile/fleet ESTOP sentinel with reason, holds cron run/tick and refuses new gateway chat/runs; kanban and CLI/TUI turns remain open
 cli:peer	cli_subcommand	hermes_cli/subcommands/peer.py	none		upstream hermes_cli/subcommands/peer.py; needs gateway
 cli:peer add	cli_subcommand	hermes_cli/subcommands/peer.py	none		upstream hermes_cli/subcommands/peer.py; needs gateway
 cli:peer list	cli_subcommand	hermes_cli/subcommands/peer.py	none		upstream hermes_cli/subcommands/peer.py; needs gateway
 cli:peer remove	cli_subcommand	hermes_cli/subcommands/peer.py	none		upstream hermes_cli/subcommands/peer.py; needs gateway
 cli:pets	cli_subcommand	hermes_cli/subcommands/pets.py	none		upstream hermes_cli/subcommands/pets.py; needs agent runtime/CLI infra
-cli:plugins	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate
+cli:plugins	cli_subcommand	hermes_cli/subcommands/plugins.py	partial	crates/cli/src/plugins_cmd.rs	discovery of plugins/* manifests plus list/show/enable/disable; bundled/entry-point plugins, install/update/remove, consent, provenance and settings editor remain open
 cli:plugins adopt	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate
-cli:plugins auto-update	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate
+cli:plugins auto-update	cli_subcommand	hermes_cli/subcommands/plugins.py	partial	crates/cli/src/plugins_cmd.rs	show/set plugins.auto_apply with the check interval and marker clearing; managed-install refusal and actual updates remain open
 cli:plugins browse	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate
-cli:plugins capabilities	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate
+cli:plugins capabilities	cli_subcommand	hermes_cli/subcommands/plugins.py	partial	crates/cli/src/plugins_cmd.rs	declared vs granted capabilities with legacy allow_* gates and undeclared grants; consent flow and registry enforcement remain open
 cli:plugins check-updates	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate
-cli:plugins config	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate
-cli:plugins disable	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate
+cli:plugins config	cli_subcommand	hermes_cli/subcommands/plugins.py	partial	crates/cli/src/plugins_cmd.rs	non-interactive settings listing from config_schema and requires_env with values and locations; interactive editor and settings writer remain open
+cli:plugins disable	cli_subcommand	hermes_cli/subcommands/plugins.py	partial	crates/cli/src/plugins_cmd.rs	moves the canonical key to plugins.disabled and removes aliases from plugins.enabled; gateway reload and toolset toggles remain open
 cli:plugins doctor	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate
-cli:plugins enable	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate
-cli:plugins idle-tasks	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate
+cli:plugins enable	cli_subcommand	hermes_cli/subcommands/plugins.py	partial	crates/cli/src/plugins_cmd.rs	adds the canonical key to plugins.enabled and removes aliases from plugins.disabled; capability consent and admission remain open
+cli:plugins idle-tasks	cli_subcommand	hermes_cli/subcommands/plugins.py	partial	crates/cli/src/plugins_cmd.rs	lists plugin-data idle-task states with status/runs/last/next, filters by plugin, and pauses/resumes a task; scheduling and claims remain open
 cli:plugins install	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate
-cli:plugins list	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate
-cli:plugins pack	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate
-cli:plugins pack export	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate
+cli:plugins list	cli_subcommand	hermes_cli/subcommands/plugins.py	partial	crates/cli/src/plugins_cmd.rs	table/plain/JSON listing with enabled/user/no-bundled filters; bundled plugins and provenance annotations remain open
+cli:plugins pack	cli_subcommand	hermes_cli/subcommands/plugins.py	partial	crates/cli/src/plugins_cmd.rs	pack export of git-installed plugins pinned to HEAD; pack install/show remain open
+cli:plugins pack export	cli_subcommand	hermes_cli/subcommands/plugins.py	partial	crates/cli/src/plugins_cmd.rs	emits name/description/version and repo/ref entries with warnings for local-only plugins; config seeds, subdir pins and install metadata remain open
 cli:plugins pack install	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate
-cli:plugins pack show	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate
-cli:plugins remove	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate
+cli:plugins pack show	cli_subcommand	hermes_cli/subcommands/plugins.py	partial	crates/cli/src/plugins_cmd.rs	parses and reviews a pack with exact-SHA pins, config seeds, skills and reserved/secret-key refusals; catalog name resolution and installation remain open
+cli:plugins remove	cli_subcommand	hermes_cli/subcommands/plugins.py	partial	crates/cli/src/plugins_cmd.rs	resolves a plugin key, deletes its tree (symlinks are unlinked only) and clears enabled/disabled aliases plus plugins.entries settings; install metadata, pending-delete parking and toolset cleanup remain open
 cli:plugins search	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate
-cli:plugins show	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate
+cli:plugins show	cli_subcommand	hermes_cli/subcommands/plugins.py	partial	crates/cli/src/plugins_cmd.rs	name/version/description, status, source, key, emits/listens and settings count; isolation/runtime audits remain open
 cli:plugins trust-update-url	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate
 cli:plugins update	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate
-cli:plugins validate	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate
+cli:plugins validate	cli_subcommand	hermes_cli/subcommands/plugins.py	partial	crates/cli/src/plugins_cmd.rs	manifest fields, requires_hermes spec, config schema, requires_env, capabilities and loadable-entry checks with JSON output; security scan, dependency declarations, capability probe and isolation audit remain open
 cli:profile	cli_subcommand	hermes_cli/subcommands/profile.py	partial	crates/cli/src/main.rs	
-cli:profile alias	cli_subcommand	hermes_cli/subcommands/profile.py	none		upstream hermes_cli/subcommands/profile.py; needs config crate profiles
-cli:profile create	cli_subcommand	hermes_cli/subcommands/profile.py	partial	crates/cli/src/main.rs	
-cli:profile delete	cli_subcommand	hermes_cli/subcommands/profile.py	none		upstream hermes_cli/subcommands/profile.py; needs config crate profiles
-cli:profile describe	cli_subcommand	hermes_cli/subcommands/profile.py	none		upstream hermes_cli/subcommands/profile.py; needs config crate profiles
+cli:profile alias	cli_subcommand	hermes_cli/subcommands/profile.py	partial	crates/cli/src/profile_alias.rs	creates/removes wrappers and rejects collisions with PATH commands and profile names; PATH checks match upstream intent
+cli:profile create	cli_subcommand	hermes_cli/subcommands/profile.py	partial	crates/cli/src/main.rs; crates/config/src/profiles.rs	clone/clone-all/clone-from with skills copied and --no-skills refused for clones; other flags remain open
+cli:profile delete	cli_subcommand	hermes_cli/subcommands/profile.py	partial	crates/cli/src/main.rs; crates/config/src/profiles.rs	typed profile-name confirmation or --yes, state deletion and alias cleanup; routing cleanup remains open
+cli:profile describe	cli_subcommand	hermes_cli/subcommands/profile.py	partial	crates/cli/src/main.rs; crates/config/src/profiles.rs	read/write profile.yaml description with other keys preserved; auto generation and --all sweeps remain open
 cli:profile export	cli_subcommand	hermes_cli/subcommands/profile.py	none		upstream hermes_cli/subcommands/profile.py; needs config crate profiles
 cli:profile import	cli_subcommand	hermes_cli/subcommands/profile.py	none		upstream hermes_cli/subcommands/profile.py; needs config crate profiles
-cli:profile info	cli_subcommand	hermes_cli/subcommands/profile.py	none		upstream hermes_cli/subcommands/profile.py; needs config crate profiles
+cli:profile info	cli_subcommand	hermes_cli/subcommands/profile.py	partial	crates/cli/src/profile_info.rs	distribution.yaml metadata and env requirements; distribution install/update remain open
 cli:profile install	cli_subcommand	hermes_cli/subcommands/profile.py	none		upstream hermes_cli/subcommands/profile.py; needs config crate profiles
-cli:profile list	cli_subcommand	hermes_cli/subcommands/profile.py	partial	crates/cli/src/main.rs	
+cli:profile list	cli_subcommand	hermes_cli/subcommands/profile.py	partial	crates/cli/src/main.rs; crates/config/src/profiles.rs; crates/cli/src/profile_alias.rs	Profile/Model/Gateway/Alias/Distribution table with display names and active marker; gateway supervision, unfinished deletes and shared-credential warnings remain open
 cli:profile migrate-identity	cli_subcommand	hermes_cli/subcommands/profile.py	none		upstream hermes_cli/subcommands/profile.py; needs config crate profiles
 cli:profile purge-identity	cli_subcommand	hermes_cli/subcommands/profile.py	none		upstream hermes_cli/subcommands/profile.py; needs config crate profiles
-cli:profile rename	cli_subcommand	hermes_cli/subcommands/profile.py	none		upstream hermes_cli/subcommands/profile.py; needs config crate profiles
-cli:profile show	cli_subcommand	hermes_cli/subcommands/profile.py	partial	crates/cli/src/main.rs	
+cli:profile rename	cli_subcommand	hermes_cli/subcommands/profile.py	partial	crates/cli/src/main.rs; crates/config/src/profiles.rs; crates/cli/src/profile_alias.rs	directory rename with active marker/wrapper carry-over and default display-name setting; session/routing identity migration remains open
+cli:profile show	cli_subcommand	hermes_cli/subcommands/profile.py	partial	crates/cli/src/main.rs; crates/config/src/profiles.rs; crates/cli/src/profile_alias.rs	name/path/display name/model+provider/gateway/skills/distribution/alias/.env/SOUL.md/description; gateway supervision and distribution install/update remain open
 cli:profile update	cli_subcommand	hermes_cli/subcommands/profile.py	none		upstream hermes_cli/subcommands/profile.py; needs config crate profiles
-cli:profile use	cli_subcommand	hermes_cli/subcommands/profile.py	partial	crates/cli/src/main.rs	
-cli:prompt-size	cli_subcommand	hermes_cli/subcommands/prompt_size.py	none		upstream hermes_cli/subcommands/prompt_size.py; needs agent runtime/CLI infra
+cli:profile use	cli_subcommand	hermes_cli/subcommands/profile.py	partial	crates/cli/src/main.rs; crates/config/src/profiles.rs	switches the active marker and reports the selected profile; gateway routing/multiplexer activation remains open
+cli:prompt-size	cli_subcommand	hermes_cli/subcommands/prompt_size.py	partial	crates/cli/src/prompt_size.rs; crates/tools/src/dispatcher.rs	offline prompt/tool-schema byte breakdown for the selected platform toolsets with JSON; section tiers/per-skill tables remain open
 cli:proxy	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
 cli:proxy providers	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
 cli:proxy start	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
 cli:proxy status	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
-cli:refresh-prompts	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
+cli:refresh-prompts	cli_subcommand	hermes_cli/subcommands/sessions.py	partial	crates/cli/src/refresh_prompts.rs; crates/sqlite/src/lib.rs	resolves one/all sessions, counts and clears stored prompts, reports scope/count/epoch; restart-surviving epoch and per-turn consumption remain open
 cli:rename	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
-cli:resume	cli_subcommand	hermes_cli/subcommands/pause.py	none		upstream hermes_cli/subcommands/pause.py; needs agent runtime/CLI infra
+cli:resume	cli_subcommand	hermes_cli/subcommands/pause.py	partial	crates/config/src/estop.rs; crates/cli/src/main.rs	removes profile and fleet ESTOP sentinels and reports resumed/not paused
 cli:screen	cli_subcommand	hermes_cli/subcommands/computer_use_screen.py	none		upstream hermes_cli/subcommands/computer_use_screen.py; needs computer-use backend
 cli:screen install	cli_subcommand	hermes_cli/subcommands/computer_use_screen.py	none		upstream hermes_cli/subcommands/computer_use_screen.py; needs computer-use backend
 cli:screen start	cli_subcommand	hermes_cli/subcommands/computer_use_screen.py	none		upstream hermes_cli/subcommands/computer_use_screen.py; needs computer-use backend
@@ -244,26 +244,26 @@ cli:security	cli_subcommand	hermes_cli/subcommands/security.py	none		upstream he
 cli:security audit	cli_subcommand	hermes_cli/subcommands/security.py	none		upstream hermes_cli/subcommands/security.py; needs security/redaction
 cli:serve	cli_subcommand	hermes_cli/subcommands/dashboard.py	none		upstream hermes_cli/subcommands/dashboard.py; needs web client + gateway
 cli:sessions	cli_subcommand	hermes_cli/subcommands/sessions.py	partial	crates/cli/src/main.rs	
-cli:sessions archive	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
-cli:sessions clean-markers	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
-cli:sessions delete	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
-cli:sessions export	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
-cli:sessions import	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
-cli:sessions list	cli_subcommand	hermes_cli/subcommands/sessions.py	partial	crates/cli/src/main.rs	
-cli:sessions optimize	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
-cli:sessions optimize-storage	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
-cli:sessions pin	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
-cli:sessions pinned	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
-cli:sessions prune	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
-cli:sessions recover	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
-cli:sessions repair	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
+cli:sessions archive	cli_subcommand	hermes_cli/subcommands/sessions.py	partial	crates/cli/src/main.rs; crates/sqlite/src/lib.rs	age-based archive with source/title filters, dry-run, confirmation, pinned sparing and leases; scans beyond 200 candidates
+cli:sessions clean-markers	cli_subcommand	hermes_cli/subcommands/sessions.py	partial	crates/cli/src/main.rs; crates/sqlite/src/lib.rs	clears bare [marker] tool-call content with dry-run and VACUUM INTO backup; only local payloads are scanned
+cli:sessions delete	cli_subcommand	hermes_cli/subcommands/sessions.py	partial	crates/cli/src/main.rs; crates/sqlite/src/lib.rs	delete by positional id/prefix with confirmation, a pinned warning and a session lease; metadata-only rows delete; gateway/ledger refusals remain open
+cli:sessions export	cli_subcommand	hermes_cli/subcommands/sessions.py	partial	crates/cli/src/main.rs; crates/cli/src/save_transcript.rs; crates/cli/src/trace_export.rs; crates/cli/src/qmd_export.rs	json/jsonl/md/html/qmd/trace export with redaction, --only user-prompts, --output -, trace model/gitBranch/cwd and qmd updated_at from the last message; md frontmatter/SHA, overwrite refusal, spaces in paths, metadata-only sessions, bulk filters/manifest/dry-run/force and qmd delete-after-verified; upload and lineage open
+cli:sessions import	cli_subcommand	hermes_cli/subcommands/sessions.py	partial	crates/cli/src/sessions_import.rs; crates/sqlite/src/lib.rs	Claude Code/Codex JSONL discovery (env-aware roots), lossy UTF-8 parsing, role merging, source inference, numbered picker and direct store import with cwd/title; gateway import and desktop browser remain open
+cli:sessions list	cli_subcommand	hermes_cli/subcommands/sessions.py	partial	crates/cli/src/main.rs; crates/sqlite/src/lib.rs	last-active listing with archived rows hidden unless pinned, NULL sources counted as cli, metadata-only rows, preview fallback, numeric bounds and metadata filters; lineage projection remains open
+cli:sessions optimize	cli_subcommand	hermes_cli/subcommands/sessions.py	partial	crates/cli/src/main.rs; crates/sqlite/src/lib.rs	PRAGMA optimize + VACUUM, no-op on a missing store; FTS rebuild and live-writer force gate remain open
+cli:sessions optimize-storage	cli_subcommand	hermes_cli/subcommands/sessions.py	partial	crates/cli/src/main.rs; crates/sqlite/src/store_health.rs	compact-layout no-op with missing-store/expanded-FTS refusals; FTS rebuild, progress, disk preflight and VACUUM remain open
+cli:sessions pin	cli_subcommand	hermes_cli/subcommands/sessions.py	partial	crates/cli/src/main.rs; crates/sqlite/src/lib.rs	durable pin flag with positional id/prefix resolution for one or more sessions including metadata-only rows; auto-archive exemptions and routing retention remain open
+cli:sessions pinned	cli_subcommand	hermes_cli/subcommands/sessions.py	partial	crates/cli/src/main.rs; crates/sqlite/src/lib.rs	table and JSON listings of pinned sessions through the inventory query, including archived pins and no 200-row cap
+cli:sessions prune	cli_subcommand	hermes_cli/subcommands/sessions.py	partial	crates/cli/src/main.rs; crates/sqlite/src/lib.rs	age-based prune defaulting to 90 days with source/title filters, pinned/archived sparing, --never-active, dry-run/confirmation and leases; scans beyond 200 candidates
+cli:sessions recover	cli_subcommand	hermes_cli/subcommands/sessions.py	partial	crates/cli/src/main.rs; crates/sqlite/src/store_health.rs; crates/sqlite/src/lib.rs	inspect-only clean-open/integrity counts and canonical-table rebuild into a fresh DB from a fingerprinted disposable copy, staged and renamed on success; chunked progress, salvage, work-dir and verdict remain open
+cli:sessions repair	cli_subcommand	hermes_cli/subcommands/sessions.py	partial	crates/cli/src/main.rs; crates/sqlite/src/store_health.rs; crates/sqlite/src/lib.rs	clean-open/integrity/table check, timestamped backup, missing-schema initialization and canonical rebuild/replace; salvage and FTS recreation remain open
 cli:sessions repair-profiles	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
-cli:sessions repair-prompts	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
+cli:sessions repair-prompts	cli_subcommand	hermes_cli/subcommands/sessions.py	partial	crates/cli/src/sessions_repair_prompts.rs; crates/sqlite/src/lib.rs	prompt scan reports missing skill guidance as unverifiable without tool pins; targeted session-id clear with --apply/--json; evidence-based scan repair and prompt refresh remain open
 cli:sessions repair-routing	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
-cli:sessions retitle-skills	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
-cli:sessions set-journal-mode	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
+cli:sessions retitle-skills	cli_subcommand	hermes_cli/subcommands/sessions.py	partial	crates/cli/src/sessions_retitle.rs; crates/sqlite/src/lib.rs	scans only the first active user message for a skill scaffold, derives a deterministic title, dry-runs/applies and dedupes collisions; auxiliary-model titles remain open
+cli:sessions set-journal-mode	cli_subcommand	hermes_cli/subcommands/sessions.py	partial	crates/cli/src/main.rs; crates/sqlite/src/lib.rs	offline WAL/delete switch with header verification and a non-empty sidecar guard; full holder scan remains open
 cli:sessions stats	cli_subcommand	hermes_cli/subcommands/sessions.py	partial	crates/sqlite/src/lib.rs; crates/cli/src/main.rs	total sessions/messages, per-source counts and database size read-only; upstream lineage/source repository semantics remain open
-cli:sessions unpin	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
+cli:sessions unpin	cli_subcommand	hermes_cli/subcommands/sessions.py	partial	crates/cli/src/main.rs; crates/sqlite/src/lib.rs	clears the durable pin flag with positional id/prefix resolution for one or more sessions
 cli:setup	cli_subcommand	hermes_cli/subcommands/setup.py	none		upstream hermes_cli/subcommands/setup.py; needs config crate + providers auth
 cli:skills	cli_subcommand	hermes_cli/subcommands/skills.py	partial	crates/cli/src/main.rs	
 cli:skills audit	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
@@ -275,8 +275,8 @@ cli:skills inspect	cli_subcommand	hermes_cli/subcommands/skills.py	partial	crate
 cli:skills install	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
 cli:skills list	cli_subcommand	hermes_cli/subcommands/skills.py	partial	crates/cli/src/main.rs	
 cli:skills list-modified	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
-cli:skills opt-in	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
-cli:skills opt-out	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
+cli:skills opt-in	cli_subcommand	hermes_cli/subcommands/skills.py	partial	crates/cli/src/skills_opt.rs	removes the .no-bundled-skills marker; bundled re-seeding remains open
+cli:skills opt-out	cli_subcommand	hermes_cli/subcommands/skills.py	partial	crates/cli/src/skills_opt.rs	writes the .no-bundled-skills marker; pristine bundled removal remains open
 cli:skills publish	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
 cli:skills repair-official	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
 cli:skills reset	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
@@ -284,21 +284,21 @@ cli:skills search	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream
 cli:skills snapshot	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
 cli:skills snapshot export	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
 cli:skills snapshot import	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
-cli:skills tap	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
-cli:skills tap add	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
-cli:skills tap list	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
-cli:skills tap remove	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
-cli:skills trust	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
+cli:skills tap	cli_subcommand	hermes_cli/subcommands/skills.py	partial	crates/cli/src/skills_tap.rs	list/add/remove over skills/.hub/taps.json; hub browse/search/install remain open
+cli:skills tap add	cli_subcommand	hermes_cli/subcommands/skills.py	partial	crates/cli/src/skills_tap.rs	adds owner/repo with an optional path and reports duplicates
+cli:skills tap list	cli_subcommand	hermes_cli/subcommands/skills.py	partial	crates/cli/src/skills_tap.rs	lists configured repo/path taps
+cli:skills tap remove	cli_subcommand	hermes_cli/subcommands/skills.py	partial	crates/cli/src/skills_tap.rs	removes a tap by repo name and reports missing taps
+cli:skills trust	cli_subcommand	hermes_cli/subcommands/skills.py	partial	crates/cli/src/skills_trust.rs	adds a project root to skills.trusted_project_dirs (list or string form) with a skill count; runtime project-skill loading remains open
 cli:skills uninstall	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
-cli:skills untrust	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
+cli:skills untrust	cli_subcommand	hermes_cli/subcommands/skills.py	partial	crates/cli/src/skills_trust.rs	removes a project root from skills.trusted_project_dirs
 cli:skills update	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
-cli:skin	cli_subcommand	hermes_cli/subcommands/skin.py	none		upstream hermes_cli/subcommands/skin.py; needs agent runtime/CLI infra
-cli:skin list	cli_subcommand	hermes_cli/subcommands/skin.py	none		upstream hermes_cli/subcommands/skin.py; needs agent runtime/CLI infra
-cli:skin set	cli_subcommand	hermes_cli/subcommands/skin.py	none		upstream hermes_cli/subcommands/skin.py; needs agent runtime/CLI infra
-cli:skin use	cli_subcommand	hermes_cli/subcommands/skin.py	none		upstream hermes_cli/subcommands/skin.py; needs agent runtime/CLI infra
+cli:skin	cli_subcommand	hermes_cli/subcommands/skin.py	partial	crates/cli/src/skin_cmd.rs	list/use/set over built-in names and profile skins; rendering, full palette forking and live watcher remain open
+cli:skin list	cli_subcommand	hermes_cli/subcommands/skin.py	partial	crates/cli/src/skin_cmd.rs	built-in and user skins with source/description and the active marker
+cli:skin set	cli_subcommand	hermes_cli/subcommands/skin.py	partial	crates/cli/src/skin_cmd.rs	validates hex colors, edits user skins in place and forks built-ins to -custom with the changed color; full palette fork remains open
+cli:skin use	cli_subcommand	hermes_cli/subcommands/skin.py	partial	crates/cli/src/skin_cmd.rs	validates a built-in/user skin and persists display.skin
 cli:slack	cli_subcommand	hermes_cli/subcommands/slack.py	none		upstream hermes_cli/subcommands/slack.py; needs platforms crate
 cli:slack manifest	cli_subcommand	hermes_cli/subcommands/slack.py	none		upstream hermes_cli/subcommands/slack.py; needs platforms crate
-cli:status	cli_subcommand	hermes_cli/subcommands/status.py	partial	crates/cli/src/status_cmd.rs	summary plus environment/terminal/API-key/platform/cron/session sections; gateway liveness, auth providers and deep probes remain open
+cli:status	cli_subcommand	hermes_cli/subcommands/status.py	partial	crates/cli/src/status_cmd.rs; crates/config/src/gateway_pid.rs	one-screen and full sections with ESTOP banner and TERMINAL_ENV backend override; PID/lock and OAuth provider rows remain open
 cli:tools	cli_subcommand	hermes_cli/subcommands/tools.py	partial	crates/cli/src/tools_cmd.rs	registry-backed list/enable/disable and summary; interactive UI, post-setup and platform restrictions open
 cli:tools disable	cli_subcommand	hermes_cli/subcommands/tools.py	partial	crates/cli/src/tools_cmd.rs	registry-backed list/enable/disable and summary; interactive UI, post-setup and platform restrictions open
 cli:tools enable	cli_subcommand	hermes_cli/subcommands/tools.py	partial	crates/cli/src/tools_cmd.rs	registry-backed list/enable/disable and summary; interactive UI, post-setup and platform restrictions open
@@ -306,15 +306,15 @@ cli:tools list	cli_subcommand	hermes_cli/subcommands/tools.py	partial	crates/cli
 cli:tools post-setup	cli_subcommand	hermes_cli/subcommands/tools.py	none		explicitly refused until provider install hooks are ported
 cli:uninstall	cli_subcommand	hermes_cli/subcommands/uninstall.py	none		upstream hermes_cli/subcommands/uninstall.py; needs installer/ops
 cli:update	cli_subcommand	hermes_cli/subcommands/update.py	none		upstream hermes_cli/subcommands/update.py; needs installer/ops
-cli:usage	cli_subcommand	hermes_cli/subcommands/usage.py	none		upstream hermes_cli/subcommands/usage.py; needs agent runtime/CLI infra
+cli:usage	cli_subcommand	hermes_cli/subcommands/usage.py	partial	crates/cli/src/usage_cmd.rs; crates/sqlite/src/lib.rs	account rate-limit/credit windows with --provider, human block and stable JSON, exit 1 on unavailable; OpenRouter credits/API-key quota and local --local totals; Codex/Anthropic OAuth fetches and billing views remain open
 cli:vault	cli_subcommand	hermes_cli/subcommands/vault.py	none		upstream hermes_cli/subcommands/vault.py; needs vault backends
 cli:verify	cli_subcommand	hermes_cli/subcommands/verify.py	none		upstream hermes_cli/subcommands/verify.py; needs agent runtime/CLI infra
 cli:webapp	cli_subcommand	hermes_cli/subcommands/webapp.py	none		upstream hermes_cli/subcommands/webapp.py; needs web client
-cli:webhook	cli_subcommand	hermes_cli/subcommands/webhook.py	none		upstream hermes_cli/subcommands/webhook.py; needs gateway webhooks
-cli:webhook list	cli_subcommand	hermes_cli/subcommands/webhook.py	none		upstream hermes_cli/subcommands/webhook.py; needs gateway webhooks
-cli:webhook remove	cli_subcommand	hermes_cli/subcommands/webhook.py	none		upstream hermes_cli/subcommands/webhook.py; needs gateway webhooks
-cli:webhook subscribe	cli_subcommand	hermes_cli/subcommands/webhook.py	none		upstream hermes_cli/subcommands/webhook.py; needs gateway webhooks
-cli:webhook test	cli_subcommand	hermes_cli/subcommands/webhook.py	none		upstream hermes_cli/subcommands/webhook.py; needs gateway webhooks
+cli:webhook	cli_subcommand	hermes_cli/subcommands/webhook.py	partial	crates/cli/src/webhook_cmd.rs	local subscription store with subscribe/list/remove; gateway reception, signature verification and test POSTs remain open
+cli:webhook list	cli_subcommand	hermes_cli/subcommands/webhook.py	partial	crates/cli/src/webhook_cmd.rs	lists stored routes with URL/profile/events/delivery/script; gateway dispatchability checks remain open
+cli:webhook remove	cli_subcommand	hermes_cli/subcommands/webhook.py	partial	crates/cli/src/webhook_cmd.rs	removes a stored route atomically; static config routes are not removable here
+cli:webhook subscribe	cli_subcommand	hermes_cli/subcommands/webhook.py	partial	crates/cli/src/webhook_cmd.rs	creates/updates routes preserving stored secrets, false signature and enabled flags; delivery reception remains open
+cli:webhook test	cli_subcommand	hermes_cli/subcommands/webhook.py	partial	crates/cli/src/webhook_cmd.rs	explicitly refused until the gateway webhook receiver is ported
 cli:whatsapp	cli_subcommand	hermes_cli/subcommands/whatsapp.py	none		upstream hermes_cli/subcommands/whatsapp.py; needs platforms crate
 cli:whatsapp-cloud	cli_subcommand	hermes_cli/subcommands/whatsapp.py	none		upstream hermes_cli/subcommands/whatsapp.py; needs platforms crate
 cli:worktree	cli_subcommand	hermes_cli/subcommands/worktree.py	none		upstream hermes_cli/subcommands/worktree.py; needs exec/worktree support

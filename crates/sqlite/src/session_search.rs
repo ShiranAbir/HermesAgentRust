@@ -173,11 +173,18 @@ pub fn search_sessions(
     } else {
         ""
     };
+    let message_id = if message_columns.iter().any(|column| column == "sequence") {
+        "m.sequence"
+    } else if message_columns.iter().any(|column| column == "id") {
+        "m.id"
+    } else {
+        "m.rowid"
+    };
     let pattern = format!("%{}%", escape_like(query));
     let mut statement = connection.prepare(&format!(
-        "SELECT m.id, m.session_id, m.payload, {title}, {source}, {last_active} AS last_active \
+        "SELECT {message_id}, m.session_id, m.payload, {title}, {source}, {last_active} AS last_active \
          FROM messages m LEFT JOIN session_metadata sm ON sm.session_id = m.session_id \
-         WHERE m.payload LIKE ?1 ESCAPE '\\'{active_filter} ORDER BY m.id DESC LIMIT ?2"
+         WHERE m.payload LIKE ?1 ESCAPE '\\'{active_filter} ORDER BY {message_id} DESC LIMIT ?2"
     ))?;
     let rows = statement.query_map(params![pattern, DISCOVER_SCAN_LIMIT as i64], |row| {
         Ok((
@@ -267,7 +274,7 @@ mod tests {
         connection
             .execute_batch(
                 "CREATE TABLE messages (
-                    id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, payload TEXT NOT NULL,
+                    sequence INTEGER PRIMARY KEY, session_id TEXT NOT NULL, payload TEXT NOT NULL,
                     active INTEGER NOT NULL DEFAULT 1
                  );
                  CREATE TABLE session_metadata (

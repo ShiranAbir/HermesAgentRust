@@ -480,7 +480,7 @@ fn isolates_profiles_and_resolves_explicit_pin_then_sticky_selection() {
     assert!(!stale.status.success());
     assert!(String::from_utf8_lossy(&stale.stderr).contains("profile gone is unavailable"));
     let listing = run(root, &["profile", "list"]);
-    assert!(text(&listing).contains("default (active)"));
+    assert!(text(&listing).contains("◆ default"));
     assert!(
         !run(root, &["-p", "gone", "profile", "list"])
             .status
@@ -608,4 +608,31 @@ fn native_todo_toolset_replays_its_snapshot_across_processes() {
         serde_json::from_str(history[history.len() - 2]["content"].as_str().unwrap()).unwrap();
     assert_eq!(result["todos"], json!([item]));
     assert_eq!(result["revision"], 1);
+}
+
+#[test]
+fn chat_turns_append_agent_log_lines() {
+    let directory = TempDir::new().expect("temporary profile");
+    let root = directory.path();
+    std::fs::create_dir_all(root.join("state")).unwrap();
+    std::fs::write(root.join("state/config.yaml"), "{}\n").unwrap();
+    let config = fixture(root, json!([{"reply":{"type":"text","chunks":["logged"]}}]));
+    let output = run(root, &["chat", "-q", "hello", "--fixture", &config]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let log = std::fs::read_to_string(root.join("state/logs/agent.log")).expect("agent log");
+    assert!(log.contains("INFO agent session="), "{log}");
+    assert!(log.contains("turn started"), "{log}");
+    assert!(log.contains("turn committed"), "{log}");
+    assert!(log.contains("(6 chars)"), "{log}");
+
+    let empty = fixture(root, json!([]));
+    let failed = run(root, &["chat", "-q", "again", "--fixture", &empty]);
+    assert!(!failed.status.success());
+    let log = std::fs::read_to_string(root.join("state/logs/agent.log")).unwrap();
+    assert!(log.contains("ERROR agent session="), "{log}");
+    assert!(log.contains("turn failed"), "{log}");
 }

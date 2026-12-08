@@ -12,7 +12,13 @@ use anyhow::{Context, Result, bail};
 use serde_json::json;
 
 /// Files the quick snapshot protects, mapped to the Rust profile store.
-const QUICK_FILES: [&str; 4] = ["sessions.sqlite3", "config.yaml", ".env", "cron/jobs.json"];
+const QUICK_FILES: [&str; 5] = [
+    "sessions.sqlite3",
+    "config.yaml",
+    ".env",
+    "auth.json",
+    "cron/jobs.json",
+];
 /// Upstream `_QUICK_DEFAULT_KEEP`.
 const QUICK_DEFAULT_KEEP: usize = 20;
 const SNAPSHOT_DIR: &str = "state-snapshots";
@@ -43,13 +49,24 @@ fn snapshot(root: &Path, label: Option<&str>, timestamp: &str) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&snapshots, fs::Permissions::from_mode(0o700));
+        let mut permissions = fs::metadata(&snapshots)?.permissions();
+        if permissions.mode() & 0o077 != 0 {
+            permissions.set_mode(0o700);
+            fs::set_permissions(&snapshots, permissions)
+                .with_context(|| format!("tighten {}", snapshots.display()))?;
+        }
     }
-    fs::create_dir(&staging).with_context(|| format!("create {}", staging.display()))?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&staging, fs::Permissions::from_mode(0o700));
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&staging)
+            .with_context(|| format!("create {}", staging.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir(&staging).with_context(|| format!("create {}", staging.display()))?;
     }
 
     let mut manifest = serde_json::Map::new();
@@ -58,28 +75,27 @@ fn snapshot(root: &Path, label: Option<&str>, timestamp: &str) -> Result<()> {
         let source = root.join(relative);
         match fs::symlink_metadata(&source) {
             Ok(metadata) if metadata.file_type().is_file() => {
-                if relative.ends_with(".sqlite3") {
-                    for suffix in ["-journal", "-wal", "-shm"] {
-                        if source
+                let destination = staging.join(relative);
+                if let Some(parent) = destination.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let has_sidecar = relative.ends_with(".sqlite3")
+                    && ["-journal", "-wal", "-shm"].iter().any(|suffix| {
+                        source
                             .with_file_name(format!(
                                 "{}{suffix}",
                                 source.file_name().unwrap_or_default().to_string_lossy()
                             ))
                             .exists()
-                        {
-                            bail!(
-                                "{} has an active SQLite {suffix} sidecar; snapshot needs a clean store",
-                                source.display()
-                            );
-                        }
-                    }
+                    });
+                if has_sidecar {
+                    hermes_sqlite::snapshot_database(&source, &destination)
+                        .map_err(anyhow::Error::from_boxed)
+                        .with_context(|| format!("snapshot {}", source.display()))?;
+                } else {
+                    fs::copy(&source, &destination)
+                        .with_context(|| format!("copy {}", source.display()))?;
                 }
-                let destination = staging.join(relative);
-                if let Some(parent) = destination.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                fs::copy(&source, &destination)
-                    .with_context(|| format!("copy {}", source.display()))?;
                 manifest.insert(
                     relative.to_owned(),
                     json!(fs::metadata(&destination)?.len()),
@@ -96,9 +112,24 @@ fn snapshot(root: &Path, label: Option<&str>, timestamp: &str) -> Result<()> {
         println!("No state files found to snapshot.");
         return Ok(());
     }
+    let files = manifest.clone();
+    let total_size = files
+        .values()
+        .filter_map(serde_json::Value::as_u64)
+        .sum::<u64>();
+    let meta = json!({
+        "id": id,
+        "timestamp": timestamp,
+        "label": label,
+        "file_count": files.len(),
+        "total_size": total_size,
+        "files": files,
+        "failed_dbs": [],
+        "oversized_skipped": [],
+    });
     fs::write(
         staging.join("manifest.json"),
-        serde_json::to_vec_pretty(&manifest)?,
+        serde_json::to_vec_pretty(&meta)?,
     )?;
     let destination = snapshots.join(&id);
     fs::rename(&staging, &destination)
@@ -190,8 +221,8 @@ mod tests {
         let manifest: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(snapshot.join("manifest.json")).unwrap())
                 .unwrap();
-        assert_eq!(manifest["config.yaml"], json!(10));
-        assert_eq!(manifest[".env"], json!(10));
+        assert_eq!(manifest["files"]["config.yaml"], json!(10));
+        assert_eq!(manifest["files"][".env"], json!(10));
     }
 
     #[test]

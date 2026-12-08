@@ -66,8 +66,8 @@ struct CompletedTurn {
 }
 
 const MAX_REQUEST_BYTES: usize = 10_000_000;
-const DEFAULT_HOST: &str = "127.0.0.1";
-const DEFAULT_PORT: u16 = 8642;
+pub const DEFAULT_HOST: &str = "127.0.0.1";
+pub const DEFAULT_PORT: u16 = 8642;
 const VERSION: &str = match option_env!("HERMES_VERSION") {
     Some(version) => version,
     None => "unknown",
@@ -182,10 +182,12 @@ fn resolve_model_name(profile_name: Option<&str>, explicit: Option<&str>) -> Str
 pub async fn run(profile_name: Option<&str>, profile_root: PathBuf) -> Result<()> {
     // Opens SQLite and probes the process table: keep both off the executor.
     let profile = profile_name.map(str::to_owned);
+    let pid_root = profile_root.clone();
     let state = tokio::task::spawn_blocking(move || {
         GatewayState::from_environment(profile.as_deref(), profile_root)
     })
     .await??;
+    let _ = hermes_config::gateway_pid::write(&pid_root, std::process::id());
     let host = hermes_config::credentials::get("API_SERVER_HOST")
         .filter(|host| !host.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_HOST.to_owned());
@@ -198,7 +200,9 @@ pub async fn run(profile_name: Option<&str>, profile_root: PathBuf) -> Result<()
     let address = listener.local_addr()?;
     println!("Gateway API listening at http://{address}");
     io::stdout().flush()?;
-    serve(listener, state, shutdown_signal()).await
+    let result = serve(listener, state, shutdown_signal()).await;
+    hermes_config::gateway_pid::remove(&pid_root);
+    result
 }
 
 pub fn selected_profile_name(profile_root: &Path) -> Option<String> {
@@ -271,6 +275,13 @@ async fn chat_completions(
     if !authorized(&headers, &state.api_key) {
         return auth_error();
     }
+    if let Some(reply) = hermes_config::estop::paused_reply(&state.profile_root) {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &reply,
+            "service_unavailable",
+        );
+    }
     let Ok(body) = serde_json::from_slice::<Value>(&body) else {
         return chat_request_error(ChatRequestError::openai(
             "Invalid JSON in request body",
@@ -309,6 +320,18 @@ async fn chat_completions(
         .filter(|model| !model.is_empty())
         .unwrap_or(state.model_name.as_ref())
         .to_owned();
+    let session_label = match &session_id {
+        RequestedSession::Explicit(id)
+        | RequestedSession::Implicit(id)
+        | RequestedSession::Named(id) => id.as_str(),
+    };
+    let _ = crate::logging::append(
+        &state.profile_root,
+        "gateway",
+        "INFO",
+        session_label,
+        &format!("chat completion requested (model {model_label}, stream={streaming})"),
+    );
     if streaming {
         let completion_id = format!(
             "chatcmpl-{}",

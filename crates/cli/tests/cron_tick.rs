@@ -100,6 +100,11 @@ async fn due_interval_runs_advances_and_is_not_replayed() {
         Some(CronOutcome::Succeeded)
     );
     assert!(tick(root, &f, "2030-01-01T10:02:00Z").is_empty());
+    let log = fs::read_to_string(root.join("logs/agent.log")).unwrap();
+    assert!(
+        log.contains("INFO cron session=tick j: ran 2030-01-01T10:00:00+00:00: succeeded"),
+        "{log}"
+    );
 }
 
 #[test]

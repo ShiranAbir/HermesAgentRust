@@ -14,6 +14,8 @@ mod fireworks;
 mod gmi;
 mod huggingface;
 mod kilocode;
+mod lmstudio;
+mod meta_ai;
 mod minimax;
 mod minimax_cn;
 mod nebius_token_factory;
@@ -26,6 +28,7 @@ mod opencode_go;
 mod opencode_zen;
 mod openrouter;
 mod qwen_oauth;
+mod router;
 mod stepfun;
 mod upstage;
 mod xai;
@@ -58,6 +61,9 @@ pub static ALL: &[&ProviderProfile] = &[
     &nous::PROFILE,
     &qwen_oauth::PROFILE,
     &kilocode::PROFILE,
+    &lmstudio::PROFILE,
+    &meta_ai::PROFILE,
+    &router::PROFILE,
     &opencode_zen::PROFILE,
     &opencode_go::PROFILE,
     &xai::PROFILE,

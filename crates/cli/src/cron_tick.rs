@@ -22,7 +22,7 @@ use hermes_sqlite::{CronOutcome, SqliteCronClaims};
 use serde_json::{Map, Value, json};
 
 use crate::cron_run::{adapter, build_model, execute_claimed};
-use crate::{Tools, cron_list, profiles};
+use crate::{Tools, cron_list, logs_cmd, profiles};
 
 /// Upstream's `ONESHOT_RUN_CLAIM_TTL_SECONDS`.
 pub const DEFAULT_CLAIM_TTL_SECONDS: i64 = 1800;
@@ -52,6 +52,10 @@ const ALLOWED: &[&str] = &[
     "last_dispatch",
     "deliver",
     "timezone",
+    // Written by `cron create` with harmless defaults; the guards below refuse the non-default
+    // forms, which need the skills/no-agent execution paths that are not ported.
+    "no_agent",
+    "skills",
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -130,12 +134,7 @@ fn update(ctx: &Ctx, id: &str, f: impl FnOnce(&mut Map<String, Value>)) -> Resul
             Value::String(ctx.now_local().to_rfc3339()),
         );
     }
-    let path = jobs_path(&ctx.root);
-    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().context("cron dir")?)?;
-    serde_json::to_writer_pretty(&mut tmp, &doc)?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(&path).map_err(|e| e.error)?;
-    Ok(())
+    crate::cron_list::write_jobs(&ctx.root, &doc)
 }
 
 fn parse_instant(value: &Value, field: &str) -> Result<DateTime<Utc>> {
@@ -160,6 +159,18 @@ fn spec(ctx: &Ctx, object: &Map<String, Value>) -> Result<Spec> {
             .get("deliver")
             .is_none_or(|v| v.is_null() || v.as_str() == Some("local")),
         "unsupported job field: deliver"
+    );
+    ensure!(
+        object
+            .get("no_agent")
+            .is_none_or(|v| v.is_null() || v.as_bool() == Some(false)),
+        "no-agent jobs are not ported"
+    );
+    ensure!(
+        object
+            .get("skills")
+            .is_none_or(|v| v.is_null() || v.as_array().is_some_and(Vec::is_empty)),
+        "skill-attached jobs are not ported"
     );
     let prompt = object
         .get("prompt")
@@ -297,6 +308,9 @@ pub async fn tick(
             Ok(mut events) => lines.append(&mut events),
             Err(error) => lines.push(format!("{id}: skipped: {error:#}")),
         }
+    }
+    for line in &lines {
+        let _ = logs_cmd::append(&ctx.root, "INFO", "cron", "tick", line);
     }
     Ok(lines)
 }

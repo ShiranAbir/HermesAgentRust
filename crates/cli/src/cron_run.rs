@@ -1,5 +1,9 @@
 //! Explicit prompt-only execution. JSON is read-only; SQLite fences Rust runs.
-use std::{path::PathBuf, time::Duration};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Duration as ChronoDuration, Timelike, Utc};
@@ -10,11 +14,11 @@ use hermes_contracts::SessionId;
 use hermes_runtime::cron_expression::CronExpression;
 use hermes_runtime::{Session, TurnInput, TurnLimits, run_turn};
 use hermes_sqlite::{CronOutcome, SqliteCronClaims, SqliteSession};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::{ApiMode, ChatModel, FixtureModel, Tools, cron_list, profiles};
+use crate::{ApiMode, ChatModel, FixtureModel, Tools, cron_list, logs_cmd, profiles};
 
 #[derive(Clone, Copy, ValueEnum)]
 pub enum Resolution {
@@ -29,9 +33,10 @@ struct Job {
 
 fn lookup(root: &std::path::Path, id: &str) -> Result<Value> {
     let jobs = cron_list::read_jobs(root)?;
-    let mut matches = jobs
-        .into_iter()
-        .filter(|j| j.get("id").and_then(Value::as_str) == Some(id));
+    let mut matches = jobs.into_iter().filter(|j| {
+        j.get("id").and_then(Value::as_str) == Some(id)
+            || j.get("name").and_then(Value::as_str) == Some(id)
+    });
     let value = matches.next().context("job not found")?;
     ensure!(matches.next().is_none(), "duplicate job ID");
     Ok(value)
@@ -39,9 +44,12 @@ fn lookup(root: &std::path::Path, id: &str) -> Result<Value> {
 
 fn occurrence(value: &Value) -> Result<String> {
     let next = value
-        .get("next_run_at")
+        .get("last_run_at")
         .and_then(Value::as_str)
-        .context("job requires next_run_at; supply --occurrence for historical status")?;
+        .or_else(|| value.get("next_run_at").and_then(Value::as_str))
+        .context(
+            "job requires next_run_at or last_run_at; supply --occurrence for historical status",
+        )?;
     Ok(DateTime::parse_from_rfc3339(next)
         .context("next_run_at must include an offset")?
         .with_timezone(&Utc)
@@ -127,21 +135,20 @@ fn job(root: &std::path::Path, id: &str, profile_timezone: Option<&str>) -> Resu
         "job is completed (retired one-shot or exhausted repeat); it has no occurrence to run"
     );
     ensure!(
+        match object.get("state") {
+            None | Some(Value::Null) => true,
+            Some(Value::String(state)) => matches!(state.as_str(), "scheduled" | "paused"),
+            Some(_) => false,
+        },
+        "job state must be scheduled or paused"
+    );
+    ensure!(
         match object.get("enabled") {
             None | Some(Value::Null) => true,
-            Some(Value::Bool(enabled)) => *enabled,
-            _ => false,
+            Some(Value::Bool(_)) => true,
+            Some(_) => false,
         },
-        "job is disabled or has invalid enabled state"
-    );
-    ensure!(
-        matches!(object.get("state"), None | Some(Value::Null))
-            || object.get("state").and_then(Value::as_str) == Some("scheduled"),
-        "job is not scheduled or has invalid state"
-    );
-    ensure!(
-        object.get("paused_at").is_none_or(Value::is_null),
-        "job is paused"
+        "job has invalid enabled state"
     );
     let prompt = object
         .get("prompt")
@@ -157,13 +164,13 @@ fn job(root: &std::path::Path, id: &str, profile_timezone: Option<&str>) -> Resu
         .get("kind")
         .and_then(Value::as_str)
         .context("schedule requires kind")?;
-    let next = object
-        .get("next_run_at")
-        .and_then(Value::as_str)
-        .context("job requires next_run_at")?;
-    let instant = DateTime::parse_from_rfc3339(next)
-        .context("next_run_at must include an offset")?
-        .with_timezone(&Utc);
+    let next = object.get("next_run_at").and_then(Value::as_str);
+    let instant = match next {
+        Some(next) => DateTime::parse_from_rfc3339(next)
+            .context("next_run_at must include an offset")?
+            .with_timezone(&Utc),
+        None => Utc::now(),
+    };
     ensure!(
         kind == "cron" || object.get("timezone").is_none_or(Value::is_null),
         "job timezone is only supported for cron schedules"
@@ -215,20 +222,22 @@ fn job(root: &std::path::Path, id: &str, profile_timezone: Option<&str>) -> Resu
             let zone: Tz = zone_name
                 .parse()
                 .context("cron timezone must be a valid IANA timezone")?;
-            ensure!(
-                instant.second() == 0 && instant.nanosecond() == 0,
-                "cron occurrence must be minute-aligned"
-            );
-            let base = instant
-                .checked_sub_signed(ChronoDuration::minutes(1))
-                .context("cron occurrence is out of range")?;
-            let expected = expression
-                .next_after(base.into(), zone)
-                .context("cannot verify cron occurrence")?;
-            ensure!(
-                expected.with_timezone(&Utc) == instant,
-                "stored next_run_at does not match the cron expression and timezone"
-            );
+            if next.is_some() {
+                ensure!(
+                    instant.second() == 0 && instant.nanosecond() == 0,
+                    "cron occurrence must be minute-aligned"
+                );
+                let base = instant
+                    .checked_sub_signed(ChronoDuration::minutes(1))
+                    .context("cron occurrence is out of range")?;
+                let expected = expression
+                    .next_after(base.into(), zone)
+                    .context("cannot verify cron occurrence")?;
+                ensure!(
+                    expected.with_timezone(&Utc) == instant,
+                    "stored next_run_at does not match the cron expression and timezone"
+                );
+            }
         }
         _ => bail!("only one-shot, interval, and supported numeric cron jobs are supported"),
     }
@@ -259,17 +268,15 @@ fn job(root: &std::path::Path, id: &str, profile_timezone: Option<&str>) -> Resu
             .get("run_at")
             .and_then(Value::as_str)
             .context("one-shot requires run_at")?;
-        ensure!(
-            DateTime::parse_from_rfc3339(run_at)
-                .context("run_at must include an offset")?
-                .with_timezone(&Utc)
-                == instant,
-            "one-shot run_at and next_run_at differ"
-        );
-        ensure!(
-            object.get("last_run_at").is_none_or(Value::is_null),
-            "one-shot already ran"
-        );
+        if next.is_some() {
+            ensure!(
+                DateTime::parse_from_rfc3339(run_at)
+                    .context("run_at must include an offset")?
+                    .with_timezone(&Utc)
+                    == instant,
+                "one-shot run_at and next_run_at differ"
+            );
+        }
     }
     Ok(Job {
         prompt,
@@ -335,6 +342,27 @@ pub(crate) fn build_model(
 /// Run one prompt turn under an already-held claim. The outer error means the turn never
 /// dispatched (claim released) or the claim was lost; the inner result is the turn outcome,
 /// already recorded on the claim.
+/// Prepend the job's durable notepad to its prompt, or leave the prompt byte-identical when empty.
+fn notepad_prompt(root: &Path, job_id: &str, prompt: String) -> String {
+    let Ok(notepad) = hermes_sqlite::CronNotepad::open(root) else {
+        return prompt;
+    };
+    let Ok(notes) = notepad.list(job_id) else {
+        return prompt;
+    };
+    if notes.is_empty() {
+        return prompt;
+    }
+    let mut section = format!(
+        "## Job notepad (persistent across runs)\nThis durable scratchpad survives between scheduled runs of this job. Update it via the CLI, e.g.:\n`hermes cron notepad {job_id} set <key> <value>` (also: get/delete/list; `hermes cron notepad {job_id} delete <key>` removes an entry).\n\n"
+    );
+    for note in notes {
+        section.push_str(&format!("- {}: {}\n", note.key, note.value));
+    }
+    section.push('\n');
+    format!("{section}{prompt}")
+}
+
 pub(crate) async fn execute_claimed(
     root: PathBuf,
     claims: &SqliteCronClaims,
@@ -345,6 +373,7 @@ pub(crate) async fn execute_claimed(
     prompt: String,
 ) -> Result<Result<String>> {
     // Token-based session ID lets an operator find the transcript after interruption.
+    let _ = logs_cmd::append(&root, "INFO", "cron", &claim.job_id, "run started");
     let session_id: SessionId = format!("cron-{}", claim.token).parse()?;
     eprintln!(
         "Cron claim {} occurrence {}; session {}",
@@ -393,9 +422,137 @@ pub(crate) async fn execute_claimed(
         claims.finish(claim, outcome).await.map_err(adapter)?,
         "claim lost before completion; inspect session and claim"
     );
+    let _ = logs_cmd::append(
+        &root,
+        if outcome == CronOutcome::Succeeded {
+            "INFO"
+        } else {
+            "ERROR"
+        },
+        "cron",
+        &claim.job_id,
+        if outcome == CronOutcome::Succeeded {
+            "run committed"
+        } else {
+            "run failed"
+        },
+    );
     Ok(result
         .map(|completed| completed.response)
         .map_err(anyhow::Error::from))
+}
+
+fn advance_after_run(
+    root: &Path,
+    id: &str,
+    occurrence: &str,
+    succeeded: bool,
+    profile_timezone: Option<&str>,
+) -> Result<()> {
+    let path = root.join("cron/jobs.json");
+    let raw = fs::read(&path).context("read cron jobs file")?;
+    let mut doc: Value = serde_json::from_slice(&raw)?;
+    let jobs = match &mut doc {
+        Value::Array(jobs) => jobs,
+        Value::Object(map) => map
+            .get_mut("jobs")
+            .and_then(Value::as_array_mut)
+            .context("cron jobs field must be an array")?,
+        _ => bail!("cron jobs file must contain an object or array"),
+    };
+    let job = jobs
+        .iter_mut()
+        .filter_map(Value::as_object_mut)
+        .find(|job| {
+            job.get("id").and_then(Value::as_str) == Some(id)
+                || job.get("name").and_then(Value::as_str) == Some(id)
+        })
+        .context("job disappeared after run")?;
+    let now = Utc::now();
+    job.insert(
+        "last_run_at".to_owned(),
+        Value::String(occurrence.to_owned()),
+    );
+    job.insert(
+        "last_status".to_owned(),
+        Value::String(if succeeded { "ok" } else { "error" }.to_owned()),
+    );
+    let mut next = None;
+    let schedule = job
+        .get("schedule")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let kind = schedule
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    match kind.as_str() {
+        "once" => {
+            if succeeded {
+                job.insert("state".to_owned(), Value::String("completed".to_owned()));
+                job.insert("next_run_at".to_owned(), Value::Null);
+            } else {
+                job.insert(
+                    "next_run_at".to_owned(),
+                    Value::String(occurrence.to_owned()),
+                );
+            }
+        }
+        "interval" => {
+            let minutes = schedule
+                .get("minutes")
+                .and_then(Value::as_i64)
+                .unwrap_or_default();
+            next = Some((now + ChronoDuration::minutes(minutes)).to_rfc3339());
+        }
+        "cron" => {
+            let expression = schedule
+                .get("expr")
+                .and_then(Value::as_str)
+                .context("cron job has no expression")?;
+            let cron = CronExpression::parse(expression)
+                .with_context(|| format!("invalid cron expression '{expression}'"))?;
+            let zone = job
+                .get("timezone")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|zone| !zone.is_empty())
+                .map(str::parse::<Tz>)
+                .transpose()
+                .context("job timezone must be a valid IANA timezone")?
+                .or_else(|| profile_timezone.and_then(|zone| zone.parse::<Tz>().ok()))
+                .unwrap_or(Tz::UTC);
+            next = cron
+                .next_after(now.with_timezone(&zone).fixed_offset(), zone)
+                .ok()
+                .map(|at| at.to_rfc3339());
+        }
+        _ => {}
+    }
+    if let Some(mut repeat) = job.get("repeat").cloned().filter(Value::is_object) {
+        let completed =
+            repeat.get("completed").and_then(Value::as_u64).unwrap_or(0) + u64::from(succeeded);
+        repeat["completed"] = json!(completed);
+        if let Some(times) = repeat.get("times").and_then(Value::as_u64)
+            && completed >= times
+        {
+            job.insert("state".to_owned(), Value::String("completed".to_owned()));
+            next = None;
+        }
+        job.insert("repeat".to_owned(), repeat);
+    }
+    if kind != "once" {
+        job.insert(
+            "next_run_at".to_owned(),
+            next.map_or(Value::Null, Value::String),
+        );
+    }
+    if let Value::Object(map) = &mut doc {
+        map.insert("updated_at".to_owned(), Value::String(now.to_rfc3339()));
+    }
+    crate::cron_list::write_jobs(root, &doc)
 }
 
 pub async fn run(root: PathBuf, id: &str, fixture: Option<PathBuf>) -> Result<()> {
@@ -412,10 +569,26 @@ pub async fn run(root: PathBuf, id: &str, fixture: Option<PathBuf>) -> Result<()
         .await
         .map_err(adapter)?
         .context("occurrence already finished or job has an outstanding claim")?;
-    let response = execute_claimed(
-        root, &claims, &claim, &mut model, &tools, &config, job.prompt,
+    let prompt = notepad_prompt(&root, id, job.prompt);
+    let outcome = execute_claimed(
+        root.clone(),
+        &claims,
+        &claim,
+        &mut model,
+        &tools,
+        &config,
+        prompt,
     )
-    .await??;
+    .await;
+    let succeeded = outcome.as_ref().is_ok_and(|inner| inner.is_ok());
+    advance_after_run(
+        &root,
+        id,
+        &job.occurrence,
+        succeeded,
+        config.timezone.as_deref(),
+    )?;
+    let response = outcome??;
     println!("{response}");
     Ok(())
 }
@@ -436,6 +609,7 @@ pub async fn status(root: PathBuf, id: &str, explicit: Option<&str>) -> Result<(
         match outcome {
             Some(CronOutcome::Succeeded) => "succeeded",
             Some(CronOutcome::Failed) => "failed",
+            Some(CronOutcome::Cancelled) => "cancelled",
             None => "not finished",
         }
     );
@@ -473,4 +647,25 @@ pub async fn resolve(root: PathBuf, id: &str, token: &str, resolution: Resolutio
     );
     println!("Claim resolved");
     Ok(())
+}
+
+#[cfg(test)]
+mod notepad_tests {
+    use super::*;
+
+    #[test]
+    fn prepends_non_empty_notepads_and_leaves_empty_ones_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(notepad_prompt(root, "job", "hello".to_owned()), "hello");
+        let notepad = hermes_sqlite::CronNotepad::open(root).unwrap();
+        notepad.set("job", "cursor", "42").unwrap();
+        notepad.set("job", "state", "ready").unwrap();
+        let prompt = notepad_prompt(root, "job", "hello".to_owned());
+        assert!(prompt.starts_with("## Job notepad (persistent across runs)"));
+        assert!(prompt.contains("- cursor: 42"));
+        assert!(prompt.contains("- state: ready"));
+        assert!(prompt.ends_with("hello"));
+        assert_eq!(notepad_prompt(root, "other", "hello".to_owned()), "hello");
+    }
 }

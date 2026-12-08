@@ -161,18 +161,29 @@ pub fn builtin_route(name: &str) -> Result<Option<Route>, String> {
     };
     let canonical = profile.name;
     let variable = profile.key_env;
-    let key = credentials::secret(variable)
-        .filter(|key| usable_secret(key))
-        .ok_or_else(|| {
-            format!("No credentials found for provider '{canonical}'. Set {variable}.")
-        })?;
+    let mut variables = vec![variable];
+    variables.extend(crate::registry::credential_envs(profile).iter().copied());
+    let key = if crate::registry::requires_credential(profile) {
+        variables
+            .iter()
+            .find_map(|variable| credentials::secret(variable).filter(|key| usable_secret(key)))
+            .ok_or_else(|| {
+                format!(
+                    "No credentials found for provider '{canonical}'. Set {}.",
+                    variables.join(" or ")
+                )
+            })?
+    } else {
+        String::new()
+    };
     let base_url = profile
         .route_base_url_env
         .and_then(credentials::secret)
         .map(|url| url.trim_end_matches('/').to_owned())
         .filter(|url| !url.is_empty())
         .unwrap_or_else(|| profile.base_url.to_owned());
-    let mode = ApiMode::infer_from_url(&base_url);
+    let mode = crate::registry::declared_api_mode(profile)
+        .unwrap_or_else(|| ApiMode::infer_from_url(&base_url));
     Ok(Some(Route {
         provider: canonical.to_owned(),
         base_url,
